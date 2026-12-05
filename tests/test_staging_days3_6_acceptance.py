@@ -6,6 +6,7 @@ from copy import deepcopy
 import pytest
 
 from scripts import staging_days3_6_acceptance as gate
+from scripts.staging_migration_alignment import migration_graph
 
 SHA = "a" * 40
 DIGEST = "b" * 64
@@ -13,6 +14,7 @@ D2 = "c" * 64
 D3 = "d" * 64
 D4 = "e" * 64
 D5 = "f" * 64
+SOURCE_DATABASE_REVISION = "0073_worker_runtime_identity"
 T0 = "2026-11-18T00:00:00Z"
 T1 = "2026-11-18T01:00:00Z"
 T2 = "2026-11-18T02:00:00Z"
@@ -42,8 +44,8 @@ def evidence():
         "source_revision": SHA, "runtime_manifest_sha256": DIGEST,
         "rollout_manifest_sha256": D2,
         "api_deployment_id": "dep-api-A", "worker_deployment_id": "dep-worker-A",
-        "database_revision": "0072_merge_0071_heads",
-        "source_database_revision": "0072_merge_0071_heads",
+        "database_revision": SOURCE_DATABASE_REVISION,
+        "source_database_revision": SOURCE_DATABASE_REVISION,
         "api_deployment_receipt_ref": "render-api-deployment-witness",
         "worker_deployment_receipt_ref": "render-worker-deployment-witness",
         "database_revision_receipt_ref": "supabase-schema-witness",
@@ -464,7 +466,42 @@ def test_consistent_synthetic_receipts_are_not_automatically_a_hosted_pass():
     result = validate(evidence())
     assert result["status"] == "evidence_internally_consistent_not_live_attested"
     assert result["workflow_days"] == ["day3", "day4", "day5", "day6"]
+    assert result["source_database_revision"] == SOURCE_DATABASE_REVISION
     assert "independent" in result["caveat"].lower()
+
+
+def _with_database_revision(revision):
+    receipts = evidence()
+    receipts[0]["source_database_revision"] = revision
+    for receipt in receipts:
+        receipt["database_revision"] = revision
+    return receipts
+
+
+@pytest.mark.parametrize("revision", ["0070", "0072_merge_0071_heads", "missing_revision"])
+def test_days36_rejects_matching_non_head_schema(revision):
+    with pytest.raises(gate.Days36EvidenceError, match="checked-out Alembic head"):
+        validate(_with_database_revision(revision))
+
+
+def test_days36_rejects_unverifiable_migration_graph(tmp_path, monkeypatch):
+    for name in ("first", "second"):
+        (tmp_path / f"{name}.py").write_text(
+            f"revision = {name!r}\ndown_revision = None\n", encoding="utf-8",
+        )
+    monkeypatch.setattr(gate, "migration_graph", lambda: migration_graph(tmp_path), raising=False)
+    with pytest.raises(gate.Days36EvidenceError, match="migration graph"):
+        validate(evidence())
+
+
+def test_days36_uses_new_head_from_checked_out_migration_graph(tmp_path, monkeypatch):
+    (tmp_path / "next.py").write_text(
+        "revision = 'next_revision'\ndown_revision = None\n", encoding="utf-8",
+    )
+    monkeypatch.setattr(gate, "migration_graph", lambda: migration_graph(tmp_path), raising=False)
+    with pytest.raises(gate.Days36EvidenceError, match="checked-out Alembic head"):
+        validate(evidence())
+    assert validate(_with_database_revision("next_revision"))["source_database_revision"] == "next_revision"
 
 
 @pytest.mark.parametrize("target, path, new_value", [
@@ -1613,14 +1650,14 @@ def test_day6_repair_cannot_hide_a_second_failing_first_attempt():
 
 
 
-def _staging_cli_receipts(tmp_path, monkeypatch):
+def _staging_cli_receipts(tmp_path, monkeypatch, *, receipts=None):
     """Make full internally consistent inputs, not an assertion of hosted acceptance."""
     import json
     import sys
 
     names = ("freeze", "day3", "day4", "day5", "day6", "review")
     paths = {}
-    for name, receipt in zip(names, evidence()):
+    for name, receipt in zip(names, evidence() if receipts is None else receipts):
         path = tmp_path / (name + ".json")
         path.write_text(json.dumps(receipt, ensure_ascii=False), encoding="utf-8")
         paths[name] = path
@@ -1675,6 +1712,19 @@ def test_days36_cli_accepts_original_regular_receipts_without_hosted_attestation
     gate.main()
     result = json.loads(output.read_text(encoding="utf-8"))
     assert result["status"] == "evidence_internally_consistent_not_live_attested"
+
+
+def test_days36_cli_rejects_stale_schema_receipts_without_writing_output(tmp_path, monkeypatch, capsys):
+    import json
+
+    _, output = _staging_cli_receipts(tmp_path, monkeypatch, receipts=_with_database_revision("0070"))
+    with pytest.raises(SystemExit) as exc:
+        gate.main()
+    assert exc.value.code == 1
+    assert not output.exists()
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "rejected"
+    assert "checked-out Alembic head" in result["error"]
 
 
 def test_days36_cli_rejects_receipt_swapped_to_symlink_at_open(tmp_path, monkeypatch):

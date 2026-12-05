@@ -17,6 +17,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from scripts.staging_migration_alignment import MigrationAlignmentError, migration_graph
+
 
 class Days36EvidenceError(ValueError):
     pass
@@ -1073,6 +1075,12 @@ def validate(freeze: object, day3: object, day4: object, day5: object,
     source_db_revision = text(release.get("source_database_revision"), "freeze.source_database_revision")
     need(source_db_revision == release["database_revision"],
          "The staged database revision differs from the expected source migration")
+    try:
+        _, code_head = migration_graph()
+    except MigrationAlignmentError:
+        raise Days36EvidenceError("The checked-out Alembic migration graph could not be verified") from None
+    need(source_db_revision == code_head,
+         f"The frozen database revision must match the checked-out Alembic head {code_head}")
     for label in ("api_deployment_receipt_ref", "worker_deployment_receipt_ref",
                   "database_revision_receipt_ref", "provider_budget_approval_ref",
                   "source_ci_run_ref", "governance_audit_receipt_ref"):

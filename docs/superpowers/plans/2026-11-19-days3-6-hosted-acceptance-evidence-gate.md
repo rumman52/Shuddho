@@ -8,6 +8,12 @@ This plan is an executable follow-up to [PR #787](https://github.com/rumman52/Sh
 
 `scripts/staging_days3_6_acceptance.py` reconciles six separately captured operator inputs: `--freeze`, `--day3`, `--day4`, `--day5`, `--day6`, and `--review`. It refuses any row that lacks a **matching full 40-character Git SHA, frozen manifest hash, exact staging API/worker deployment IDs, database revision, provider/model, two distinct synthetic owners**, real hosted-operation references, complete post-action counts, and an independent review reference. Rows from a different release cannot be combined.
 
+Run the verifier from the reviewed source checkout for the frozen Git SHA.
+It reads the checked-in Alembic migration history and requires a unique head.
+The independently observed `database_revision` and the freeze's
+`source_database_revision` must both match that head. Stale or unknown
+revisions and an unverifiable migration graph block receipt verification.
+
 It requires:
 
 - **Day 3:** source-selected English and Bangla answers with model request IDs, verified citations, foreign-owner denials and a separate provider request revoked *during* inference, with no stale visible delta, no stale persistence and zero AgentRuns/outbox before and after.
