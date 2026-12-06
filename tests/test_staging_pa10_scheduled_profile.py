@@ -449,52 +449,120 @@ def test_scheduled_profile_prepare_state_is_private_with_umask_022(
     assert "private-doc-1" in state_path.read_text(encoding="utf-8")
 
 
-@pytest.mark.skipif(__import__("os").name != "posix", reason="POSIX mode contract")
-def test_scheduled_profile_private_writer_replaces_world_readable_file(tmp_path):
+@pytest.mark.skipif(__import__("os").name != "posix", reason="POSIX private publication contract")
+@pytest.mark.parametrize("kind", ["original", "existing_report", "symlink", "dangling_symlink", "hardlink"])
+def test_scheduled_profile_private_writer_preserves_existing_evidence(tmp_path, kind):
+    import os
+
+    original = tmp_path / "day7.json"
+    original.write_bytes(b'{"original":true}\n')
+    original.chmod(0o644)
+    if kind == "original":
+        output = original
+    else:
+        output = tmp_path / "day8.json"
+        if kind == "existing_report":
+            output.write_bytes(b'{"earlier":true}\n')
+        elif kind == "symlink":
+            output.symlink_to(original)
+        elif kind == "dangling_symlink":
+            output.symlink_to(tmp_path / "absent.json")
+        else:
+            os.link(original, output)
+    before = output.lstat()
+    existing_bytes = output.read_bytes() if kind != "dangling_symlink" else None
+    with pytest.raises(probe.ScheduledProfileProbeFailure, match="existing private operator evidence"):
+        probe.write_private_evidence(output, {"run_id": "day8"})
+    assert original.read_bytes() == b'{"original":true}\n'
+    assert output.lstat().st_ino == before.st_ino
+    assert output.lstat().st_mode == before.st_mode
+    if existing_bytes is not None:
+        assert output.read_bytes() == existing_bytes
+    else:
+        assert output.is_symlink() and not output.exists()
+
+
+@pytest.mark.skipif(__import__("os").name != "posix", reason="POSIX file mode contract")
+def test_scheduled_profile_private_writer_publishes_new_receipt(tmp_path):
+    import json
     import stat
 
-    output = tmp_path / "verified-evidence.json"
-    output.write_text("old-sensitive-evidence", encoding="utf-8")
-    output.chmod(0o644)
-    probe.write_private_evidence(output, {"owner_id": "new-synthetic-owner"})
-    assert stat.S_IMODE(output.stat().st_mode) == 0o600
-    assert output.read_text(encoding="utf-8").find("new-synthetic-owner") >= 0
-    assert "old-sensitive-evidence" not in output.read_text(encoding="utf-8")
-
-
-@pytest.mark.skipif(__import__("os").name != "posix", reason="POSIX symlink contract")
-def test_scheduled_profile_private_writer_cannot_follow_preexisting_symlink(tmp_path):
-    import stat
-
-    target = tmp_path / "other-private-file.json"
-    target.write_text("DO NOT ALTER", encoding="utf-8")
-    output = tmp_path / "scheduled-evidence.json"
-    output.symlink_to(target)
-    probe.write_private_evidence(output, {"run_id": "synthetic-run-1"})
-    assert target.read_text(encoding="utf-8") == "DO NOT ALTER"
-    assert not output.is_symlink()
+    output = tmp_path / "day8.json"
+    probe.write_private_evidence(output, {"run_id": "day8"})
+    assert json.loads(output.read_bytes()) == {"run_id": "day8"}
     assert stat.S_IMODE(output.stat().st_mode) == 0o600
 
 
 @pytest.mark.skipif(__import__("os").name != "posix", reason="POSIX atomicity contract")
-def test_scheduled_profile_private_writer_failed_replace_keeps_original(
-    monkeypatch, tmp_path,
-):
+def test_scheduled_profile_private_writer_preserves_competing_receipt(monkeypatch, tmp_path):
+    import os
+
+    output = tmp_path / "day8.json"
+    probe.require_fresh_evidence_path(output)
+    native_link = os.link
+
+    def competing_link(source, target):
+        output.write_bytes(b'{"other":true}\n')
+        native_link(source, target)
+
+    monkeypatch.setattr(os, "link", competing_link)
+    with pytest.raises(probe.ScheduledProfileProbeFailure, match="existing private operator evidence"):
+        probe.write_private_evidence(output, {"run_id": "day8"})
+    assert output.read_bytes() == b'{"other":true}\n'
+    assert list(tmp_path.iterdir()) == [output]
+
+
+@pytest.mark.skipif(__import__("os").name != "posix", reason="POSIX atomicity contract")
+def test_scheduled_profile_private_writer_failed_commit_leaves_no_partial(monkeypatch, tmp_path):
     import os
 
     output = tmp_path / "schedule-state.json"
-    output.write_text("verified-original", encoding="utf-8")
-    output.chmod(0o600)
 
-    def deny_replace(*_args, **_kwargs):
+    def deny_link(*_args, **_kwargs):
         raise OSError("synthetic-private-path-token")
 
-    monkeypatch.setattr(os, "replace", deny_replace)
+    monkeypatch.setattr(os, "link", deny_link)
     with pytest.raises(probe.ScheduledProfileProbeFailure, match="private operator evidence") as exc:
         probe.write_private_evidence(output, {"owner_id": "synthetic-owner"})
     assert "synthetic-private-path-token" not in str(exc.value)
-    assert output.read_text(encoding="utf-8") == "verified-original"
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["schedule-state.json"]
+    assert not output.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("command", ["prepare", "verify", "pause_two_day"])
+@pytest.mark.parametrize("kind", ["file", "dangling_symlink"])
+def test_scheduled_profile_rejects_reused_destination_before_network(monkeypatch, tmp_path, command, kind):
+    import argparse
+    import json
+
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({
+        "schema_version": 1, "scenario": "daily_coworker", "automation_revision": 1,
+        "schedule_applied_revision": 1, "schedule_applied_enabled": True,
+    }), encoding="utf-8")
+    original = tmp_path / "day7.json"
+    original.write_bytes(b'{"original":true}\n')
+    output = original
+    if kind == "dangling_symlink":
+        output = tmp_path / "occupied.json"
+        output.symlink_to(tmp_path / "absent.json")
+    before = output.lstat()
+    monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_SCHEDULED_PROFILES", "true")
+    monkeypatch.setenv("SHUDDHO_STAGING_SYNTHETIC_ACCOUNT", "true")
+    monkeypatch.setenv("SHUDDHO_STAGING_API_BASE_URL", "https://stage.example.test")
+    monkeypatch.setenv("SHUDDHO_STAGING_TOKEN_A", "synthetic-token")
+    monkeypatch.setattr(probe.httpx, "Client", lambda **_kwargs: pytest.fail("no authenticated requests allowed"))
+    args = argparse.Namespace(
+        scenario="daily_coworker", automation_id="automation-1",
+        state=output if command == "prepare" else state, output=output,
+        rollout=tmp_path / "rollout.json", provider_policy_plan=tmp_path / "policy.json",
+        prior_evidence=None, source_edit_receipt=None, first_evidence=original,
+        second_evidence=original, operator_case_reference="CASE-7", timeout=1, poll_interval=1,
+    )
+    with pytest.raises(probe.ScheduledProfileProbeFailure, match="existing private operator evidence"):
+        getattr(probe, command)(args)
+    assert original.read_bytes() == b'{"original":true}\n'
+    assert output.lstat().st_ino == before.st_ino
 
 
 @pytest.mark.parametrize(("case", "error"), [

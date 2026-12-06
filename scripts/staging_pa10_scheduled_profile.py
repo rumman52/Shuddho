@@ -126,19 +126,33 @@ def load_json(path: Path, label: str) -> dict:
     return value
 
 
-def write_private_evidence(path: Path, evidence: dict) -> None:
-    """Persist source/owner/run operator evidence atomically with mode 0600.
-
-    Import the already-tested Day 7 gate writer lazily to avoid a module-load
-    cycle: the gate imports load_json from this scheduled-profile module.
-    Never expose private filesystem paths or payloads in operator errors.
-    """
-    if __package__:
-        from .staging_day7_two_day_gate import write_private_report
-    else:
-        from staging_day7_two_day_gate import write_private_report
+def require_fresh_evidence_path(path: Path) -> None:
+    """Reject a reused receipt or state name before any authenticated request."""
     try:
-        write_private_report(path, evidence)
+        path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise ScheduledProfileProbeFailure(
+            f"Could not inspect private operator evidence destination: {type(error).__name__}."
+        ) from None
+    raise ScheduledProfileProbeFailure("Refusing to overwrite existing private operator evidence.")
+
+
+def write_private_evidence(path: Path, evidence: dict) -> None:
+    """Publish complete private operator evidence once, including after a race."""
+    if __package__:
+        from .staging_release_evidence import write_private_bytes
+    else:
+        from staging_release_evidence import write_private_bytes
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        payload = (json.dumps(evidence, indent=2) + "\n").encode("utf-8")
+        write_private_bytes(path, payload)
+    except FileExistsError:
+        raise ScheduledProfileProbeFailure(
+            "Refusing to overwrite existing private operator evidence."
+        ) from None
     except OSError as error:
         raise ScheduledProfileProbeFailure(
             f"Could not commit private operator evidence: {type(error).__name__}."
@@ -453,6 +467,7 @@ def load_owned(
 
 def prepare(args: argparse.Namespace) -> dict:
     require_guard()
+    require_fresh_evidence_path(args.state)
     base_url = clean_origin(env("SHUDDHO_STAGING_API_BASE_URL"))
     token = env("SHUDDHO_STAGING_TOKEN_A")
     with httpx.Client(base_url=base_url, timeout=20, follow_redirects=False) as client:
@@ -529,6 +544,7 @@ def verify(args: argparse.Namespace) -> dict:
     revision = state.get("automation_revision")
     if type(revision) is not int or revision < 1:
         raise ScheduledProfileProbeFailure("Prepared automation revision is invalid.")
+    require_fresh_evidence_path(args.output)
     source_edit = (load_json(source_edit_path, "authorized source-edit receipt")
                    if source_edit_path is not None else None)
     old_occurrences = set(state.get("baseline_occurrence_ids") or [])
@@ -794,11 +810,14 @@ def verify(args: argparse.Namespace) -> dict:
                     raise ScheduledProfileProbeFailure(
                         "A durable operator case/reference is required."
                     )
-                write_private_evidence(args.output, evidence)
-                return evidence
             except ScheduledProfileProbeFailure as error:
                 last_error = error
                 time.sleep(max(1, args.poll_interval))
+            else:
+                # A publication failure is permanent for this output name;
+                # never poll or replace a competing operator receipt.
+                write_private_evidence(args.output, evidence)
+                return evidence
     raise last_error or ScheduledProfileProbeFailure(
         "Scheduled-profile evidence did not become available before timeout."
     )
@@ -810,6 +829,7 @@ def pause_two_day(args: argparse.Namespace) -> dict:
     from scripts.staging_day7_two_day_gate import GateFailure, verify_two_day
 
     require_guard()
+    require_fresh_evidence_path(args.output)
     state = load_json(args.state, "Day 8 scheduled-profile state")
     if type(state.get("schema_version")) is not int or state["schema_version"] != STATE_SCHEMA_VERSION:
         raise ScheduledProfileProbeFailure("Two-day pause requires the exact prepared-state schema.")

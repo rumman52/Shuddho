@@ -196,6 +196,16 @@ uv run --locked --extra coworker python -m scripts.staging_day7_two_day_gate \
   --output /tmp/day7-two-day-acceptance.json
 ```
 
+The scheduled-profile collector's `prepare --state`, `verify --output` and
+`pause-two-day --output` destinations must be fresh names in the protected
+operator evidence directory. The collector checks the destination before any
+authenticated request (including a pause POST), and uses exclusive atomic
+publication with mode 0600. Existing files, aliases and dangling symlinks are
+rejected, not replaced. If publication loses a race after a pause, reconcile
+the actual paused revision and retain both original day receipts; do not
+repeat the mutation to overwrite a receipt. Use a fresh path for each run.
+Existing insecure files are not rewritten or made private by this command.
+
 The `staging_day7_two_day_gate` report includes restricted owner, project,
 automation, run, document and immutable-version identifiers. Its CLI now writes
 the output as a **0600 private file using atomic same-directory replacement**,
