@@ -56,3 +56,13 @@ def test_ruleset_app_preflight_is_fail_closed_and_does_not_echo_inputs(client, k
         assert (name in output) == (name in missing)
     assert "sentinel-private-key" not in output
     assert "sentinel-client" not in output
+
+
+def test_coworker_broad_suite_reports_opt_in_skip_reasons():
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    step = workflow.split(
+        "      - name: Test accounts, real exports, PostgreSQL races, and Temporal recovery\n", 1
+    )[1].split("\n      - name:", 1)[0]
+    command = step.strip().removeprefix("run: ").split()
+    assert "tests/test_runtime_v3_live_qualification.py" in command
+    assert "-rs" in command
