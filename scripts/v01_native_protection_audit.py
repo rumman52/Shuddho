@@ -27,6 +27,8 @@ import re
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from scripts.main_protection_audit import _review_settings_valid
+
 REQUIRED_JOBS = frozenset({'test-and-build', 'coworker', 'ci-merge-gate'})
 REPO_PATTERN = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z')
 BRANCH = 'main'
@@ -41,13 +43,15 @@ def _review_fields(review: object, *, ruleset: bool) -> list[str]:
     if not isinstance(review, dict):
         return ['independent_review_not_required']
     issues = []
-    if type(review.get('required_approving_review_count')) is not int or review['required_approving_review_count'] < 1:
-        issues.append('independent_review_not_required')
     dismiss_key = 'dismiss_stale_reviews_on_push' if ruleset else 'dismiss_stale_reviews'
-    if review.get(dismiss_key) is not True:
-        issues.append('stale_reviews_not_dismissed')
-    if review.get('require_last_push_approval') is not True:
-        issues.append('last_push_review_not_required')
+    if not _review_settings_valid(review, dismiss_key):
+        count = review.get('required_approving_review_count')
+        if type(count) is not int or count < 1:
+            issues.append('independent_review_not_required')
+        if review.get(dismiss_key) is not True:
+            issues.append('stale_reviews_not_dismissed')
+        if review.get('require_last_push_approval') is not True:
+            issues.append('last_push_review_not_required')
     if ruleset:
         if review.get('required_review_thread_resolution') is not True:
             issues.append('review_threads_not_required_resolved')

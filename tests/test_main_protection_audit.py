@@ -299,7 +299,8 @@ def test_main_push_gate_depends_on_governance_without_privileged_pr_access():
     assert "GOVERNANCE_AUDIT_RESULT: ${{ needs.governance-audit.result }}" in gate
     assert "PR_ANCESTRY_RESULT: ${{ needs[\'pr-base-ancestry\'].result }}" in gate
     assert "continue-on-error" not in gate
-    assert "python -m scripts.independent_review_gate" in gate
+    assert "permissions: {}" in gate
+    assert "python -m scripts.independent_review_gate" not in gate
 
 
 def test_ruleset_audit_action_scopes_credential_to_one_repo_and_rechecks_protection():
@@ -325,8 +326,8 @@ def test_ruleset_audit_action_scopes_credential_to_one_repo_and_rechecks_protect
 def _run_ci_result_gate(results: dict[str, str]) -> subprocess.CompletedProcess:
     """Execute the actual workflow shell, not a reimplementation of its policy."""
     workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
-    step = workflow.split("      - name: Require complete CI success\n", 1)[1]
-    body = step.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]
+    gate = workflow.split("\n  ci-merge-gate:\n", 1)[1].split("\n\n  ", 1)[0]
+    body = gate.split("        run: |\n", 1)[1]
     return subprocess.run(
         ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", textwrap.dedent(body)],
         env={**os.environ, "CI_EVENT_NAME": "push", "POSTGRES18_RESULT": "success", "PR_ANCESTRY_RESULT": "success", **results}, text=True, capture_output=True, timeout=5,
@@ -382,10 +383,9 @@ def test_ci_gate_requires_checks_for_the_actual_scope(event, scope, frontend, ba
     assert completed.returncode == expected, completed.stdout + completed.stderr
 
 
-@pytest.mark.parametrize("event", ["pull_request", "pull_request_review"])
-def test_pr_gate_preserves_expected_audit_skip_before_independent_review(event):
+def test_pr_gate_accepts_green_ci_without_a_review_or_an_audit_credential():
     completed = _run_ci_result_gate({
-        "CI_EVENT_NAME": event,
+        "CI_EVENT_NAME": "pull_request",
         "TEST_AND_BUILD_RESULT": "success",
         "FRONTEND_RESULT": "success",
         "COWORKER_RESULT": "success",
@@ -395,11 +395,10 @@ def test_pr_gate_preserves_expected_audit_skip_before_independent_review(event):
     assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
-@pytest.mark.parametrize("event", ["pull_request", "pull_request_review"])
 @pytest.mark.parametrize("result", ["failure", "cancelled", "skipped", ""])
-def test_pr_gate_rejects_unsuccessful_head_ancestry(event, result):
+def test_pr_gate_rejects_unsuccessful_head_ancestry(result):
     completed = _run_ci_result_gate({
-        "CI_EVENT_NAME": event,
+        "CI_EVENT_NAME": "pull_request",
         "TEST_AND_BUILD_RESULT": "success",
         "FRONTEND_RESULT": "success",
         "COWORKER_RESULT": "success",
@@ -411,11 +410,10 @@ def test_pr_gate_rejects_unsuccessful_head_ancestry(event, result):
     assert "PR head does not include" in completed.stdout
 
 
-@pytest.mark.parametrize("event", ["pull_request", "pull_request_review"])
 @pytest.mark.parametrize("result", ["failure", "cancelled", ""])
-def test_pr_gate_does_not_hide_unexpected_audit_result(event, result):
+def test_pr_gate_does_not_hide_unexpected_audit_result(result):
     completed = _run_ci_result_gate({
-        "CI_EVENT_NAME": event,
+        "CI_EVENT_NAME": "pull_request",
         "TEST_AND_BUILD_RESULT": "success",
         "FRONTEND_RESULT": "success",
         "COWORKER_RESULT": "success",
@@ -425,7 +423,7 @@ def test_pr_gate_does_not_hide_unexpected_audit_result(event, result):
     assert completed.returncode == 1, completed.stdout + completed.stderr
 
 
-@pytest.mark.parametrize("event", ["", "workflow_dispatch", "pull_request_target"])
+@pytest.mark.parametrize("event", ["", "workflow_dispatch", "pull_request_target", "pull_request_review"])
 def test_merge_gate_rejects_unreviewed_event_types(event):
     completed = _run_ci_result_gate({
         "CI_EVENT_NAME": event,
