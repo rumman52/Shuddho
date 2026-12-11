@@ -1,3 +1,9 @@
+## 11 December 2026 — reviewed multilingual brief validation
+
+[PR #1076](https://github.com/rumman52/Shuddho/pull/1076) reproduced one failing application test at `e3bf551c69035b86b311dfce5d848f00b702654a`. `TaskBrief` rejected the interaction language, source languages, timezone and per-deliverable language mapping. The reviewed brief now validates those optional fields and binds them into the approval digest. Historical briefs keep their original digest. Six focused schema tests cover the original failure, a revised language changing the digest, and invalid context.
+
+Repository verification requires CI on the follow-up commit and an independent current-head approval. Per-step language enforcement, private artifact restart recovery and Arabic preview remain to be implemented and verified. Staging and production qualification remain pending.
+
 ## 11 December 2026 — multilingual personal goals and recurring output
 
 The [Coworker specification](SPEC.md#multilingual-personal-agent-and-coworker) traces an ongoing multilingual goal through the reviewed conversation, goal, automation, Runtime v3 and verified private result. The product supports multilingual workflows. The protected Bangla and English pilot is one evaluation cohort.
