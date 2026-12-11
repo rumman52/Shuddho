@@ -1,3 +1,15 @@
+## 12 December 2026 — resume Evolution EV-03–05 Writing UTF-16 repair
+
+Reused the existing regression commit `50c974fba0d9d9086713dd035acc0084c181c958` and refreshed main to `3f15f8f79169d49b70d4b2369b58015ee12c5c08`. The gateway adapter preferred Unicode code-point offsets although the editor uses UTF-16. Prefer a complete explicit UTF-16 pair, retain legacy fallback and existing reversed-span rejection. Preserve the original mixed Bangla/English regression and add paired-offset and repeated-normalization checks. No worker, evaluator, approval, governance or provider policy changes.
+
+Local Node 22.16.0/TypeScript transpileModule checks on the fetched source blobs: original RED 7 pass / 1 fail; expanded RED 7 pass / 3 fail; GREEN 10 pass / 0 fail / 0 skip. This is a focused local test, not the full workspace runner or Fly worker qualification. Source and test blobs: `7358b875602c5868cb26a10d6ea2a6bd64f434da`, `1916b64170c1c4ee5541e512a7f18acc04337db9`. Baseline unchanged. Exact-head CI, separate reviewer, EV-01/02 persistence and EV-03–05 runtime integration remain unverified/incomplete. Fly currently supports only Python repository profiles; TypeScript worker qualification is a prerequisite. No provider calls, staging operation, merge or activation. Rollback: revert this bounded repair. SOURCE_ONLY / NO-GO.
+
+## 11 December 2026 — reviewed multilingual brief validation
+
+[PR #1076](https://github.com/rumman52/Shuddho/pull/1076) reproduced one failing application test at `e3bf551c69035b86b311dfce5d848f00b702654a`. `TaskBrief` rejected the interaction language, source languages, timezone and per-deliverable language mapping. The reviewed brief now validates those optional fields and binds them into the approval digest. Historical briefs keep their original digest. Six focused schema tests cover the original failure, a revised language changing the digest, and invalid context.
+
+Repository verification requires CI on the follow-up commit and an independent current-head approval. Per-step language enforcement, private artifact restart recovery and Arabic preview remain to be implemented and verified. Staging and production qualification remain pending.
+
 ## 11 December 2026 — multilingual personal goals and recurring output
 
 The [Coworker specification](SPEC.md#multilingual-personal-agent-and-coworker) traces an ongoing multilingual goal through the reviewed conversation, goal, automation, Runtime v3 and verified private result. The product supports multilingual workflows. The protected Bangla and English pilot is one evaluation cohort.

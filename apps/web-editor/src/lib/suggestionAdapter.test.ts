@@ -92,3 +92,15 @@ test("resolves repeated mixed-language correction after an emoji with UTF-16 off
     assert.equal(corrected, "🙂 এই draft review করুন। এই draft যাচাই করুন।");
   }
 });
+
+test("uses a complete UTF-16 pair without mixing coordinate systems", () => {
+  const complete = { ...camel, span: { startIndex: 4, endIndex: 9, codePointStartIndex: 4, codePointEndIndex: 9, utf16StartIndex: 5, utf16EndIndex: 10 } };
+  const partial = { ...complete, span: { ...complete.span, utf16EndIndex: undefined } };
+  const normalized = normalizeGatewaySuggestions([complete, partial]);
+  assert.deepEqual(normalized.map(({ span_start, span_end }) => [span_start, span_end]), [[5, 10], [4, 9]]);
+  assert.deepEqual(normalizeGatewaySuggestions(normalized).map(({ span_start, span_end }) => [span_start, span_end]), [[5, 10], [4, 9]]);
+});
+
+test("rejects reversed explicit UTF-16 spans rather than selecting a different coordinate pair", () => {
+  assert.equal(normalizeGatewaySuggestions([{ ...camel, span: { startIndex: 4, endIndex: 9, utf16StartIndex: 10, utf16EndIndex: 5 } }]).length, 0);
+});

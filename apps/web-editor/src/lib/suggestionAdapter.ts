@@ -60,8 +60,13 @@ export function normalizeGatewaySuggestion(value: unknown, index: number, _text 
   const record = asRecord(value);
   if (!record) return null;
   const span = asRecord(record.span);
-  const start = numberValue(span?.codePointStartIndex) ?? numberValue(span?.startIndex) ?? numberValue(record.span_start);
-  const end = numberValue(span?.codePointEndIndex) ?? numberValue(span?.endIndex) ?? numberValue(record.span_end);
+  // The editor operates on JavaScript UTF-16 offsets, not Unicode code points.
+  // Prefer a complete pair so partial metadata cannot mix coordinate systems.
+  const utf16Start = numberValue(span?.utf16StartIndex);
+  const utf16End = numberValue(span?.utf16EndIndex);
+  const hasUtf16Pair = utf16Start !== null && utf16End !== null;
+  const start = hasUtf16Pair ? utf16Start : numberValue(span?.codePointStartIndex) ?? numberValue(span?.startIndex) ?? numberValue(record.span_start);
+  const end = hasUtf16Pair ? utf16End : numberValue(span?.codePointEndIndex) ?? numberValue(span?.endIndex) ?? numberValue(record.span_end);
   if (start === null || end === null || start < 0 || end < start) return null;
 
   const ruleId = stringValue(record.ruleId, stringValue(record.rule_id, "unknown_rule"));
