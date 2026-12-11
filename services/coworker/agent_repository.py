@@ -20,6 +20,7 @@ from .conversation_context import require_admitted_conversation_run_sources
 from .errors import CoworkerError
 from .models import Account, ActionProposal, AgentCodeProposal, AgentCodeReview, AgentCheckpoint, AgentDecision, AgentEvent, AgentOutbox, AgentRun, AgentStep, Artifact, AuditEvent, BrowserCommand, BrowserSession, Connection, ConnectorReadGrant, ConnectorSnapshot, DailyUsage, Document, DocumentVersion, ExternalAction, ModelAttempt, PersonalGoal, SandboxExecution, SandboxSession, Step, Task, ToolInvocation, ToolReceipt, Workspace, utcnow
 from .project_scope import validate_project_document_scope
+from .task_brief_schemas import TaskBrief
 from .repository import aware, iso, not_found
 from .reviewed_skill_registry import WORKER_HEARTBEAT_TTL_SECONDS
 from .worker_claims import add_worker_claim, lock_running_worker
@@ -2178,6 +2179,9 @@ class AgentRepository:
                             draft.output["draft"], ensure_ascii=False, sort_keys=True, separators=(",", ":")
                         )
                         safe_summary["result_excerpt"] = encoded[:1800]
+                        if step.input.get("reviewed_deliverable"):
+                            safe_summary["deliverable"] = step.input["reviewed_deliverable"]
+                            safe_summary["output_language"] = task.output_language
                 status = (
                     "provider_confirmed"
                     if receipt.resource_type == "action" and safe_summary.get("provider_confirmed") is True
@@ -2451,6 +2455,26 @@ class AgentRepository:
                 )
             if not spec.enabled(self.settings):
                 raise CoworkerError("tool_not_supported", "A required Agent tool is not enabled in this runtime.", 409)
+            # Language selections are part of the reviewed, durable task contract.
+            raw_brief = (run.reviewed_brief or {}).get("brief")
+            brief = TaskBrief.model_validate(raw_brief) if raw_brief else None
+            bound_deliverable = None
+            if brief is not None and brief.deliverable_languages and spec.kind == "task":
+                if objective in brief.deliverables:
+                    bound_deliverable = objective
+                    expected_language = brief.deliverable_languages.get(objective, run.output_language)
+                    if output_language is not None and output_language.lower() != expected_language.lower():
+                        raise CoworkerError("reviewed_language_mismatch", "The selected language differs from the reviewed deliverable.", 409)
+                    if actual_name == "report.create" and len(brief.deliverables) > 1:
+                        raise CoworkerError("reviewed_deliverable_scope", "Use separate tools for separately reviewed deliverables.", 409)
+                    previous = db.scalars(select(AgentStep).where(
+                        AgentStep.run_id == run.id, AgentStep.owner_id == owner,
+                    )).all()
+                    if any(item.input.get("reviewed_deliverable") == objective for item in previous):
+                        raise CoworkerError("reviewed_deliverable_duplicate", "This deliverable already has a durable step.", 409)
+                    arguments["output_language"] = expected_language
+                elif spec.skill_id != "research":
+                    raise CoworkerError("reviewed_deliverable_scope", "Select an exact reviewed deliverable name.", 409)
             validated = spec.validate(arguments)
             normalized_arguments = validated.model_dump(mode="json")
             prior_invocations = db.scalars(select(ToolInvocation).where(
@@ -2469,7 +2493,8 @@ class AgentRepository:
             step = AgentStep(
                 id=str(uuid4()), run_id=run.id, owner_id=owner, ordinal=ordinal,
                 tool_name=spec.name, state="planned",
-                input={"arguments": normalized_arguments, "v3_objective": objective},
+                input={"arguments": normalized_arguments, "v3_objective": objective,
+                       **({"reviewed_deliverable": bound_deliverable} if bound_deliverable is not None else {})},
                 output={},
                 depends_on_ordinals=self._dependency_ordinals(db, run.id, owner, ordinal, planned),
             )
@@ -2584,6 +2609,29 @@ class AgentRepository:
                 if summary.get("has_missing_information") is True:
                     return False
                 if receipt.resource_type == "action" and summary.get("provider_confirmed") is not True:
+                    return False
+            raw_brief = (run.reviewed_brief or {}).get("brief")
+            brief = TaskBrief.model_validate(raw_brief) if raw_brief else None
+            if brief is not None and brief.deliverable_languages:
+                verified = set()
+                for receipt in receipt_rows:
+                    invocation = db.get(ToolInvocation, receipt.invocation_id)
+                    step = db.get(AgentStep, invocation.step_id) if invocation is not None else None
+                    name = step.input.get("reviewed_deliverable") if step is not None else None
+                    if name not in brief.deliverables:
+                        continue
+                    task = db.get(Task, receipt.resource_id) if receipt.resource_type == "task" else None
+                    expected = brief.deliverable_languages.get(name, run.output_language)
+                    if (name in verified or receipt.owner_id != run.owner_id or
+                            invocation.owner_id != run.owner_id or step.owner_id != run.owner_id or
+                            invocation.run_id != run.id or step.run_id != run.id or
+                            task is None or task.owner_id != run.owner_id or task.agent_run_id != run.id or
+                            task.agent_step_id != step.id or task.state != "completed" or
+                            task.output_language.lower() != expected.lower() or
+                            receipt.summary.get("artifact_count", 0) < 1):
+                        return False
+                    verified.add(name)
+                if verified != set(brief.deliverables):
                     return False
             return incomplete == 0
 
