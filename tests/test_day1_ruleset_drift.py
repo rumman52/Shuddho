@@ -91,10 +91,10 @@ def test_wrong_or_malformed_sha_cannot_pass():
         analyze(branch(), live(), policy(), expected_main_sha="deadbeef")
 
 
-def test_policy_weakened_in_checkout_is_rejected_before_comparison():
+def test_inconsistent_pull_request_settings_are_rejected_before_comparison():
     changed = policy()
     changed["rules"][2]["parameters"]["required_approving_review_count"] = 0
-    with pytest.raises(EvidenceError, match="independent current-head"):
+    with pytest.raises(EvidenceError, match="pull request settings are inconsistent"):
         analyze(branch(), live(), changed, expected_main_sha=SHA)
 
 

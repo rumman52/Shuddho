@@ -104,7 +104,7 @@ def _validate_candidate(policy: object) -> dict:
         or not _has_required_rules(policy)
         or policy.get("bypass_actors") != []
     ):
-        raise ApplyMainRulesetError("candidate policy does not satisfy V-01 required checks, independent review, and no-bypass rules")
+        raise ApplyMainRulesetError("candidate policy does not satisfy V-01 pull request, required-check, and no-bypass rules")
     check_rules = [rule for rule in rules if rule.get("type") == "required_status_checks"]
     check_parameters = check_rules[0].get("parameters") if len(check_rules) == 1 else None
     if not isinstance(check_parameters, dict) or check_parameters.get("do_not_enforce_on_create") is not False:
@@ -185,10 +185,24 @@ def _is_compliant_existing(rule: object) -> bool:
     )
 
 
+def _matches_review_policy(ruleset: dict, policy: dict) -> bool:
+    observed = next(rule["parameters"] for rule in ruleset["rules"] if rule["type"] == "pull_request")
+    expected = next(rule["parameters"] for rule in policy["rules"] if rule["type"] == "pull_request")
+    return all(
+        observed.get(key) == expected[key]
+        for key in (
+            "required_approving_review_count",
+            "dismiss_stale_reviews_on_push",
+            "require_last_push_approval",
+        )
+    )
+
+
 def _verify_applied_state(
     root: str,
     token: str,
     *,
+    expected_policy: dict,
     expected_id: int | None = None,
     expected_name: str | None = None,
 ) -> dict:
@@ -210,6 +224,8 @@ def _verify_applied_state(
         raise ApplyMainRulesetError(f"main branch or ruleset did not pass the read-only audit: {exc}") from exc
     if matched_id != ruleset_id or not _is_compliant_existing(readback):
         raise ApplyMainRulesetError("read-back policy does not satisfy the V-01 contract")
+    if not _matches_review_policy(readback, expected_policy):
+        raise ApplyMainRulesetError("read-back review settings differ from the requested policy")
     return readback
 
 
@@ -246,7 +262,11 @@ def apply_main_ruleset(
         raise ApplyMainRulesetError("multiple active rulesets may target main; manual policy reconciliation is required")
     if main_rulesets:
         existing = main_rulesets[0]
-        if branch["protected"] is True and _is_compliant_existing(existing):
+        if (
+            branch["protected"] is True
+            and _is_compliant_existing(existing)
+            and _matches_review_policy(existing, candidate)
+        ):
             try:
                 matched_id = audit_governance(branch, [existing])
             except GovernanceAuditError as exc:
@@ -290,7 +310,9 @@ def apply_main_ruleset(
         # its response was lost, so reconcile by reading state before telling
         # the operator anything that could trigger a duplicate create.
         try:
-            recovered = _verify_applied_state(root, token, expected_name=candidate["name"])
+            recovered = _verify_applied_state(
+                root, token, expected_policy=candidate, expected_name=candidate["name"],
+            )
         except ApplyMainRulesetError as verify_error:
             raise ApplyMainRulesetError(
                 f"ruleset POST outcome is uncertain ({post_error}); read-back did not prove success "
@@ -309,7 +331,9 @@ def apply_main_ruleset(
     ruleset_id = created.get("id") if isinstance(created, dict) else None
     if type(ruleset_id) is not int or ruleset_id < 1:
         try:
-            recovered = _verify_applied_state(root, token, expected_name=candidate["name"])
+            recovered = _verify_applied_state(
+                root, token, expected_policy=candidate, expected_name=candidate["name"],
+            )
         except ApplyMainRulesetError as verify_error:
             raise ApplyMainRulesetError(
                 f"ruleset POST returned no valid id; outcome is uncertain ({verify_error}); "
@@ -326,7 +350,9 @@ def apply_main_ruleset(
         }
 
     try:
-        readback = _verify_applied_state(root, token, expected_id=ruleset_id, expected_name=candidate["name"])
+        readback = _verify_applied_state(
+            root, token, expected_policy=candidate, expected_id=ruleset_id, expected_name=candidate["name"],
+        )
     except ApplyMainRulesetError as exc:
         raise ApplyMainRulesetError(
             f"ruleset {ruleset_id} was created but read-back verification failed: {exc}; "

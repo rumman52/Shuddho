@@ -26,10 +26,9 @@ Official documentation: https://docs.github.com/en/rest/repos/rules#get-a-reposi
    verify `test-and-build`, `coworker`, `governance-audit` and
    `ci-merge-gate` conclusions are successful on that same run.
    Staging source validation must reject pending/old/failed runs.
-5. Independently verify the effective native protection with a harmless
-   **negative-control PR** (pending/red checks and no independent
-   approval cannot merge) and a **positive-control PR** (current-head
-   checks and independent approval permit merge). Record evidence in
+5. Verify the effective native protection with a harmless negative-control PR
+   whose checks are pending or failing and a positive-control PR with green
+   current-head checks and zero approvals. Record evidence in
    issue #484. No CI result or audit can replace this operator test.
 
 ## Missing App inputs and existing main ruleset: operator checklist
@@ -56,19 +55,20 @@ Official documentation: https://docs.github.com/en/rest/repos/rules#get-a-reposi
   ```
 
   Do not pass `--apply` for WP01. Review the fingerprint and drift against
-  `infra/github/main-ruleset.json`; do not create a second ruleset or weaken
-  existing stronger restrictions.
-- An administrator must reconcile the existing native rule to PR-only main,
-  at least one independent approval, stale-review dismissal, last-push
-  approval, resolved review threads and strict required first-party
-  `test-and-build`, `coworker`, and `ci-merge-gate` checks (Actions integration
-  15368). Preserve deletion/non-fast-forward restrictions, no ordinary
-  bypass, and separately authorized, audited break-glass only.
+  `infra/github/main-ruleset.json`.
+- After the CI workflow change reaches `main`, edit the existing
+  **Shuddho main review and CI** ruleset. Keep **Require a pull request before
+  merging** enabled. Set required approvals to **0** and turn off stale-review
+  dismissal and approval of the most recent reviewable push. Keep conversation
+  resolution, strict first-party `test-and-build`, `coworker`, and
+  `ci-merge-gate` checks, deletion and force-push restrictions, and the empty
+  bypass list. The push audit accepts the previous review policy during this
+  transition. Use the offline drift report to confirm the intended settings.
 - Re-run the protected main governance audit only once the App inputs are
   configured. The read-only audit is not native merge-control proof. Verify
-  pending/red, missing/stale approval and unresolved-thread denials, plus
-  eligibility of a current-head green independently reviewed harmless PR.
-  Record the rule, SHA, check and review IDs without secrets in #484 and #727.
+  pending/red checks and unresolved threads block merges. Verify eligibility
+  with a harmless PR that has green current-head checks and zero approvals.
+  Record the rule, SHA and check IDs without secrets in #484 and #727.
   No actual merge or production activation is authorized by this checklist.
 
 ## Staging work remains separately gated
@@ -111,12 +111,12 @@ The tool exits **1** for configuration drift, **2** for untrusted/malformed
 input, and **0** only for a configuration *candidate*. Even a zero exit
 prints \`qualified=false\`: administrator-authenticated effective-rule
 inspection, protected GitHub App audit credentials, exact-head CI,
-independent review, and native denied/permitted merge-control exercises are
+and native denied/permitted merge-control exercises are
 still required. This is a diagnostic complement to
 \`main_protection_audit.py\`, not an alternate release gate.
 
 The compared policy is always loaded from the checked-in
-\`infra/github/main-ruleset.json\` by default; weakening that policy causes
-the diagnostic to reject the input. Inputs are bounded and output is
+\`infra/github/main-ruleset.json\` by default. The diagnostic rejects policies
+with inconsistent review settings or weaker required checks. Inputs are bounded and output is
 created once with private permissions. Never commit the captured
 administrator readbacks or evidence files.

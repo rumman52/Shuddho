@@ -98,17 +98,13 @@ def test_reuse_rejects_untrusted_scope_evidence(name, conclusion):
         reuse.tested_jobs(response("jobs", values), complete=True)
 
 
-def test_review_run_keeps_required_check_names_and_polls_without_running_suites():
+def test_pull_request_ci_keeps_the_native_required_check_names():
     workflow = Path(".github/workflows/ci.yml").read_text()
-    assert "github.event_name == 'pull_request_review' && 'review' || 'checks'" in workflow
     for name in ("test-and-build", "frontend", "coworker", "browser-qualification", "postgres-18-qualification"):
         job = workflow.split(f"\n  {name}:\n", 1)[1].split("    steps:\n", 1)[0]
         assert "needs: pr-base-ancestry" in job
         assert "github.event_name == 'pull_request'" in job
         assert "github.event_name == 'push'" in job
     for name in ("test-and-build", "coworker"):
-        assert f"'Omitted {name} on review' || '{name}'" in workflow
-    reuse_step, review_step = workflow.split("      - name: Reuse exact PR test results on a review", 1)[1].split("      - name: Require independent current-head review", 1)
-    assert "if: github.event_name == 'pull_request_review'" in reuse_step
-    assert "--head-sha \"$PR_HEAD_SHA\" --merge-sha \"$GITHUB_SHA\"" in reuse_step
-    assert "scripts.independent_review_gate" in review_step
+        assert f"\n  {name}:\n    name: {name}\n" in workflow
+    assert "scripts.pr_ci_reuse" not in workflow
