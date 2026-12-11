@@ -154,6 +154,7 @@ class AutomationCreate(AutomationModel):
 
 class AutomationPatch(AutomationModel):
     expected_revision: int = Field(ge=1)
+    goal_revision: int | None = Field(default=None, ge=1)
     timezone: str | None = Field(default=None, min_length=1, max_length=64)
     schedule: AutomationTrigger | None = None
     run_profile: Literal["goal", "reminder", "briefing", "meeting", "email", "deadline", "proactive"] | None = None
@@ -180,7 +181,7 @@ class AutomationPatch(AutomationModel):
         fields = self.model_fields_set - {"expected_revision"}
         if not fields:
             raise ValueError("Patch at least one automation field")
-        required = {"timezone", "schedule", "run_profile", "connector_read_grant_ids", "tool_allowlist", "output_language", "overlap_policy", "catchup_window_seconds"}
+        required = {"goal_revision", "timezone", "schedule", "run_profile", "connector_read_grant_ids", "tool_allowlist", "output_language", "overlap_policy", "catchup_window_seconds"}
         if any(field in fields and getattr(self, field) is None for field in required):
             raise ValueError("Required automation fields cannot be null")
         return self

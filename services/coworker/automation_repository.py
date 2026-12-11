@@ -869,10 +869,25 @@ class AutomationRepository:
             self._validate_email_profile(
                 db, owner, dict(row.schedule), row.run_profile, list(row.connector_read_grant_ids or [])
             )
-            current_goal = db.scalar(select(PersonalGoal).where(
+            current_goal_query = select(PersonalGoal).where(
                 PersonalGoal.id == row.goal_id,
                 PersonalGoal.owner_id == owner,
-            ))
+            )
+            if "goal_revision" in fields:
+                current_goal_query = current_goal_query.with_for_update()
+            current_goal = db.scalar(current_goal_query)
+            if "goal_revision" in fields:
+                # Rebinding is an explicit review of the same owner's current
+                # goal; never silently adopt a changed objective or grants.
+                if row.run_profile != "briefing" or row.schedule.get("kind") not in {"daily", "weekly"}:
+                    raise CoworkerError("goal_revision_scope", "Only recurring project briefings support goal revision rebinding.", 409)
+                if current_goal is None:
+                    raise not_found()
+                if current_goal.revision != request.goal_revision:
+                    raise CoworkerError("goal_revision_conflict", "Review the latest goal revision before scheduling it.", 409)
+                if current_goal.state != "active":
+                    raise CoworkerError("goal_not_active", "Only an active goal can be automated.", 409)
+                row.goal_revision = current_goal.revision
             if row.run_profile == "briefing":
                 if row.expires_at is None:
                     raise CoworkerError(
