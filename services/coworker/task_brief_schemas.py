@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from .goal_schemas import _safe_text
@@ -18,6 +19,8 @@ MEMORY_BOUND_BRIEF_VERSION = 2
 MAX_TASK_MEMORY_PINS = 10
 MAX_RELEVANT_MESSAGE_IDS = 12
 MAX_REVIEWED_TASK_BRIEF_BYTES = 16_000
+LANGUAGE_TAG_PATTERN = r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*"
+LanguageTag = Annotated[str, Field(max_length=35, pattern=rf"^{LANGUAGE_TAG_PATTERN}$")]
 
 
 class TaskBriefSnapshotTooLarge(ValueError):
@@ -58,7 +61,11 @@ class TaskBrief(BaseModel):
     source_ids: list[UUID] = Field(default_factory=list, max_length=5)
     # Omission preserves the historical single-origin digest contract.
     relevant_message_ids: list[UUID] | None = Field(default=None, max_length=MAX_RELEVANT_MESSAGE_IDS)
-    output_language: str = Field(default="auto", max_length=35, pattern=r"^(auto|[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*)$")
+    output_language: str = Field(default="auto", max_length=35, pattern=rf"^(auto|{LANGUAGE_TAG_PATTERN})$")
+    interaction_language: LanguageTag | None = None
+    source_languages: list[LanguageTag] | None = Field(default=None, max_length=10)
+    timezone: str | None = Field(default=None, min_length=1, max_length=64)
+    deliverable_languages: dict[str, LanguageTag] | None = Field(default=None, max_length=10)
 
     @field_validator("objective")
     @classmethod
@@ -90,6 +97,22 @@ class TaskBrief(BaseModel):
             raise ValueError("Duplicated source selection")
         return value
 
+    @field_validator("timezone")
+    @classmethod
+    def valid_timezone(cls, value: str | None) -> str | None:
+        if value is not None:
+            try:
+                ZoneInfo(value)
+            except (ValueError, ZoneInfoNotFoundError) as error:
+                raise ValueError("Use a valid IANA timezone") from error
+        return value
+
+    @model_validator(mode="after")
+    def bind_deliverable_languages(self):
+        if self.deliverable_languages and self.deliverable_languages.keys() - set(self.deliverables):
+            raise ValueError("Deliverable languages must refer to named deliverables")
+        return self
+
 class TaskBriefSuggestion(BaseModel):
     model_config = ConfigDict(extra="forbid")
     state: Literal["ready", "needs_input"]
@@ -113,11 +136,8 @@ class TaskBriefPreviewRequest(TaskBriefProposeRequest, TaskBriefMemorySelection)
     brief: TaskBrief
 
 def canonical_brief_data(brief: TaskBrief) -> dict:
-    # Do not inject a new null field into historical serialized briefs.
-    data = brief.model_dump(mode="json")
-    if brief.relevant_message_ids is None:
-        data.pop("relevant_message_ids", None)
-    return data
+    # Preserve historical digests when an optional field is omitted.
+    return brief.model_dump(mode="json", exclude_none=True)
 
 
 def canonical_brief_digest(brief: TaskBrief, pins: list[dict], project: dict, *,
