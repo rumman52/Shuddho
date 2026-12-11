@@ -123,17 +123,16 @@ def test_reviewer_comment_does_not_withdraw_previous_approval():
     ) == "independent-maintainer"
 
 
-def test_ci_merge_gate_requires_review_and_rechecks_after_review_events():
+def test_ci_merge_gate_finishes_without_review_events_or_credentials():
     from pathlib import Path
 
     workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
-    assert "pull_request_review:" in workflow
-    assert "types: [submitted, dismissed]" in workflow
-    assert "pull-requests: read" in workflow
-    assert "Require independent current-head review" in workflow
-    assert "python -m scripts.independent_review_gate" in workflow
-    assert "github.event.pull_request.head.sha" in workflow
-    assert "GITHUB_TOKEN: ${{ github.token }}" in workflow
+    assert "pull_request_review:" not in workflow
+    gate = workflow.split("\n  ci-merge-gate:\n", 1)[1].split("\n\n  ", 1)[0]
+    assert "Require complete CI success" in gate
+    assert "permissions: {}" in gate
+    assert "scripts.independent_review_gate" not in gate
+    assert "GITHUB_TOKEN" not in gate
 
 
 def test_malformed_mixed_review_ids_fail_with_explicit_gate_error():

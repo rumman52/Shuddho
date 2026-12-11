@@ -24,6 +24,7 @@ from scripts.apply_main_ruleset import (
     ApplyMainRulesetError,
     _is_compliant_existing,
     _list_main_target_rulesets,
+    _matches_review_policy,
     _request_json,
     _validate_candidate,
     _verify_applied_state,
@@ -249,7 +250,7 @@ def reconcile_main_ruleset(
     observed = ruleset_fingerprint(existing)
     if expected_current_ruleset_sha256 is not None and observed != expected_current_ruleset_sha256:
         raise ApplyMainRulesetError("ruleset configuration changed since dry-run; restart review")
-    if _is_compliant_existing(existing):
+    if _is_compliant_existing(existing) and _matches_review_policy(existing, reviewed):
         return {
             "status": "already_configured", "ruleset_id": RULESET_ID,
             "observed_sha256": observed, "qualified": False,
@@ -289,7 +290,7 @@ def reconcile_main_ruleset(
         # A lost response can follow a committed PUT. Never blindly repeat it.
         try:
             readback = _verify_applied_state(
-                root, token, expected_id=RULESET_ID, expected_name=EXPECTED_RULESET_NAME,
+                root, token, expected_policy=target, expected_id=RULESET_ID, expected_name=EXPECTED_RULESET_NAME,
             )
         except ApplyMainRulesetError as verify_error:
             raise ApplyMainRulesetError(
@@ -304,7 +305,7 @@ def reconcile_main_ruleset(
         }
     try:
         readback = _verify_applied_state(
-            root, token, expected_id=RULESET_ID, expected_name=EXPECTED_RULESET_NAME,
+            root, token, expected_policy=target, expected_id=RULESET_ID, expected_name=EXPECTED_RULESET_NAME,
         )
     except ApplyMainRulesetError as error:
         raise ApplyMainRulesetError(

@@ -15,6 +15,8 @@ from pathlib import Path
 import re
 import stat
 
+from scripts.main_protection_audit import _review_settings_valid
+
 REPOSITORY = "rumman52/Shuddho"
 RULESET_ID = 27324410
 ACTIONS_INTEGRATION_ID = 15368
@@ -110,11 +112,8 @@ def validate_reviewed_policy(policy: object) -> dict:
         if _rule(p, name) is None:
             raise EvidenceError(f"reviewed policy missing unique {name} rule")
     rev = _parameters(p, "pull_request")
-    if not _typed_int(rev.get("required_approving_review_count")) or any(
-        rev.get(flag) is not True
-        for flag in ("dismiss_stale_reviews_on_push", "require_last_push_approval", "required_review_thread_resolution")
-    ):
-        raise EvidenceError("reviewed policy requires independent current-head approvals")
+    if not _review_settings_valid(rev) or rev.get("required_review_thread_resolution") is not True:
+        raise EvidenceError("reviewed pull request settings are inconsistent")
     status = _parameters(p, "required_status_checks")
     if status.get("strict_required_status_checks_policy") is not True or status.get("do_not_enforce_on_create") is not False:
         raise EvidenceError("reviewed policy requires strict checks on created branches")
@@ -199,12 +198,12 @@ def analyze(branch: object, live_ruleset: object, policy: object, *, expected_ma
     reviews = _parameters(r, "pull_request")
     expected_reviews = _parameters(reviewed, "pull_request")
     require(
-        _typed_int(reviews.get("required_approving_review_count"))
-        and reviews["required_approving_review_count"] >= expected_reviews["required_approving_review_count"],
+        _typed_int(reviews.get("required_approving_review_count"), minimum=0)
+        and reviews["required_approving_review_count"] == expected_reviews["required_approving_review_count"],
         "reviews.independent_approval_count",
     )
     for flag in ("dismiss_stale_reviews_on_push", "require_last_push_approval", "required_review_thread_resolution"):
-        require(reviews.get(flag) is True, f"reviews.{flag}")
+        require(reviews.get(flag) is expected_reviews[flag], f"reviews.{flag}")
     check_params = _parameters(r, "required_status_checks")
     require(check_params.get("strict_required_status_checks_policy") is True, "checks.strict_current_head")
     require(check_params.get("do_not_enforce_on_create") is False, "checks.enforce_on_create")

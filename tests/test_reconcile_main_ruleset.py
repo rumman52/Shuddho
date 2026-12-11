@@ -137,7 +137,9 @@ def test_apply_updates_once_after_confirmations_and_verifies_same_id(api):
         "include": ["refs/heads/main"], "exclude": [],
     }
     review = next(row["parameters"] for row in submitted["rules"] if row["type"] == "pull_request")
-    assert review["required_approving_review_count"] == 1
+    assert review["required_approving_review_count"] == 0
+    assert review["require_last_push_approval"] is False
+    assert review["required_review_thread_resolution"] is True
     assert review["allowed_merge_methods"] == ["merge", "squash", "rebase"]
     checks = next(row["parameters"] for row in submitted["rules"] if row["type"] == "required_status_checks")
     assert checks["strict_required_status_checks_policy"] is True
@@ -242,6 +244,27 @@ def test_already_compliant_does_not_put_or_claim_enforcement(api):
     assert report["status"] == "already_configured"
     assert report["qualified"] is False
     assert api["writes"] == []
+
+
+def test_optional_review_rollout_rejects_readback_that_keeps_mandatory_approval(api):
+    api["current"] = {
+        **policy(), "id": reconcile.RULESET_ID,
+        "source": REPO, "source_type": "Repository",
+    }
+    api["current"]["rules"][2]["parameters"].update(
+        required_approving_review_count=1,
+        dismiss_stale_reviews_on_push=True,
+        require_last_push_approval=True,
+    )
+    dry_run = call()
+    assert dry_run["status"] == "dry_run"
+    api["commit_put"] = False
+    with pytest.raises(ApplyMainRulesetError, match="authoritative read-back failed"):
+        call(
+            apply=True, expected_current_ruleset_sha256=dry_run["observed_sha256"],
+            confirm_repository=REPO, confirm_ruleset_id=reconcile.RULESET_ID,
+        )
+    assert len(api["writes"]) == 1
 
 
 def test_lost_put_response_with_verified_readback_is_not_retried(api):

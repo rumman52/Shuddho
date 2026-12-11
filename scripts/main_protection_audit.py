@@ -81,6 +81,18 @@ def _active_main_ruleset(rule: dict) -> bool:
     return _targets_main(rule) and rule.get("bypass_actors") == []
 
 
+def _review_settings_valid(parameters: dict, dismiss_key: str = "dismiss_stale_reviews_on_push") -> bool:
+    """Accept the previous required-review policy during the optional-review rollout."""
+    count = parameters.get("required_approving_review_count")
+    if type(count) is not int or count < 0:
+        return False
+    last_push = parameters.get("require_last_push_approval")
+    dismiss_stale = parameters.get(dismiss_key)
+    if count == 0:
+        return last_push is False and type(dismiss_stale) is bool
+    return last_push is True and dismiss_stale is True
+
+
 def _has_required_rules(rule: dict) -> bool:
     rules = rule.get("rules")
     if not isinstance(rules, list):
@@ -113,10 +125,7 @@ def _has_required_rules(rule: dict) -> bool:
     def valid_reviews(p):
         return (
             isinstance(p, dict)
-            and type(p.get("required_approving_review_count")) is int
-            and p["required_approving_review_count"] >= 1
-            and p.get("dismiss_stale_reviews_on_push") is True
-            and p.get("require_last_push_approval") is True
+            and _review_settings_valid(p)
             and p.get("required_review_thread_resolution") is True
         )
 
