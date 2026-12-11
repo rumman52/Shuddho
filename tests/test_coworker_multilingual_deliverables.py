@@ -8,7 +8,7 @@ def test_reviewed_brief_binds_each_deliverable_language_without_collapsing_conte
         "objective": "এই নোটগুলো থেকে বাংলায় সিদ্ধান্তগুলো লেখো। টিমের জন্য ইংরেজিতে একটা ইমেইল ড্রাফট করো।",
         "constraints": ["Keep names, amounts, and deadlines grounded in the notes."],
         "deliverables": ["বাংলা সিদ্ধান্তের brief", "English email draft"],
-        "source_ids": ["source-one", "source-two"],
+        "source_ids": ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"],
         "output_language": "auto",
         "interaction_language": "bn",
         "source_languages": ["bn", "en"],
@@ -28,4 +28,4 @@ def test_reviewed_brief_binds_each_deliverable_language_without_collapsing_conte
         "English email draft": "en",
     }
     assert brief.output_language == "auto"
-    assert len(canonical_brief_digest(brief)) == 64
+    assert len(canonical_brief_digest(brief, [], {}, owner_id="synthetic-owner", conversation_id="synthetic-conversation", message_id="synthetic-message", sequence=1)) == 64
