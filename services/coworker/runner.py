@@ -165,6 +165,8 @@ class DocumentRunner:
                     "objective": brief.objective,
                     "constraints": list(brief.constraints),
                     "deliverables": list(brief.deliverables),
+                    **{key: value for key, value in brief.model_dump(mode="json", exclude_none=True).items()
+                       if key in {"interaction_language", "source_languages", "timezone", "deliverable_languages"}},
                 }
             steering_instructions = [
                 {"revision": item["revision"], "instruction": item["instruction"]}

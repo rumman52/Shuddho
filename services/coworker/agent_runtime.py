@@ -12,7 +12,7 @@ from .agent_planner import deterministic_plan, intelligent_tool_names, proposal_
 from .agent_tools import tool
 from .agent_planning_model import DeepSeekAgentPlanner, PlannerFailure
 from .agent_schemas import AgentObservation
-from .task_brief_schemas import TaskBrief
+from .task_brief_schemas import TaskBrief, canonical_brief_data
 from .errors import CoworkerError
 from .context_policy import filter_sensitive
 from .runner import DocumentRunner
@@ -237,9 +237,9 @@ class AgentRuntime:
             },
             "context": context_payload,
             "reviewed_brief": (
-                TaskBrief.model_validate(
+                canonical_brief_data(TaskBrief.model_validate(
                     (run.get("reviewed_brief") or {})["brief"]
-                ).model_dump(mode="json")
+                ))
                 if (run.get("reviewed_brief") or {}).get("brief") else None
             ),
         }
