@@ -19,7 +19,7 @@ from .config import Settings
 from .conversation_context import require_admitted_conversation_run_sources
 from .errors import CoworkerError
 from .models import Account, ActionProposal, AgentCodeProposal, AgentCodeReview, AgentCheckpoint, AgentDecision, AgentEvent, AgentOutbox, AgentRun, AgentStep, Artifact, AuditEvent, BrowserCommand, BrowserSession, Connection, ConnectorReadGrant, ConnectorSnapshot, DailyUsage, Document, DocumentVersion, ExternalAction, ModelAttempt, PersonalGoal, SandboxExecution, SandboxSession, Step, Task, ToolInvocation, ToolReceipt, Workspace, utcnow
-from .project_scope import validate_project_document_scope
+from .project_scope import require_admitted_briefing_sources, validate_project_document_scope
 from .task_brief_schemas import TaskBrief
 from .repository import aware, iso, not_found
 from .reviewed_skill_registry import WORKER_HEARTBEAT_TTL_SECONDS
@@ -1349,6 +1349,7 @@ class AgentRepository:
                 )
             if db.scalar(select(Account.id).where(Account.id == run.owner_id).with_for_update()) is None:
                 raise not_found()
+            require_admitted_briefing_sources(db, run)
             goal_remaining = self._goal_planner_tokens_remaining(db, run, lock=True)
             if goal_remaining is not None and reserve_tokens > goal_remaining:
                 raise CoworkerError(
@@ -2553,6 +2554,7 @@ class AgentRepository:
             # or explicitly pinned memory version. Recheck before retaining a
             # *new* model decision; already-committed decisions replay above.
             require_admitted_conversation_run_sources(db, run)
+            require_admitted_briefing_sources(db, run, lock_owner=True)
             project_context = run.project_context or {}
             if "memory_pins" in project_context:
                 # Import locally to preserve the existing repository dependency

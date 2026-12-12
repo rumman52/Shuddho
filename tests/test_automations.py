@@ -3379,3 +3379,86 @@ def test_one_time_early_worker_admission_is_retryable():
         asyncio.run(activity.accept({"automation_id": str(uuid4()), "revision": 1, "due_at": utcnow().isoformat()}))
     assert error.value.type == "automation_not_due"
     assert error.value.non_retryable is False
+
+
+@pytest.mark.parametrize("revocation", ["unlink", "remove_from_goal", "delete_document"])
+def test_admitted_briefing_rechecks_project_source_before_model_use(
+    automation_container, briefing_context_scope, revocation,
+):
+    """An occurrence is not permanent authority to read a removed project source."""
+    scope = briefing_context_scope
+    client, auth, goal = scope["client"], scope["auth"], scope["goal"]
+    response = client.post(
+        "/api/v1/automations",
+        headers=auth | {"Idempotency-Key": "briefing-revoked-after-admission"},
+        json=briefing_automation_payload(goal),
+    )
+    assert response.status_code == 201, response.text
+    automation = response.json()
+    due = utcnow().replace(microsecond=0)
+    first = automation_container.automations.accept_occurrence(
+        automation["id"], automation["revision"], due,
+    )
+    assert first["state"] == "accepted", first
+    run_id, owner = first["run_id"], scope["owner"]
+    context, _ = automation_container.context.planner_context(owner, run_id)
+    assert scope["approved_text"] in json.dumps(context)
+    if revocation == "remove_from_goal":
+        changed = client.patch(f'/api/v1/goals/{goal["id"]}', headers=auth, json={
+            "expected_revision": goal["revision"], "authorized_resources": [],
+        })
+        assert changed.status_code == 200, changed.text
+    else:
+        with automation_container.repository.sessions.begin() as db:
+            if revocation == "unlink":
+                db.execute(delete(ProjectResource).where(
+                    ProjectResource.project_id == goal["project_id"],
+                    ProjectResource.owner_id == owner,
+                    ProjectResource.resource_type == "document",
+                    ProjectResource.resource_id == scope["document_id"],
+                ))
+            else:
+                db.get(Document, scope["document_id"]).deleted = True
+    with pytest.raises(CoworkerError) as denied_context:
+        automation_container.context.planner_context(owner, run_id)
+    assert denied_context.value.code == "briefing_source_revoked"
+    with pytest.raises(CoworkerError) as denied_reservation:
+        automation_container.agent.reserve_planner(run_id, 64)
+    assert denied_reservation.value.code == "briefing_source_revoked"
+    with automation_container.repository.sessions() as db:
+        run = db.get(AgentRun, run_id)
+        assert run.planner_calls == 0 and run.action_ids == []
+        assert run.input_versions == [scope["version_id"]]
+    replay = automation_container.automations.accept_occurrence(
+        automation["id"], automation["revision"], due,
+    )
+    assert replay["replayed"] and replay["run_id"] == run_id
+
+
+def test_admitted_briefing_keeps_original_language_after_nonscope_goal_revision(
+    automation_container, briefing_context_scope,
+):
+    scope = briefing_context_scope
+    client, auth, goal = scope["client"], scope["auth"], scope["goal"]
+    body = briefing_automation_payload(goal)
+    body["output_language"] = "es"
+    response = client.post(
+        "/api/v1/automations",
+        headers=auth | {"Idempotency-Key": "briefing-original-language"},
+        json=body,
+    )
+    assert response.status_code == 201, response.text
+    automation = response.json()
+    occurrence = automation_container.automations.accept_occurrence(
+        automation["id"], automation["revision"], utcnow().replace(microsecond=0),
+    )
+    assert occurrence["state"] == "accepted"
+    changed = client.patch(f'/api/v1/goals/{goal["id"]}', headers=auth, json={
+        "expected_revision": goal["revision"], "objective": "Prepare future briefings in Arabic.",
+    })
+    assert changed.status_code == 200, changed.text
+    context, _ = automation_container.context.planner_context(scope["owner"], occurrence["run_id"])
+    assert scope["approved_text"] in json.dumps(context)
+    run = automation_container.agent.worker_run(occurrence["run_id"])
+    assert run["output_language"] == "es"
+    assert run["persistent_goal_revision"] == goal["revision"]

@@ -4,7 +4,10 @@ from __future__ import annotations
 from sqlalchemy import select
 
 from .errors import CoworkerError
-from .models import Document, DocumentVersion, Project, ProjectResource, utcnow
+from .models import (
+    Account, AgentRun, AutomationRevision, Document, DocumentVersion,
+    PersonalGoal, PersonalGoalRevision, Project, ProjectResource, utcnow,
+)
 from .repository import aware, not_found
 
 
@@ -104,3 +107,102 @@ def validate_project_document_scope(
             )
 
     return document_ids
+
+def require_admitted_briefing_sources(db, run: AgentRun, *, lock_owner: bool = False) -> None:
+    """Recheck a scheduled briefing's original and still-authorized source scope.
+
+    Keep admitted version and language pins unchanged when a later goal revision
+    only changes instructions. Removing access is different: a historical
+    approval is not permission to read or publish a newly revoked source.
+    Other automation profiles and direct work retain their existing contracts.
+    """
+    if (not run.goal_id or not run.idempotency_key.startswith("automation:")
+            or list(run.tool_allowlist or []) != ["daily_plan.create"]):
+        return
+
+    def revoked():
+        return CoworkerError(
+            "briefing_source_revoked",
+            "A reviewed briefing source is no longer authorized. Review the goal before continuing.",
+            409,
+        )
+
+    try:
+        _, automation_id, revision_text, _ = run.idempotency_key.split(":", 3)
+        revision = int(revision_text)
+    except (ValueError, TypeError):
+        raise revoked() from None
+    admission = db.scalar(select(AutomationRevision).where(
+        AutomationRevision.automation_id == automation_id,
+        AutomationRevision.revision == revision,
+        AutomationRevision.owner_id == run.owner_id,
+    ))
+    if admission is None or not isinstance(admission.snapshot, dict):
+        raise revoked()
+    if admission.snapshot.get("run_profile") != "briefing":
+        return
+    if (admission.snapshot.get("goal_id") != run.goal_id
+            or admission.snapshot.get("goal_revision") != run.goal_revision
+            or admission.snapshot.get("output_language") != run.output_language):
+        raise revoked()
+    if lock_owner and db.scalar(select(Account.id).where(
+        Account.id == run.owner_id,
+    ).with_for_update()) is None:
+        raise revoked()
+
+    original = db.scalar(select(PersonalGoalRevision).where(
+        PersonalGoalRevision.goal_id == run.goal_id,
+        PersonalGoalRevision.revision == run.goal_revision,
+        PersonalGoalRevision.owner_id == run.owner_id,
+    ))
+    current = db.scalar(select(PersonalGoal).where(
+        PersonalGoal.id == run.goal_id,
+        PersonalGoal.owner_id == run.owner_id,
+        PersonalGoal.workspace_id == run.workspace_id,
+    ).execution_options(populate_existing=True))
+    if (original is None or not isinstance(original.snapshot, dict)
+            or current is None or current.state not in {"active", "paused"}):
+        raise revoked()
+    project_id = original.snapshot.get("project_id")
+    if not project_id or current.project_id != project_id:
+        raise revoked()
+    if db.scalar(select(Project.id).where(
+        Project.id == project_id, Project.owner_id == run.owner_id,
+        Project.deleted.is_(False),
+    )) is None:
+        raise revoked()
+
+    def document_ids(resources):
+        return {item["reference"] for item in resources
+                if isinstance(item, dict) and item.get("kind") == "document"
+                and isinstance(item.get("reference"), str)}
+
+    approved = document_ids(original.snapshot.get("authorized_resources") or [])
+    still_approved = document_ids(current.authorized_resources or [])
+    versions = list(run.input_versions or [])
+    if not versions or len(versions) != len(set(versions)):
+        raise revoked()
+    pinned = db.execute(select(DocumentVersion, Document).join(
+        Document, Document.id == DocumentVersion.document_id,
+    ).where(
+        DocumentVersion.id.in_(versions), DocumentVersion.owner_id == run.owner_id,
+        DocumentVersion.state == "uploaded", Document.owner_id == run.owner_id,
+        Document.workspace_id == run.workspace_id, Document.deleted.is_(False),
+    )).all()
+    now = utcnow()
+    if len(pinned) != len(versions) or any(
+        version.expires_at is not None and aware(version.expires_at) <= now
+        for version, _ in pinned
+    ):
+        raise revoked()
+    pinned_documents = {document.id for _, document in pinned}
+    if pinned_documents != approved or not pinned_documents.issubset(still_approved):
+        raise revoked()
+    linked = set(db.scalars(select(ProjectResource.resource_id).where(
+        ProjectResource.project_id == project_id,
+        ProjectResource.owner_id == run.owner_id,
+        ProjectResource.resource_type == "document",
+        ProjectResource.resource_id.in_(pinned_documents),
+    )).all())
+    if linked != pinned_documents:
+        raise revoked()
