@@ -1798,6 +1798,15 @@ class Repository:
         """Revalidate the exact admitted source versions at worker use/finalization."""
         if task.state in TERMINAL:
             return []
+        if task.agent_run_id and task_skill_for_version(task.workflow_version).id == "daily_plan":
+            from .project_scope import require_admitted_briefing_sources
+            parent = db.scalar(select(AgentRun).where(
+                AgentRun.id == task.agent_run_id, AgentRun.owner_id == task.owner_id,
+                AgentRun.workspace_id == task.workspace_id,
+            ))
+            if parent is None:
+                raise CoworkerError("task_run_scope", "The task's run could not be verified.", 409)
+            require_admitted_briefing_sources(db, parent)
         now = utcnow()
         documents = []
         for version_id in task.input_versions or []:
@@ -1906,6 +1915,8 @@ class Repository:
         ).execution_options(populate_existing=True))
         if run is None:
             raise CoworkerError("task_run_scope", "The task's run could not be verified.", 409)
+        from .project_scope import require_admitted_briefing_sources
+        require_admitted_briefing_sources(db, run)
         context = run.project_context or {}
         reviewed = run.reviewed_brief or {}
         if not isinstance(context, dict) or not isinstance(reviewed, dict):
