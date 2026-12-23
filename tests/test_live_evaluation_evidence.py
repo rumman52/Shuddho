@@ -403,3 +403,140 @@ def test_canonical_release_rejects_report_with_contradictory_model_or_budget(kin
                               rollout_sha256="b" * 64)
     assert result["decision"] == "NO-GO"
     assert kind in result["staging"]["missing"]
+
+
+@pytest.fixture(params=["scripts.agent_eval", "scripts.coworker_quality_eval"])
+def evaluation_cli(request, tmp_path, monkeypatch):
+    import hashlib
+    import importlib
+    import json
+    import sys
+
+    module = importlib.import_module(request.param)
+    cases = tmp_path / "cases.jsonl"
+    cases.write_bytes(module.DEFAULT_CASES.read_bytes())
+    rollout = tmp_path / "rollout.json"
+    rollout.write_text(json.dumps({"release_id": "synthetic-release"}) + "\n", encoding="utf-8")
+    output = tmp_path / "evaluation.json"
+    args = [module.__name__, "--live", "--cases", str(cases), "--rollout", str(rollout),
+            "--release-id", "synthetic-release", "--output", str(output)]
+    evaluator = "evaluate_live"
+    if module.__name__.endswith("agent_eval"):
+        args.append("--runtime-v3")
+        evaluator = "evaluate_live_v3"
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setenv("SHUDDHO_SOURCE_REVISION", "a" * 40)
+    monkeypatch.setenv("SHUDDHO_AGENT_V3_PLANNER_COST_MICROUSD_PER_1K_TOKENS", "1")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "synthetic-test-key-never-sent")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "synthetic-model")
+    hashes = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (cases, rollout)}
+    return module, evaluator, cases, rollout, output, hashes
+
+
+def test_live_evaluation_reports_bind_original_input_snapshots(evaluation_cli, monkeypatch):
+    import json
+    import stat
+
+    module, evaluator, cases, rollout, output, hashes = evaluation_cli
+    async def synthetic_evaluation(rows, **kwargs):
+        assert rows  # full fixture read; no provider invoked
+        cases.write_text("{}\n", encoding="utf-8")
+        rollout.write_text("{}\n", encoding="utf-8")
+        return {"pass_rate": 1.0, "required_fact_recall": 1.0, "budget_failures": []}
+    monkeypatch.setattr(module, evaluator, synthetic_evaluation)
+    module.main()
+    result = json.loads(output.read_text(encoding="utf-8"))
+    assert result["fixture_sha256"] == hashes[cases]
+    assert result["rollout_manifest_sha256"] == hashes[rollout]
+    assert stat.S_IMODE(output.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("destination", ["existing", "input", "symlink"])
+def test_live_evaluation_refuses_occupied_output_before_provider_call(evaluation_cli, monkeypatch, destination):
+    import sys
+
+    module, evaluator, cases, _, output, _ = evaluation_cli
+    if destination == "existing":
+        output.write_text("prior private receipt\n", encoding="utf-8")
+        original = output
+    elif destination == "input":
+        original = cases
+        sys.argv[sys.argv.index("--output") + 1] = str(cases)
+    else:
+        original = cases
+        output.symlink_to(cases)
+    before = original.read_bytes()
+    called = []
+    async def synthetic_evaluation(rows, **kwargs):
+        called.append(True)
+        return {"pass_rate": 1.0, "required_fact_recall": 1.0, "budget_failures": []}
+    monkeypatch.setattr(module, evaluator, synthetic_evaluation)
+    with pytest.raises(SystemExit, match="output"):
+        module.main()
+    assert called == []
+    assert original.read_bytes() == before
+
+
+def test_live_evaluation_preserves_receipt_created_during_generation(evaluation_cli, monkeypatch):
+    module, evaluator, _, _, output, _ = evaluation_cli
+    async def synthetic_evaluation(rows, **kwargs):
+        output.write_text("another private receipt\n", encoding="utf-8")
+        return {"pass_rate": 1.0, "required_fact_recall": 1.0, "budget_failures": []}
+    monkeypatch.setattr(module, evaluator, synthetic_evaluation)
+    with pytest.raises(SystemExit, match="output"):
+        module.main()
+    assert output.read_text(encoding="utf-8") == "another private receipt\n"
+
+
+def test_live_evaluation_binds_rollout_bytes_used_for_release_check(evaluation_cli, monkeypatch):
+    import json
+    from pathlib import Path
+
+    module, evaluator, _, rollout, output, hashes = evaluation_cli
+    original_read = Path.read_text
+    def read_then_new_snapshot(path, *args, **kwargs):
+        content = original_read(path, *args, **kwargs)
+        if path == rollout:
+            path.write_text('{"release_id":"different-synthetic-release"}\n', encoding="utf-8")
+        return content
+    monkeypatch.setattr(Path, "read_text", read_then_new_snapshot)
+    async def synthetic_evaluation(rows, **kwargs):
+        return {"pass_rate": 1.0, "required_fact_recall": 1.0, "budget_failures": []}
+    monkeypatch.setattr(module, evaluator, synthetic_evaluation)
+    module.main()
+    result = json.loads(output.read_text(encoding="utf-8"))
+    assert result["rollout_manifest_sha256"] == hashes[rollout]
+
+
+def test_live_evaluation_retains_failed_result_once(evaluation_cli, monkeypatch):
+    import json
+
+    module, evaluator, _, _, output, _ = evaluation_cli
+    async def synthetic_evaluation(rows, **kwargs):
+        return {"pass_rate": 0.0, "required_fact_recall": 0.0, "budget_failures": []}
+    monkeypatch.setattr(module, evaluator, synthetic_evaluation)
+    with pytest.raises(SystemExit, match="failed"):
+        module.main()
+    result = json.loads(output.read_text(encoding="utf-8"))
+    assert result["gate_decision"] == "FAIL"
+    assert "pass_rate" in result["gate_failures"]
+
+
+@pytest.mark.parametrize("script", ["agent_eval.py", "coworker_quality_eval.py"])
+def test_documented_direct_offline_command_remains_provider_free(tmp_path, script):
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    output = tmp_path / "offline.json"
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    completed = subprocess.run([sys.executable, str(root / "scripts" / script), "--output", str(output)],
+                               cwd=root, env=env, text=True, capture_output=True, check=False)
+    assert completed.returncode == 0, completed.stderr
+    result = json.loads(output.read_text(encoding="utf-8"))
+    assert result["mode"] == "offline"
+    assert result["gate_decision"] == "PASS"

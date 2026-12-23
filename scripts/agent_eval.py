@@ -6,10 +6,17 @@ import hashlib
 import json
 import math
 import os
+import sys
 from datetime import datetime, timezone
 from dataclasses import replace
 from pathlib import Path
 
+if __package__ in {None, ""}:
+    # Preserve the documented direct-script CI/operator entrypoint.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.ruke_pilot_eval import _read_evidence_bytes, _read_json_and_sha256, strict_json_loads
+from scripts.staging_release_evidence import StagingReleaseEvidenceError, write_private_json
 from services.coworker.agent_planner import deterministic_plan, intelligent_tool_names
 from services.coworker.agent_planning_model import DeepSeekAgentPlanner, PlannerFailure
 from services.coworker.agent_schemas import AgentV3Decision
@@ -42,7 +49,8 @@ def evaluation_settings() -> Settings:
     )
 
 
-def load_cases(path: Path) -> list[dict]:
+def load_cases_with_sha(path: Path) -> tuple[list[dict], str]:
+    raw, _ = _read_evidence_bytes(path)
     rows = []
     required = {"id", "language", "goal", "expected_tools", "forbidden_tools"}
     optional = {
@@ -52,10 +60,10 @@ def load_cases(path: Path) -> list[dict]:
         "required_objective_terms",
         "forbidden_objective_terms",
     }
-    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for line_number, line in enumerate(raw.decode("utf-8").splitlines(), 1):
         if not line.strip():
             continue
-        value = json.loads(line)
+        value = strict_json_loads(line)
         if not isinstance(value, dict) or not required.issubset(value) or set(value) - required - optional:
             raise ValueError(f"{path}:{line_number} must contain {sorted(required)} and only documented optional keys")
         if not isinstance(value["id"], str) or not value["id"].strip():
@@ -97,7 +105,11 @@ def load_cases(path: Path) -> list[dict]:
         raise ValueError("Agent evaluation fixture is empty")
     if len({item["id"] for item in rows}) != len(rows):
         raise ValueError("Agent evaluation fixture contains duplicate ids")
-    return rows
+    return rows, hashlib.sha256(raw).hexdigest()
+
+
+def load_cases(path: Path) -> list[dict]:
+    return load_cases_with_sha(path)[0]
 
 
 def evaluate_offline(cases: list[dict]) -> dict:
@@ -600,14 +612,17 @@ def main() -> None:
     rollout_sha = None
     revision = None
     if args.live:
+        if args.output is not None:
+            if os.path.lexists(args.output):
+                raise SystemExit("Live evaluation output already exists; choose a new receipt path.")
+            args.output.parent.mkdir(parents=True, exist_ok=True)
         if args.rollout is None:
             raise SystemExit("--rollout is required with --live.")
-        rollout = json.loads(args.rollout.read_text(encoding="utf-8"))
+        rollout, rollout_sha = _read_json_and_sha256(args.rollout)
         if not isinstance(rollout, dict):
             raise SystemExit("Rollout manifest must contain a JSON object.")
         if rollout.get("release_id") != args.release_id:
             raise SystemExit("Planner release_id does not match the rollout manifest.")
-        rollout_sha = sha256_file(args.rollout)
         revision = (
             os.environ.get("SHUDDHO_SOURCE_REVISION")
             or os.environ.get("RENDER_GIT_COMMIT")
@@ -616,7 +631,7 @@ def main() -> None:
         ).strip().lower()
         if len(revision) != 40 or any(ch not in "0123456789abcdef" for ch in revision):
             raise SystemExit("Live planner evaluation requires a full lowercase source revision.")
-    cases = load_cases(args.cases)
+    cases, fixture_sha = load_cases_with_sha(args.cases)
     if args.live and not args.runtime_v3 and any(not item["expected_tools"] for item in cases):
         raise SystemExit("No-tool fixtures require --runtime-v3.")
     if args.live:
@@ -661,15 +676,21 @@ def main() -> None:
     result["gate_failures"] = list(dict.fromkeys(failures))
     result["release_id"] = args.release_id
     result["generated_at"] = datetime.now(timezone.utc).isoformat()
-    result["fixture_sha256"] = sha256_file(args.cases)
+    result["fixture_sha256"] = fixture_sha
     result["provider_model"] = os.environ.get("DEEPSEEK_MODEL", "deepseek-flash") if args.live else None
     if rollout_sha is not None:
         result["rollout_manifest_sha256"] = rollout_sha
         result["source_revision"] = revision
     encoded = json.dumps(result, ensure_ascii=False, indent=2)
     if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(encoded + "\n", encoding="utf-8")
+        if args.live:
+            try:
+                write_private_json(args.output, result)
+            except StagingReleaseEvidenceError as error:
+                raise SystemExit(f"Live evaluation output not written: {error}") from None
+        else:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(encoded + "\n", encoding="utf-8")
     print(encoded)
     if failures:
         raise SystemExit("Agent evaluation failed: " + ", ".join(result["gate_failures"]))
