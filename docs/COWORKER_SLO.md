@@ -61,3 +61,55 @@ Input identity digests are declared references: their independent custody,
 classification correctness, source coverage, actual deadlines/latencies,
 incident review, release binding and operated evidence still require Owner C/D
 verification. No SLO claim or release authorization is generated.
+
+### Bind the reviewed definition and actual source receipt
+
+For a candidate-specific operational review, supply the three additional
+private inputs together. The older two-file invocation remains an unverified
+report-only summary; it cannot provide reviewed provenance.
+
+```bash
+uv run --frozen --extra coworker python -m scripts.core_agent_observability \
+  --sli-input /secure/qualification/observed-sli-counts.json \
+  --sli-rollout /secure/qualification/cohort-rollout.json \
+  --sli-definition /secure/qualification/reviewed-sli-definition.json \
+  --sli-source-receipt /secure/qualification/independent-source-receipt.json \
+  --sli-report /secure/qualification/observed-sli-summary.json
+```
+
+The definition and source receipt both use integer `schema_version: 1`,
+`release_id` from the rollout, `revision` from the SLI input, and
+`rollout_manifest_sha256` of the exact rollout file. The SLI input records
+the three raw file SHA-256 values (rollout, definition, source receipt).
+
+The definition has exactly these additional fields:
+
+- `approved_at`: timestamp at or before the UTC observation start.
+- `route_deadlines_ms`: map of every reviewed enabled route class to a positive
+  integer deadline, matching the input's route inventory exactly.
+- `collection_boundary_ref`, `monitoring_ref`, `alerts_ref`,
+  `rollback_owner_ref`, `owner_c_review_ref`: nonempty references to
+  independently reviewed monitoring, alerting, responsibility and approval.
+
+The independently authenticated sanitized source receipt has exactly these
+additional fields:
+
+- `definition_sha256`, `window_start`, `window_end`: the matching definition
+  digest and original observation window.
+- `aggregate_sha256`: SHA-256 of the complete SLI aggregate object excluding
+  only `source_evidence_sha256` (to avoid circular hashing). Canonical
+  serialization is sorted keys, compact separators, UTF-8, no nonfinite numbers,
+  matching the existing canonical JSON SHA helper.
+- `source_ref`, `verified_at`, `independently_verified`: a private
+  evidence reference, timestamp after the observation and not in the future,
+  and boolean true only after independent review of the actual source.
+
+The result retains matched raw digests and reviewed route deadlines, but not
+private source or operator references. A mismatched release, received count
+digest, definition, route scope, deadline, ownership or time is rejected.
+`MATCHED_REVIEWED_RECEIPTS` describes local consistency, not independent
+authentication. The output is still `REPORT_ONLY`; the three counts and
+availability target remain separate and observed-only. No SLI or capacity
+result substitutes for safety, recovery, governance or the final pilot
+authorization. Missing intervals and unknown or zero denominators never
+become a 100% availability measurement.
