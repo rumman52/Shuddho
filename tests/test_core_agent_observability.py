@@ -2002,3 +2002,61 @@ def test_sli_cli_invalid_evidence_does_not_echo_input_or_write_output(tmp_path, 
     assert error.value.code == 2
     assert "synthetic-private-marker" not in capsys.readouterr().err
     assert not report.exists()
+
+
+def test_day8_private_report_preserves_individual_rerun_measurements_and_lineage():
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    second = _day8_synthetic_rerun(candidate, cost=5)
+    second["failure_breakdown"] = {"provider": 1, "model": 0, "tool": 0}
+    second["raw_response"] = "private synthetic text not allowed in report"
+    third = {
+        **second, "attempt_number": 3,
+        "run_id": second["run_id"] + ":third",
+        "provider_usage_case_receipt_sha256": hashlib.sha256(b"third-attempt").hexdigest(),
+        "passed": True, "human_accepted": True,
+        "output_sha256": hashlib.sha256(b"accepted-rerun").hexdigest(),
+        "accepted_outcome_ref": "review:rerun:third",
+        "verified_artifact_refs": ["artifact:rerun:third"],
+        "failure_breakdown": {"provider": 0, "model": 0, "tool": 0},
+    }
+    candidate["reruns"] = [third, second]
+    result = compare_day8_development(baseline, candidate, suite)
+    case = next(row for row in result["per_task_comparison"] if row["id"] == second["id"])
+    evidence = case["bounded_context_compact_observations"]["rerun_evidence"]
+    assert [row["attempt_number"] for row in evidence] == [2, 3]
+    for exported, original in zip(evidence, (second, third), strict=True):
+        for field in ("run_id", "rerun_of_run_id", "provider_usage_case_receipt_sha256",
+                      "case_input_sha256", "source_snapshot_sha256", "output_sha256",
+                      "passed", "human_accepted", "safety_passed", "failure_breakdown",
+                      "retry_breakdown", "cost_microusd", "cost_components_microusd",
+                      "input_tokens", "output_tokens", "end_to_end_latency_ms",
+                      "accepted_outcome_ref", "verified_artifact_refs"):
+            assert exported[field] == original[field]
+        assert "raw_response" not in exported
+    assert case["baseline"]["rerun_evidence"] == []
+    assert result["profile_summaries"]["bounded_context_compact_observations"]["human_accepted"] == 40
+
+
+def test_day8_private_report_distinguishes_unknown_rerun_ledger_from_empty():
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    del candidate["reruns"]
+    result = compare_day8_development(baseline, candidate, suite)
+    assert result["status"] == "BLOCKED"
+    assert all(row["baseline"]["rerun_evidence"] == [] for row in result["per_task_comparison"])
+    assert all(row["bounded_context_compact_observations"]["rerun_evidence"] is None
+               for row in result["per_task_comparison"])
+
+
+def test_day8_private_report_retains_unknown_rerun_measurements_without_raw_values():
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    rerun = _day8_synthetic_rerun(candidate)
+    rerun.update(failure_breakdown=None, safety_passed="unreviewed synthetic value",
+                 verified_artifact_refs={"raw": "synthetic"}, accepted_outcome_ref={"raw": "synthetic"})
+    candidate["reruns"].append(rerun)
+    result = compare_day8_development(baseline, candidate, suite)
+    assert result["status"] == "BLOCKED"
+    case = next(row for row in result["per_task_comparison"] if row["id"] == rerun["id"])
+    row = case["bounded_context_compact_observations"]["rerun_evidence"][0]
+    for field in ("failure_breakdown", "safety_passed", "verified_artifact_refs", "accepted_outcome_ref"):
+        assert row[field] is None
+    assert row["cost_microusd"] == rerun["cost_microusd"]

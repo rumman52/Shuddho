@@ -189,7 +189,14 @@ review.
 The access-controlled comparison JSON also keeps all 40 matched per-task input/output
 usage values, model/tool durations, retries, costs, artifact/review references,
 and conditional savings, alongside aggregate results; no per-task content enters
-label-free OpenMetrics.
+label-free OpenMetrics. Each arm's matched task now includes `rerun_evidence`:
+explicit recorded reruns in attempt-number order, with original run and first-run
+linkage, source/usage/output digests, measurement and reviewed outcome fields.
+An empty list is a supplied empty ledger, while null denotes an unavailable
+ledger (including legacy v1). Unknown measurements or malformed optional review
+fields remain null; arbitrary response text is not copied. This additive private
+projection does not replace the original receipts or change the first-run
+quality denominator, cost/safety gates, or promotion authorization.
 FROZEN_FOR_DAY9 records configuration, evidence, corpus and current source
 hashes; promotion_authorized remains false. Holdout and production are not
 qualified by this development-only comparison.

@@ -1438,6 +1438,29 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
         "cost_components_microusd", "passed", "human_accepted",
         "safety_passed", "verified_artifact_refs", "accepted_outcome_ref",
     )
+    def rerun_evidence(row: dict) -> dict:
+        # The validated primary/rerun inputs carry private receipt identifiers,
+        # not raw prompt or response bodies. Preserve the numeric lineage for
+        # each recorded rerun, including failed/unreviewed ones. Unlike primary
+        # rows, incomplete reruns can have malformed optional review fields;
+        # project those to unknown rather than copying arbitrary input values.
+        result = {field: row.get(field) for field in task_fields}
+        result.update({field: row.get(field) for field in (
+            "execution_kind", "attempt_number", "rerun_of_run_id",
+        )})
+        for field in ("passed", "human_accepted", "safety_passed"):
+            if type(result[field]) is not bool:
+                result[field] = None
+        refs = result["verified_artifact_refs"]
+        if not isinstance(refs, list) or any(
+            not isinstance(ref, str) or not ref.strip() for ref in refs
+        ):
+            result["verified_artifact_refs"] = None
+        review = result["accepted_outcome_ref"]
+        if not isinstance(review, str) or not review.strip():
+            result["accepted_outcome_ref"] = None
+        return result
+
     for case_id in sorted(expected):
         record = {"id": case_id, "workflow": expected[case_id][0],
                   "language": expected[case_id][1]}
@@ -1451,6 +1474,14 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
             economics = {field: item.get(field) for field in task_fields}
             economics["quality_dimensions"] = _day8_quality_values(item)
             economics["rerun_attempts"] = len(case_reruns)
+            input_report = baseline if label == "baseline" else candidate
+            economics["rerun_evidence"] = (
+                [rerun_evidence(row) for row in sorted(
+                    case_reruns, key=lambda row: row["attempt_number"],
+                )]
+                if input_report["schema_version"] == 2
+                and isinstance(input_report.get("reruns"), list) else None
+            )
             case_deadline_ms = (
                 (base_config if label == "baseline" else candidate_config)["time_limit_seconds"] * 1000
                 if time_limits_complete else None
