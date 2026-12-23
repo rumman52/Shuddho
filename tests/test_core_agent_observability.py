@@ -1767,3 +1767,98 @@ def test_day8_legacy_receipts_without_any_dimensions_remain_readable_but_not_fre
     assert result["profile_summaries"]["baseline"]["quality_metrics"]["source_fidelity"] == {
         "cases": 40, "assessed": 0, "passed": 0, "failed": 0, "unavailable": 40,
     }
+
+def test_day8_reports_failure_rates_per_attempt_without_counting_events_as_attempts():
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    candidate["results"][0]["failure_breakdown"] = {"provider": 3, "model": 1, "tool": 0}
+    rerun = _day8_synthetic_rerun(candidate, cost=500)
+    rerun["failure_breakdown"] = {"provider": 0, "model": 0, "tool": 2}
+    candidate["reruns"].append(rerun)
+
+    result = compare_day8_development(baseline, candidate, suite)
+    summary = result["profile_summaries"]["bounded_context_compact_observations"]
+    all_attempts = summary["error_rate_evidence"]["all_recorded_attempts"]
+    assert all_attempts["recorded_attempts"] == 41
+    assert all_attempts["measured_attempts"] == 41
+    assert all_attempts["observed_attempts_with_any_error"] == 2
+    assert all_attempts["observed_attempts_with_error_by_type"] == {
+        "provider": 1, "model": 1, "tool": 1,
+    }
+    assert all_attempts["any_error_rate"] == pytest.approx(2 / 41, abs=1e-6)
+    assert all_attempts["error_rates_by_type"]["provider"] == pytest.approx(1 / 41, abs=1e-6)
+    assert summary["failures_by_type"] == {"provider": 3, "model": 1, "tool": 2}
+    primary = summary["error_rate_evidence"]["primary_attempts"]
+    assert primary["recorded_attempts"] == 40
+    assert primary["any_error_rate"] == pytest.approx(1 / 40)
+    cell = summary["cell_metrics"]["research_brief/bn"]["error_rate_evidence"]
+    assert cell["all_recorded_attempts"]["recorded_attempts"] == 11
+    assert cell["all_recorded_attempts"]["any_error_rate"] == pytest.approx(2 / 11, abs=1e-6)
+    assert cell["primary_attempts"]["any_error_rate"] == pytest.approx(1 / 10)
+
+
+def test_day8_missing_failure_coverage_leaves_rates_unknown():
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    candidate["results"][0]["failure_breakdown"]["provider"] = 2
+    rerun = _day8_synthetic_rerun(candidate)
+    rerun["failure_breakdown"] = None
+    candidate["reruns"].append(rerun)
+
+    result = compare_day8_development(baseline, candidate, suite)
+    summary = result["profile_summaries"]["bounded_context_compact_observations"]
+    evidence = summary["error_rate_evidence"]["all_recorded_attempts"]
+    assert result["status"] == "BLOCKED"
+    assert evidence["recorded_attempts"] == 41
+    assert evidence["measured_attempts"] == 40
+    assert evidence["observed_attempts_with_any_error"] == 1
+    assert evidence["any_error_rate"] is None
+    assert evidence["error_rates_by_type"] == {"provider": None, "model": None, "tool": None}
+    assert summary["error_rate_evidence"]["primary_attempts"]["any_error_rate"] == pytest.approx(1 / 40)
+
+def test_day8_missing_rerun_ledger_does_not_report_all_attempts_rate():
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    candidate["results"][0]["failure_breakdown"]["provider"] = 1
+    del candidate["reruns"]
+
+    result = compare_day8_development(baseline, candidate, suite)
+    summary = result["profile_summaries"]["bounded_context_compact_observations"]
+    evidence = summary["error_rate_evidence"]["all_recorded_attempts"]
+    assert evidence["recorded_attempts"] == 40
+    assert evidence["measured_attempts"] == 40
+    assert evidence["observed_attempts_with_any_error"] == 1
+    assert evidence["any_error_rate"] is None
+    assert summary["error_rate_evidence"]["primary_attempts"]["any_error_rate"] == pytest.approx(1 / 40)
+
+
+
+def test_day8_legacy_receipts_preserve_counts_but_not_first_or_all_attempt_rates():
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    candidate["schema_version"] = 1
+    del candidate["reruns"]
+    for row in candidate["results"]:
+        del row["attempt_number"]
+        del row["execution_kind"]
+    candidate["results"][0]["failure_breakdown"]["tool"] = 1
+
+    result = compare_day8_development(baseline, candidate, suite)
+    profiles = result["profile_summaries"]
+    assert result["status"] == "BLOCKED"
+    for evidence in profiles["bounded_context_compact_observations"]["error_rate_evidence"].values():
+        assert evidence["measured_attempts"] == 40
+        assert evidence["observed_attempts_with_any_error"] == 1
+        assert evidence["any_error_rate"] is None
+    for evidence in profiles["baseline"]["error_rate_evidence"].values():
+        assert evidence["any_error_rate"] == 0
+
+
+def test_day8_missing_first_run_identity_does_not_report_attempt_error_rates():
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    candidate["results"][0]["run_id"] = None
+    candidate["results"][0]["failure_breakdown"]["provider"] = 1
+
+    result = compare_day8_development(baseline, candidate, suite)
+    summary = result["profile_summaries"]["bounded_context_compact_observations"]
+    assert result["status"] == "BLOCKED"
+    for evidence in summary["error_rate_evidence"].values():
+        assert evidence["measured_attempts"] == 40
+        assert evidence["observed_attempts_with_any_error"] == 1
+        assert evidence["any_error_rate"] is None
