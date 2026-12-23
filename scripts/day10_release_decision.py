@@ -6,6 +6,7 @@ receipt is not proof that a live operation occurred or that its author is D.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -24,6 +25,7 @@ from scripts.ruke_pilot_eval import (  # noqa: E402
     comparison_evidence_recorded,
     validate_candidate_readbacks,
     _read_json_and_sha256 as read_bounded_json_with_sha,
+    _read_evidence_bytes, strict_json_loads,
     immutable_write, reviewer_identity, sha256 as sha256_bounded,
 )
 from scripts.staging_release_freeze import (  # noqa: E402
@@ -963,6 +965,63 @@ def separate_pilot_authorization_ok(
     return True
 
 
+def canonical_live_suite_complete(report: object, kind: str) -> bool:
+    """Require the checked-in suite, not merely internally consistent scores.
+
+    The canonical cohort gate still verifies original measured outcomes and
+    thresholds; this binds their claimed inventory and rubric to the exact
+    release checkout. Neither check can authenticate a real provider run.
+    """
+    if not isinstance(report, dict) or kind not in {"model", "quality"}:
+        return False
+    planner = kind == "model"
+    expected_mode = "live-runtime-v3" if planner else "live"
+    if report.get("mode") != expected_mode:
+        return False
+    fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / (
+        "agent_eval_cases.jsonl" if planner else "coworker_quality_eval_cases.jsonl"
+    )
+    try:
+        raw, _ = _read_evidence_bytes(fixture)
+        if report.get("fixture_sha256") != hashlib.sha256(raw).hexdigest():
+            return False
+        cases = [strict_json_loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
+        if not cases:
+            return False
+        by_id = {case["id"]: case for case in cases}
+        if len(by_id) != len(cases):
+            return False
+        count = len(cases)
+        rows = report.get("results")
+        if (type(report.get("cases")) is not int or report["cases"] != count
+                or type(report.get("evaluated_cases")) is not int or report["evaluated_cases"] != count
+                or not isinstance(rows, list) or len(rows) != count):
+            return False
+        seen = set()
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                return False
+            case_id = row["id"]
+            if case_id in seen or case_id not in by_id:
+                return False
+            seen.add(case_id)
+            case = by_id[case_id]
+            if row.get("language") != case["language"]:
+                return False
+            if planner:
+                if (row.get("expected") != case.get("expected_live_tools", case["expected_tools"])
+                        or row.get("expected_initial_decisions") != sorted(case.get("expected_initial_decisions", []))):
+                    return False
+            elif (row.get("skill_id") != case["skill_id"]
+                    or row.get("task_type") != case["expected_task_type"]
+                    or type(row.get("facts_total")) is not int
+                    or row["facts_total"] != len(case["required_terms"])):
+                return False
+        return seen == set(by_id)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[str, dict | None]) -> dict:
     """Use the canonical cohort gate unchanged; add stricter Day-10 exact-release proofs."""
     release = rollout.get("release_id")
@@ -1078,6 +1137,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         blockers.append("canonical_GO_CONTROLLED_COHORT")
     for key in ("model", "quality"):
         item = artifacts.get(key)
+        need(key + "_canonical_live_suite", canonical_live_suite_complete(item, key))
         need(key + "_exact_sha_and_provider", bound(item, release, revision, rollout_hash)
              and isinstance(item.get("provider_model"), str) and bool(item["provider_model"].strip())
              and isinstance(artifacts.get("model"), dict) and item.get("provider_model") == artifacts["model"].get("provider_model"))
