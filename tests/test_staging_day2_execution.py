@@ -87,7 +87,11 @@ def runtime():
             "grounded_conversation_replies": False,
         },
         "canonical_only_capabilities": {"suggestion_model_relevance": False},
-        "reviewed_skills": {"research": {"state": "unselected"}},
+        "reviewed_skills": {"research": {
+            "state": "unselected", "publication_version": None,
+            "publication_sha256": None, "review_sha256": None,
+            "source_revision": None, "task_workflow_version": None, "generation": None,
+        }},
         "action_providers": [],
         "cohort": {"enforced": True, "configured_members": 2, "max_users": 5},
     })

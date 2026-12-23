@@ -553,6 +553,35 @@ def validate_prepared_state(state: object) -> None:
     )
 
 
+def reviewed_skills_manifest_ok(value: object) -> bool:
+    """Validate the exact registry readback shape; a digest alone is insufficient."""
+    from services.coworker.reviewed_skill_registry import (
+        REVIEWED_RESEARCH_SKILL, REVIEWED_RESEARCH_TASK_WORKFLOW_VERSION,
+    )
+
+    if not isinstance(value, dict) or set(value) != {REVIEWED_RESEARCH_SKILL}:
+        return False
+    row = value[REVIEWED_RESEARCH_SKILL]
+    fields = {
+        "state", "publication_version", "publication_sha256", "review_sha256",
+        "source_revision", "task_workflow_version", "generation",
+    }
+    if not isinstance(row, dict) or set(row) != fields:
+        return False
+    if row["state"] == "unselected":
+        return all(row[key] is None for key in fields - {"state"})
+    return (
+        row["state"] == "selected"
+        and isinstance(row["publication_version"], str)
+        and re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", row["publication_version"]) is not None
+        and all(isinstance(row[key], str) and re.fullmatch(r"[0-9a-f]{64}", row[key]) is not None
+                for key in ("publication_sha256", "review_sha256"))
+        and valid_sha(row["source_revision"])
+        and row["task_workflow_version"] == REVIEWED_RESEARCH_TASK_WORKFLOW_VERSION
+        and type(row["generation"]) is int and row["generation"] > 0
+    )
+
+
 def verify_runtime(state: dict, runtime: dict) -> dict:
     validate_prepared_state(state)
     if not isinstance(runtime, dict) or set(runtime) != RUNTIME_MANIFEST_KEYS:
@@ -585,9 +614,9 @@ def verify_runtime(state: dict, runtime: dict) -> dict:
         raise StagingReleaseFreezeError(
             "Deployed capability set does not exactly match the reviewed staging rollout."
         )
-    if not isinstance(runtime.get("reviewed_skills"), dict):
+    if not reviewed_skills_manifest_ok(runtime.get("reviewed_skills")):
         raise StagingReleaseFreezeError(
-            "Runtime v3 reviewed_skills manifest must be an object."
+            "Runtime v3 reviewed_skills manifest must contain the complete typed registry readback."
         )
     providers = runtime.get("action_providers")
     if providers != state.get("declared_action_providers"):
