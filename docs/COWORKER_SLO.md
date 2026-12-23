@@ -19,3 +19,45 @@ Measure per route class and pooled: writing/review, enabled coworker read/admiss
 Use the existing `scripts/core_agent_observability.py` exports for task/model/tool economics and `scripts/cohort_health_gate.py` for health and STOP signals; neither run counts nor health samples prove request availability. Collect request-level measurements only from an independently approved ingress or monitoring source with missing-interval detection. Retain sanitized aggregate counts and provenance: release ID, revision, rollout digest, UTC window, metric/version, route class, status class, counts/latencies, receipt SHA and operator reference. Do not collect prompts, source content, URLs with query strings, account identifiers, raw tokens or personal message contents. The private evidence directory, region, consent, retention and deletion require separate approval; PostHog capture remains disabled until #584 is resolved. A missing source or incomplete coverage blocks any observed SLO claim.
 
 Do not lower mandatory Day 8/9/10 quality, recovery, security or approval thresholds. Availability is not permission to launch; any unauthorized access, duplicate mutation or other safety violation remains independently disqualifying.
+
+## Private aggregate reporting helper
+
+The existing observability command has an offline, report-only mode:
+
+```bash
+uv run --frozen --extra coworker python -m scripts.core_agent_observability \
+  --sli-input /secure/qualification/observed-sli-counts.json \
+  --sli-report /secure/qualification/observed-sli-summary.json
+```
+
+Supply a schema-version 1 JSON object containing `revision` (40 hex digits),
+`rollout_manifest_sha256`, `definition_sha256` (approved scope/deadlines and
+classification definitions), `source_evidence_sha256` (actual private aggregate
+source receipt), and timezone-aware `window_start` / `window_end`. Set
+`enabled_route_classes` to the reviewed unique subset of `writing_review`,
+`coworker_read_admission`, `artifact_access`; `request_availability` must contain
+exactly those keys. Also supply distinct `admitted_run_completion` and
+`scheduled_timeliness` count objects. Each count object has integer
+`eligible_good`, `eligible_bad`, `unknown`, `missing_collection_intervals`,
+`total_observed`, `incidents`, and an `excluded` map of allowed reason counts
+(omit unused reasons). Request reasons are `expected_negative_test`,
+`malformed_request`, `unauthorized_or_revoked`, `above_contract_quota`,
+`health_probe`, `load_test`, and `cancelled_before_admission`. Work metrics allow
+`expected_negative_test` and `load_test`; only completion allows `not_admitted`
+and only schedule allows `approved_paused_occurrence`. Provider/system failures,
+late/missed eligible work and unknown results are not exclusions.
+
+Counts reconcile independently before pooling; unknown, missing intervals,
+unreconciled counts or zero denominator suppress the affected ratio. The
+request target and integer error budget are evaluated only for a full 30-day
+window with complete eligible counts, using exact integer comparison. Shorter
+windows can show descriptive ratios, never a target decision. Pooled incident
+and missing-interval sums represent route incidences, **not** distinct incidents
+or time intervals. No target is inferred for completion or scheduled timeliness.
+The command hashes the actual input bytes, refuses to overwrite an existing
+result, and never connects to a database/provider or emits telemetry. The
+success exit code confirms report generation only, not target achievement.
+Input identity digests are declared references: their independent custody,
+classification correctness, source coverage, actual deadlines/latencies,
+incident review, release binding and operated evidence still require Owner C/D
+verification. No SLO claim or release authorization is generated.

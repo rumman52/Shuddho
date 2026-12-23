@@ -1559,6 +1559,118 @@ def _read_day8_input(path: Path) -> dict:
     return value
 
 
+SLI_ROUTE_CLASSES = {"writing_review", "coworker_read_admission", "artifact_access"}
+SLI_REQUEST_EXCLUSIONS = {
+    "expected_negative_test", "malformed_request", "unauthorized_or_revoked",
+    "above_contract_quota", "health_probe", "load_test", "cancelled_before_admission",
+}
+SLI_WORK_EXCLUSIONS = {
+    "admitted_run_completion": {"expected_negative_test", "load_test", "not_admitted"},
+    "scheduled_timeliness": {"expected_negative_test", "load_test", "approved_paused_occurrence"},
+}
+SLI_COUNTS = (
+    "eligible_good", "eligible_bad", "unknown", "missing_collection_intervals",
+    "total_observed", "incidents",
+)
+
+
+def _sli_count_summary(row: dict, *, exclusions: set[str]) -> dict:
+    if not isinstance(row, dict) or set(row) != {*SLI_COUNTS, "excluded"}:
+        raise ValueError("Unexpected SLI count schema")
+    if not all(type(row[key]) is int and row[key] >= 0 for key in SLI_COUNTS):
+        raise ValueError("SLI count must be a nonnegative integer")
+    excluded = row["excluded"]
+    if (not isinstance(excluded, dict) or not set(excluded) <= exclusions
+            or not all(type(n) is int and n >= 0 for n in excluded.values())):
+        raise ValueError("Unexpected SLI exclusion or invalid exclusion count")
+    eligible = row["eligible_good"] + row["eligible_bad"]
+    reconciled = row["total_observed"] == eligible + row["unknown"] + sum(excluded.values())
+    complete = reconciled and row["unknown"] == 0 and row["missing_collection_intervals"] == 0
+    return {
+        **row, "eligible": eligible, "counts_reconciled": reconciled,
+        "coverage_complete": complete,
+        "ratio": ratio(row["eligible_good"], eligible) if complete else None,
+    }
+
+
+def _sli_request_target(summary: dict, *, full_window: bool) -> dict:
+    measured = summary["ratio"] is not None and full_window
+    eligible = summary["eligible"]
+    return {
+        **summary,
+        "error_fraction": ratio(summary["eligible_bad"], eligible) if summary["coverage_complete"] else None,
+        "allowed_failures": eligible // 1000 if measured else None,
+        # The displayed rate is rounded, but the 999/1000 decision is exact.
+        "target_met": 1000 * summary["eligible_good"] >= 999 * eligible if measured else None,
+    }
+
+
+def summarize_sli_evidence(value: dict) -> dict:
+    """Report separately classified, aggregate observations; never issue release clearance."""
+    identity = ("revision", "rollout_manifest_sha256", "definition_sha256", "source_evidence_sha256")
+    required = {*identity, "schema_version", "window_start", "window_end",
+                "enabled_route_classes", "request_availability", "admitted_run_completion",
+                "scheduled_timeliness"}
+    if (not isinstance(value, dict) or set(value) != required
+            or type(value["schema_version"]) is not int or value["schema_version"] != 1):
+        raise ValueError("Unexpected SLI evidence schema")
+    revision = value["revision"]
+    if (not isinstance(revision, str) or len(revision) != 40
+            or not all(c in "0123456789abcdef" for c in revision)
+            or not all(_day8_digest(value[k]) for k in identity[1:])):
+        raise ValueError("SLI evidence must identify the exact release, definition and source digest")
+
+    def timestamp(field):
+        raw = value[field]
+        if not isinstance(raw, str):
+            raise ValueError("SLI observation window must have timezone-aware timestamps")
+        result = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if result.tzinfo is None:
+            raise ValueError("SLI observation window must have timezone-aware timestamps")
+        return result.astimezone(timezone.utc)
+
+    start, end = timestamp("window_start"), timestamp("window_end")
+    if not start < end <= utcnow():
+        raise ValueError("SLI observation window must be ordered and not in the future")
+    full_window = end - start == timedelta(days=30)
+    routes, requests = value["enabled_route_classes"], value["request_availability"]
+    if (not isinstance(routes, list) or not routes
+            or not all(isinstance(r, str) and r in SLI_ROUTE_CLASSES for r in routes)
+            or len(set(routes)) != len(routes) or not isinstance(requests, dict)
+            or set(requests) != set(routes)):
+        raise ValueError("SLI request route data must cover every declared enabled route class exactly")
+    by_route = {r: _sli_request_target(
+        _sli_count_summary(requests[r], exclusions=SLI_REQUEST_EXCLUSIONS),
+        full_window=full_window,
+    ) for r in routes}
+    pooled_row = {k: sum(r[k] for r in by_route.values()) for k in SLI_COUNTS}
+    pooled_row["excluded"] = {
+        k: sum(r["excluded"].get(k, 0) for r in by_route.values())
+        for k in SLI_REQUEST_EXCLUSIONS
+    }
+    pooled = _sli_count_summary(pooled_row, exclusions=SLI_REQUEST_EXCLUSIONS)
+    # Opposite count discrepancies in different routes must not cancel out.
+    pooled["counts_reconciled"] = all(r["counts_reconciled"] for r in by_route.values())
+    pooled["coverage_complete"] = all(r["coverage_complete"] for r in by_route.values())
+    if not pooled["coverage_complete"]:
+        pooled["ratio"] = None
+    pooled["route_incident_count_sum"] = pooled.pop("incidents")
+    pooled["route_missing_interval_count_sum"] = pooled.pop("missing_collection_intervals")
+    work = {
+        k: _sli_count_summary(value[k], exclusions=allowed)
+        for k, allowed in SLI_WORK_EXCLUSIONS.items()
+    }
+    return {
+        "schema_version": 1, **{k: value[k] for k in identity},
+        "window_start": start.isoformat(), "window_end": end.isoformat(),
+        "full_request_window": full_window, "qualification": "REPORT_ONLY",
+        "request_availability": {
+            "by_route": by_route, "pooled": _sli_request_target(pooled, full_window=full_window),
+        },
+        **work,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Export Phase 10 Core Agent observability and economics.")
     parser.add_argument("--window-minutes", type=int, default=60)
@@ -1567,7 +1679,28 @@ def main() -> int:
     parser.add_argument("--day8-baseline", type=Path)
     parser.add_argument("--day8-candidate", type=Path)
     parser.add_argument("--day8-report", type=Path)
+    parser.add_argument("--sli-input", type=Path)
+    parser.add_argument("--sli-report", type=Path)
     args = parser.parse_args()
+    if args.sli_input or args.sli_report:
+        if not args.sli_input or not args.sli_report or any((
+            args.day8_baseline, args.day8_candidate, args.day8_report,
+            args.json_output, args.prom_output,
+        )):
+            parser.error("SLI mode requires both SLI paths and cannot be combined with other exports")
+        from scripts.ruke_pilot_eval import _read_evidence_bytes, strict_json_loads
+        try:
+            content, _ = _read_evidence_bytes(args.sli_input, max_bytes=2_000_000)
+            report = summarize_sli_evidence(strict_json_loads(content.decode("utf-8")))
+        except (ValueError, OSError, OverflowError):
+            parser.error("Invalid SLI evidence; verify the bounded aggregate input schema and window")
+        report["input_sha256"] = hashlib.sha256(content).hexdigest()
+        try:
+            atomic_write(args.sli_report, json.dumps(report, indent=2, sort_keys=True) + "\n", overwrite=False)
+        except FileExistsError:
+            parser.error("SLI report path must not already exist; preserve original evidence")
+        print(json.dumps({"qualification": "REPORT_ONLY", "sli_report": str(args.sli_report)}))
+        return 0
     if any((args.day8_baseline, args.day8_candidate, args.day8_report)):
         if not all((args.day8_baseline, args.day8_candidate, args.day8_report)):
             parser.error("Day 8 mode requires baseline, candidate and report paths")
