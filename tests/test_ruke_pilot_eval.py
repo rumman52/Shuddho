@@ -2328,6 +2328,9 @@ def test_day9_conflicted_reviewer_roles_block_before_holdout(
     assert module.main([
         "evaluate", "--manifest", str(manifest_path),
         "--heldout", str(external_dir / "never-read.jsonl"), "--evidence", str(evidence_path),
+        # Include the required argument so the test still isolates the role
+        # gate; validate_manifest stops before any actual heldout/candidate read.
+        "--candidate", str(external_dir / "never-read-candidate.jsonl"),
     ]) == 2
     result = json.loads(capsys.readouterr().out)
     assert result["release_authorization"] is False
@@ -2855,3 +2858,69 @@ def test_day9_reviewed_skill_readback_mismatch_rejected_even_after_rehash(role):
     value["candidate_identity"][f"{role}_readback_sha256"] = row["readback_sha256"]
     with pytest.raises(EvidenceError, match="readback"):
         validate_candidate_readbacks(value, readbacks)
+
+
+@pytest.mark.parametrize("action,destination", [
+    ("evaluate", "report"), ("evaluate", "recovery-report"),
+    ("evaluate", "holdout-report"), ("prepare-blind", "report"),
+    ("prepare-blind", "packet-receipt"),
+])
+@pytest.mark.parametrize("problem", ["occupied", "missing_parent"])
+def test_day9_output_preflight_stops_before_protected_input_access(external_dir, monkeypatch, capsys,
+                                                                 action, destination, problem):
+    import scripts.ruke_pilot_eval as module
+
+    paths = {name: external_dir / f"{name}.json" for name in
+             ("report", "recovery-report", "holdout-report", "packet-receipt")}
+    original = b"previous synthetic evidence\n"
+    if problem == "occupied":
+        paths[destination].write_bytes(original)
+    else:
+        paths[destination] = external_dir / "absent-parent" / "result.json"
+    def forbidden_read(*args, **kwargs):
+        pytest.fail("protected input read before invalid output plan was rejected")
+    monkeypatch.setattr(module, "_read_json_and_sha256", forbidden_read)
+    monkeypatch.setattr(module, "validate_manifest", forbidden_read)
+    args = [action, "--manifest", str(external_dir / "never-read-manifest.json"),
+            "--heldout", str(external_dir / "never-read-heldout.jsonl"),
+            "--report", str(paths["report"])]
+    if action == "evaluate":
+        args.extend(["--recovery-report", str(paths["recovery-report"]),
+                     "--holdout-report", str(paths["holdout-report"])])
+    else:
+        args.extend(["--packet-receipt", str(paths["packet-receipt"])])
+    assert module.main(args) == 2
+    failure = json.loads(capsys.readouterr().out)
+    assert failure["qualified"] is False and failure["release_authorization"] is False
+    assert "output" in failure["error"]
+    if problem == "occupied":
+        assert paths[destination].read_bytes() == original
+    else:
+        assert not paths[destination].parent.exists()
+    # A failed plan must not publish a successful/scored or blinded artifact.
+    if destination != "report" and paths["report"].exists():
+        assert json.loads(paths["report"].read_text())["qualified"] is False
+
+
+@pytest.mark.parametrize("action", ["evaluate", "prepare-blind"])
+def test_day9_missing_operation_inputs_stop_before_heldout_read(external_dir, monkeypatch, capsys, action):
+    import scripts.ruke_pilot_eval as module
+
+    manifest_path = external_dir / "manifest.json"
+    manifest_path.write_text(json.dumps({"candidate_revision": "a" * 40}), encoding="utf-8")
+    evidence_path = external_dir / "evidence.json"
+    evidence_path.write_text(json.dumps({"manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+                                         "custody": {}}), encoding="utf-8")
+    monkeypatch.setattr(module, "custody_receipt_ok", lambda *args: True)
+    monkeypatch.setattr(module, "validate_candidate_readbacks", lambda *args: {"consistent": True})
+    monkeypatch.setattr(module, "source_checks_ok", lambda *args: True)
+    monkeypatch.setattr(module, "require_review_role_separation", lambda *args: None)
+    monkeypatch.setattr(module, "_exact_checkout_revision", lambda *args: "a" * 40)
+    def forbidden_read(*args, **kwargs):
+        pytest.fail("heldout was read despite missing required operation inputs")
+    monkeypatch.setattr(module, "validate_manifest", forbidden_read)
+    assert module.main([action, "--manifest", str(manifest_path), "--evidence", str(evidence_path),
+                        "--heldout", str(external_dir / "never-read.jsonl")]) == 2
+    failure = json.loads(capsys.readouterr().out)
+    assert failure["qualified"] is False and failure["release_authorization"] is False
+    assert "required" in failure["error"]

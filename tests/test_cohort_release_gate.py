@@ -993,3 +993,15 @@ def test_frozen_runtime_does_not_allow_unknown_false_capability():
     value = frozen_pilot_rollout()
     value["capabilities"]["unregistered_future_authority"] = False
     assert "capabilities" in validate_rollout(value, max_cohort_users=10)
+
+
+@pytest.mark.parametrize("field", ["action_providers", "transaction_operations"])
+@pytest.mark.parametrize("invalid", [{}, []], ids=["object", "nested-list"])
+def test_malformed_allowlist_records_explicit_no_go(field, invalid):
+    value = rollout(actions=True, providers=["google"])
+    value[field] = [invalid]
+    failures = validate_rollout(value, max_cohort_users=25)
+    assert field in failures
+    result = evaluate_release(evidence(actions=True), value)
+    assert result["decision"] == "NO-GO"
+    assert field in result["rollout_failures"]
