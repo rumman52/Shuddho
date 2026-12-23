@@ -1,8 +1,14 @@
 from __future__ import annotations
-import argparse, asyncio, hashlib, json, math, os, re, unicodedata
+import argparse, asyncio, hashlib, json, math, os, re, sys, unicodedata
 from datetime import datetime, timezone
 from dataclasses import replace
 from pathlib import Path
+
+if __package__ in {None, ""}:
+    # Preserve the documented direct-script CI/operator entrypoint.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.ruke_pilot_eval import _read_evidence_bytes, _read_json_and_sha256, strict_json_loads
+from scripts.staging_release_evidence import StagingReleaseEvidenceError, write_private_json
 from services.coworker.config import Settings
 from services.coworker.content_generation import CONTENT_TASK_TYPES, PROMPT_VERSION, classify_content_task
 from services.coworker.drafting import DeepSeekDraftModel, DraftFailure
@@ -78,12 +84,13 @@ def at(v,path):
         if not isinstance(v,dict) or part not in v: return object()
         v=v[part]
     return v
-def load_cases(path):
+def load_cases_with_sha(path):
+    raw, _ = _read_evidence_bytes(path)
     out=[]
-    for n,line in enumerate(path.read_text(encoding="utf-8").splitlines(),1):
+    for n,line in enumerate(raw.decode("utf-8").splitlines(),1):
         if not line.strip(): continue
-        v=json.loads(line)
-        if set(v)!=KEYS: raise ValueError(f"{path}:{n} invalid keys")
+        v=strict_json_loads(line)
+        if not isinstance(v,dict) or set(v)!=KEYS: raise ValueError(f"{path}:{n} invalid keys")
         if v["skill_id"] not in SKILLS: raise ValueError(f"{path}:{n} invalid skill")
         if v["expected_task_type"] not in CONTENT_TASK_TYPES: raise ValueError(f"{path}:{n} invalid expected_task_type")
         if v["missing_information"] not in {"empty","required"}: raise ValueError(f"{path}:{n} invalid missing_information")
@@ -91,7 +98,13 @@ def load_cases(path):
         if not ids or len(ids)!=len(set(ids)) or not set(v["required_source_ids"]).issubset(ids): raise ValueError(f"{path}:{n} invalid sources")
         out.append(v)
     if not out or len({x["id"] for x in out})!=len(out): raise ValueError("quality fixture empty or duplicate ids")
-    return out
+    return out, hashlib.sha256(raw).hexdigest()
+
+
+def load_cases(path):
+    return load_cases_with_sha(path)[0]
+
+
 def score(case,draft_value):
     r={"id":case["id"],"skill_id":case["skill_id"],"language":case["language"],
        "task_type":case["expected_task_type"],"passed":False,"checks":{},
@@ -319,14 +332,17 @@ def main():
     rollout_sha=None
     revision=None
     if a.live:
+        if a.output is not None:
+            if os.path.lexists(a.output):
+                raise SystemExit("Live evaluation output already exists; choose a new receipt path.")
+            a.output.parent.mkdir(parents=True, exist_ok=True)
         if a.rollout is None:
             raise SystemExit("--rollout is required with --live.")
-        rollout=json.loads(a.rollout.read_text(encoding="utf-8"))
+        rollout, rollout_sha = _read_json_and_sha256(a.rollout)
         if not isinstance(rollout,dict):
             raise SystemExit("Rollout manifest must contain a JSON object.")
         if rollout.get("release_id")!=a.release_id:
             raise SystemExit("Quality release_id does not match the rollout manifest.")
-        rollout_sha=sha256_file(a.rollout)
         revision=(os.environ.get("SHUDDHO_SOURCE_REVISION") or os.environ.get("RENDER_GIT_COMMIT") or os.environ.get("GITHUB_SHA") or "").strip().lower()
         if len(revision)!=40 or any(ch not in "0123456789abcdef" for ch in revision):
             raise SystemExit("Live quality evaluation requires a full lowercase source revision.")
@@ -338,7 +354,7 @@ def main():
             rate=0
         if rate<=0:
             raise SystemExit("Live quality evaluation requires a reviewed positive SHUDDHO_AGENT_V3_PLANNER_COST_MICROUSD_PER_1K_TOKENS rate.")
-    cases=load_cases(a.cases)
+    cases, fixture_sha = load_cases_with_sha(a.cases)
     r=asyncio.run(evaluate_live(
         cases,
         max_total_tokens=a.max_total_tokens,
@@ -359,15 +375,21 @@ def main():
     r["gate_failures"]=list(dict.fromkeys(failures))
     r["release_id"]=a.release_id
     r["generated_at"]=datetime.now(timezone.utc).isoformat()
-    r["fixture_sha256"]=sha256_file(a.cases)
+    r["fixture_sha256"]=fixture_sha
     r["provider_model"]=os.environ.get("DEEPSEEK_MODEL","deepseek-flash") if a.live else None
     if rollout_sha is not None:
         r["rollout_manifest_sha256"]=rollout_sha
         r["source_revision"]=revision
     enc=json.dumps(r,ensure_ascii=False,indent=2)
     if a.output:
-        a.output.parent.mkdir(parents=True,exist_ok=True)
-        a.output.write_text(enc+"\n",encoding="utf-8")
+        if a.live:
+            try:
+                write_private_json(a.output, r)
+            except StagingReleaseEvidenceError as error:
+                raise SystemExit(f"Live evaluation output not written: {error}") from None
+        else:
+            a.output.parent.mkdir(parents=True,exist_ok=True)
+            a.output.write_text(enc+"\n",encoding="utf-8")
     print(enc)
     if failures:
         raise SystemExit("Coworker quality gate failed: "+", ".join(r["gate_failures"]))
