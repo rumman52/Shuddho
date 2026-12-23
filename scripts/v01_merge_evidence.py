@@ -41,6 +41,63 @@ def _when(value: object) -> datetime:
     return parsed
 
 
+
+def _exact_pr_binding(pr: dict, run: dict) -> str:
+    """Validate repository-hosted PR association, not merely branch and SHA."""
+    number = pr.get("number")
+    base, head = pr.get("base"), pr.get("head")
+    if (type(number) is not int or number < 1 or not isinstance(base, dict)
+            or base.get("ref") != "main" or pr.get("merged") is False):
+        raise EvidenceError("historical PR must target protected main")
+    if run.get("path") != CI_PATH:
+        raise EvidenceError("workflow is not the required repository CI workflow")
+
+    title = run.get("display_title")
+    title_matches = False
+    if isinstance(title, str) and title.startswith("PR #"):
+        merge_sha = title.rsplit(" ", 1)[-1]
+        if not re.fullmatch(r"[0-9a-f]{40}", merge_sha) or title != ci_title(number, merge_sha):
+            raise EvidenceError("workflow title does not identify this PR")
+        title_matches = True
+
+    # GitHub can omit associations for some events/forks. The repository's
+    # canonical CI title is an alternative when no native rows are available.
+    # If a row is supplied, it must corroborate, not contradict, the title.
+    rows = run.get("pull_requests")
+    association_matches = False
+    if rows is not None:
+        if not isinstance(rows, list):
+            raise EvidenceError("malformed native PR association")
+        if rows:
+            seen = set()
+            for row in rows:
+                if (not isinstance(row, dict) or type(row.get("number")) is not int
+                        or row["number"] < 1 or row["number"] in seen):
+                    raise EvidenceError("malformed or duplicate native PR association")
+                seen.add(row["number"])
+                if row["number"] != number:
+                    continue
+                for key, expected in (("base", base), ("head", head)):
+                    observed = row.get(key)
+                    repo = observed.get("repo") if isinstance(observed, dict) else None
+                    if (not isinstance(observed, dict) or observed.get("ref") != expected["ref"]
+                            or not isinstance(repo, dict) or type(repo.get("id")) is not int
+                            or repo["id"] != expected["repo"]["id"]
+                            or (key == "head" and observed.get("sha") != expected["sha"])):
+                        raise EvidenceError("native PR association does not bind the exact head or target")
+                association_matches = True
+            if not association_matches:
+                raise EvidenceError("workflow native associations do not include this PR")
+    if association_matches and title_matches:
+        return "native_pr_association_and_ci_title"
+    if association_matches:
+        return "native_pr_association"
+    if title_matches:
+        return "canonical_ci_title"
+    raise EvidenceError("missing exact PR association")
+
+
+
 def inspect_premerge_evidence(pr: dict, run: dict, jobs: list, reviews: list, *, test_evidence: tuple[dict, list] | None = None) -> dict:
     """Classify evidence; no incident observed is NOT native branch-rule proof."""
     if not isinstance(pr, dict) or not isinstance(run, dict) or not isinstance(jobs, list) or not isinstance(reviews, list):
@@ -79,6 +136,7 @@ def inspect_premerge_evidence(pr: dict, run: dict, jobs: list, reviews: list, *,
         or run_base_repo["id"] != base_repo["id"]
     ):
         raise EvidenceError("workflow provenance does not match PR branch/repositories")
+    pr_binding = _exact_pr_binding(pr, run)
     if run.get("event") not in {"pull_request", "pull_request_review"}:
         raise EvidenceError("workflow is not a PR review/check event")
     if run.get("status") != "completed":
@@ -105,6 +163,7 @@ def inspect_premerge_evidence(pr: dict, run: dict, jobs: list, reviews: list, *,
             or test_run.get("conclusion") not in {"success", "failure"}
         ):
             raise EvidenceError("PR test and review runs do not match")
+        _exact_pr_binding(pr, test_run)
         gate_jobs = [job for job in jobs if isinstance(job, dict) and job.get("name") == "ci-merge-gate"]
         try:
             test_names = required_test_jobs(test_jobs)
@@ -212,6 +271,7 @@ def inspect_premerge_evidence(pr: dict, run: dict, jobs: list, reviews: list, *,
         "classification": "observed_governance_incident" if findings else "no_incident_in_supplied_evidence",
         "pull_request": pr.get("number"),
         "head_sha": sha,
+        "pr_binding": pr_binding,
         "merged_at": pr["merged_at"],
         "findings": findings,
         "limitations": [
@@ -272,12 +332,18 @@ def main() -> int:
     try:
         pr = _get_json(f"{root}/pulls/{args.pr}", token)
         run = _get_json(f"{root}/actions/runs/{args.run}", token)
+        if (not isinstance(pr, dict) or type(pr.get("number")) is not int or pr["number"] != args.pr
+                or not isinstance(run, dict) or type(run.get("id")) is not int or run["id"] != args.run):
+            raise EvidenceError("GitHub response identity differs from requested PR or run")
         jobs = _pages(f"{root}/actions/runs/{args.run}/jobs", token, "jobs")
         reviews = _pages(f"{root}/pulls/{args.pr}/reviews", token)
         test_evidence = None
         if args.ci_run is not None:
             ci_url = f"{root}/actions/runs/{args.ci_run}"
-            test_evidence = (_get_json(ci_url, token), _pages(f"{ci_url}/jobs", token, "jobs"))
+            test_run = _get_json(ci_url, token)
+            if not isinstance(test_run, dict) or type(test_run.get("id")) is not int or test_run["id"] != args.ci_run:
+                raise EvidenceError("GitHub response identity differs from requested test run")
+            test_evidence = (test_run, _pages(f"{ci_url}/jobs", token, "jobs"))
         report = inspect_premerge_evidence(pr, run, jobs, reviews, test_evidence=test_evidence)
     except EvidenceError as exc:
         print(json.dumps({"classification": "evidence_unavailable", "reason": str(exc), "native_policy_verified": False}))
