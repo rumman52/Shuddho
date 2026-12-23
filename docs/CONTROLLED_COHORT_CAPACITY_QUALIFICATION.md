@@ -195,3 +195,55 @@ timestamp must not be in the future. These are necessary timing checks:
 schema-v1 generation time is not independently verified test start/end evidence.
 The operator must retain the actual observed window and candidate-bound receipts
 for review; a timestamp check alone cannot establish operated capacity or SLO.
+
+## Before the initial private pilot (Rukh-05 Pass B)
+
+The 25-user completion prerequisite remains mandatory for **expansion**. A
+separate pre-admission mode of the existing evaluator lets the operator review
+staging-only capacity of the exact frozen 5–10-user pilot candidate without
+pretending a canary has already run. Set the reviewed capacity plan's
+`final_stage` to `pilot-preflight`; retain the same simulated and live-provider
+threshold fields. Do not conflate the proposed pilot's size with its peak task
+concurrency. Both reports require actual, independently authenticated synthetic
+staging measurements; obtain budget approval before any live-provider run.
+
+Pass the private version-2 Day 9 candidate manifest (metadata only; this does not
+read any heldout cases) and an independent binding receipt in place of
+`--progression`:
+
+```bash
+uv run --extra coworker python -m scripts.cohort_capacity_qualification \
+  --plan /secure/pilot/capacity-plan.json \
+  --rollout /secure/pilot/cohort-rollout.json \
+  --pilot-manifest /secure/pilot/frozen-candidate-manifest.json \
+  --pilot-binding /secure/pilot/capacity-binding.json \
+  --simulated-report /secure/pilot/simulated-report.json \
+  --live-report /secure/pilot/live-provider-report.json \
+  --operator-status /secure/pilot/post-load-staging-health.json \
+  --output /secure/pilot/capacity-qualification.json
+```
+
+The post-load operator status must contain the same release ID,
+`environment: "staging"`, `decision: "STAGING_HEALTHY"`, an empty `breaches`
+list and a timestamp after both tests. The private binding receipt has exactly:
+
+- `schema_version`: integer 1; `release_id` and `source_revision`: exact candidate.
+- `environment`: staging; `frozen_at` and `verified_at`: timezone-aware dates,
+  with both entire measured durations fitting after the freeze, and the
+  independent review following staging health and not in the future.
+- `candidate_runtime_verified`, `synthetic_accounts_only`, `budget_approved`:
+  boolean true only after the authorized operator independently verifies those claims.
+- `evidence_ref`: the private independent review reference.
+- `artifact_sha256`: exact raw-file digests of `capacity_plan`,
+  `rollout_manifest`, `candidate_manifest`, `simulated_report`,
+  `live_report` and `operator_status`.
+
+The resulting `ELIGIBLE_FOR_PILOT_CAPACITY_REVIEW` (or
+`CAPACITY_NOT_QUALIFIED` if thresholds fail) is distinct from the existing
+expansion decision; it cannot satisfy the scale review gate. The report retains
+source revision, canonical candidate-identity digest, raw candidate-manifest
+digest, bound rollout, measurements and all actual input digests. Store it
+privately and never overwrite an earlier decision. This is source support for
+the pre-pilot capacity review, not a live capacity run or approval for admission;
+the required Day 10 evidence composition and independent human review remain
+separate. No 99.9% availability claim follows from a load test.
