@@ -1862,3 +1862,143 @@ def test_day8_missing_first_run_identity_does_not_report_attempt_error_rates():
         assert evidence["measured_attempts"] == 40
         assert evidence["observed_attempts_with_any_error"] == 1
         assert evidence["any_error_rate"] is None
+
+
+def _sli_fixture():
+    def counts(good, bad, *, excluded=0, unknown=0, gaps=0, incidents=0):
+        return {
+            "eligible_good": good, "eligible_bad": bad,
+            "excluded": {"expected_negative_test": excluded},
+            "unknown": unknown, "missing_collection_intervals": gaps,
+            "total_observed": good + bad + excluded + unknown,
+            "incidents": incidents,
+        }
+    return {
+        "schema_version": 1,
+        "revision": "a" * 40,
+        "rollout_manifest_sha256": "b" * 64,
+        "definition_sha256": "c" * 64,
+        "source_evidence_sha256": "d" * 64,
+        "window_start": "2026-09-01T00:00:00Z",
+        "window_end": "2026-10-01T00:00:00Z",
+        "enabled_route_classes": ["writing_review", "coworker_read_admission"],
+        "request_availability": {
+            "writing_review": counts(999, 1, excluded=11, incidents=1),
+            "coworker_read_admission": counts(999, 1),
+        },
+        "admitted_run_completion": counts(4, 1),
+        "scheduled_timeliness": counts(1, 1),
+    }
+
+
+def test_sli_report_keeps_distinct_denominators_and_exact_request_target(tmp_path, monkeypatch):
+    source = tmp_path / "sli.json"
+    destination = tmp_path / "report.json"
+    source.write_text(json.dumps(_sli_fixture()), encoding="utf-8")
+    monkeypatch.setattr("sys.argv", ["core_agent_observability",
+                        "--sli-input", str(source), "--sli-report", str(destination)])
+    assert main() == 0
+    report = json.loads(destination.read_text())
+    assert report["input_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    pooled = report["request_availability"]["pooled"]
+    assert pooled["eligible"] == 2000
+    assert pooled["eligible_good"] == 1998
+    assert pooled["allowed_failures"] == 2
+    assert pooled["target_met"] is True
+    assert pooled["excluded"]["expected_negative_test"] == 11
+    assert report["admitted_run_completion"]["ratio"] == pytest.approx(0.8)
+    assert report["scheduled_timeliness"]["ratio"] == pytest.approx(0.5)
+    assert report["qualification"] == "REPORT_ONLY"
+    original = destination.read_bytes()
+    with pytest.raises(SystemExit):
+        main()
+    assert destination.read_bytes() == original
+
+
+@pytest.mark.parametrize("change", ["missing_interval", "unknown", "unreconciled", "zero_eligible", "short_window"])
+def test_sli_report_suppresses_unmeasurable_or_incomplete_availability(change):
+    from scripts.core_agent_observability import summarize_sli_evidence
+    value = _sli_fixture()
+    row = value["request_availability"]["writing_review"]
+    if change == "missing_interval":
+        row["missing_collection_intervals"] = 1
+    elif change == "unknown":
+        row["unknown"] = 1
+        row["total_observed"] += 1
+    elif change == "unreconciled":
+        row["total_observed"] += 1
+    elif change == "zero_eligible":
+        for row in value["request_availability"].values():
+            row["eligible_good"] = row["eligible_bad"] = 0
+            row["total_observed"] = sum(row["excluded"].values())
+    else:
+        value["window_end"] = "2026-09-02T00:00:00Z"
+    result = summarize_sli_evidence(value)
+    pooled = result["request_availability"]["pooled"]
+    assert pooled["target_met"] is None
+    if change != "short_window":
+        assert pooled["ratio"] is None
+    assert result["scheduled_timeliness"]["ratio"] == pytest.approx(0.5)
+
+
+def test_sli_exact_comparison_does_not_round_a_missed_target_up():
+    from scripts.core_agent_observability import summarize_sli_evidence
+    value = _sli_fixture()
+    row = value["request_availability"]["writing_review"]
+    row.update(eligible_good=9990000, eligible_bad=10001, total_observed=10000012)
+    result = summarize_sli_evidence(value)
+    assert result["request_availability"]["by_route"]["writing_review"]["target_met"] is False
+
+
+def test_sli_rejects_missing_route_and_non_integer_or_unrecognized_counts():
+    from scripts.core_agent_observability import summarize_sli_evidence
+    value = _sli_fixture()
+    del value["request_availability"]["writing_review"]
+    with pytest.raises(ValueError, match="route"):
+        summarize_sli_evidence(value)
+    value = _sli_fixture()
+    value["scheduled_timeliness"]["eligible_bad"] = True
+    with pytest.raises(ValueError, match="count"):
+        summarize_sli_evidence(value)
+    value = _sli_fixture()
+    value["request_availability"]["writing_review"]["excluded"]["provider_failure"] = 1
+    with pytest.raises(ValueError, match="exclusion"):
+        summarize_sli_evidence(value)
+
+
+def test_sli_pooled_count_discrepancies_cannot_cancel():
+    from scripts.core_agent_observability import summarize_sli_evidence
+    value = _sli_fixture()
+    value["request_availability"]["writing_review"]["total_observed"] += 1
+    value["request_availability"]["coworker_read_admission"]["total_observed"] -= 1
+    pooled = summarize_sli_evidence(value)["request_availability"]["pooled"]
+    assert pooled["counts_reconciled"] is False
+    assert pooled["ratio"] is None
+    assert pooled["target_met"] is None
+
+
+@pytest.mark.parametrize("metric,reason", [
+    ("admitted_run_completion", "approved_paused_occurrence"),
+    ("scheduled_timeliness", "not_admitted"),
+])
+def test_sli_exclusion_reasons_cannot_cross_work_denominators(metric, reason):
+    from scripts.core_agent_observability import summarize_sli_evidence
+    value = _sli_fixture()
+    value[metric]["excluded"][reason] = 1
+    value[metric]["total_observed"] += 1
+    with pytest.raises(ValueError, match="exclusion"):
+        summarize_sli_evidence(value)
+
+
+def test_sli_cli_invalid_evidence_does_not_echo_input_or_write_output(tmp_path, monkeypatch, capsys):
+    value = _sli_fixture()
+    value["window_start"] = "synthetic-private-marker"
+    source, report = tmp_path / "source.json", tmp_path / "report.json"
+    source.write_text(json.dumps(value), encoding="utf-8")
+    monkeypatch.setattr("sys.argv", ["core_agent_observability",
+                        "--sli-input", str(source), "--sli-report", str(report)])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert "synthetic-private-marker" not in capsys.readouterr().err
+    assert not report.exists()
