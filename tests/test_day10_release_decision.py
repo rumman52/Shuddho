@@ -230,6 +230,7 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
         "alembic_revision": schema["migration_revision"], "provider_id": "deepseek",
         "model_id": "model-r", "prompt_registry_sha256": "3" * 64,
         "tool_registry_sha256": "4" * 64, "context_budget_bytes": 12_288,
+        "reviewed_skills_sha256": day10.canonical_sha256(api["reviewed_skills"]),
         "runtime_capabilities": dict(capabilities),
         "canonical_only_capabilities": {"suggestion_model_relevance": False},
     }
@@ -238,6 +239,7 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
         "provider_id": identity["provider_id"], "model_id": identity["model_id"],
         "prompt_registry_sha256": identity["prompt_registry_sha256"],
         "tool_registry_sha256": identity["tool_registry_sha256"],
+        "reviewed_skills_sha256": identity["reviewed_skills_sha256"],
         "context_budget_bytes": identity["context_budget_bytes"],
         "rollout_manifest_sha256": HASH, "runtime_capabilities": dict(capabilities),
         "canonical_only_capabilities": dict(identity["canonical_only_capabilities"]),
@@ -733,6 +735,7 @@ def _bind_first_run_to_heldout_outcomes(artifacts):
                 "case_id": case["id"], "release_id": RELEASE, "source_revision": REV,
                 "rollout_manifest_sha256": HASH,
                 "manifest_sha256": holdout["manifest_sha256"],
+                "reviewed_skills_sha256": day10.canonical_sha256(artifacts["api"]["reviewed_skills"]),
                 **{field: case[field] for field in day10.ATTEMPT_FIELDS},
             }
             for case in holdout["cases"]
@@ -2053,3 +2056,25 @@ def test_day10_records_digest_of_final_reviewed_skills(monkeypatch):
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     assert result["reviewed_skills_sha256"] == day10.canonical_sha256(artifacts["api"]["reviewed_skills"])
+
+
+def test_day10_rejects_registry_drift_relative_to_frozen_day9(monkeypatch):
+    from services.coworker.reviewed_skill_registry import REVIEWED_RESEARCH_TASK_WORKFLOW_VERSION
+    rollout, artifacts = evidence()
+    artifacts["api"]["reviewed_skills"]["research"] = {
+        "state": "selected", "publication_version": "research_reviewed_v1",
+        "publication_sha256": "b" * 64, "review_sha256": "c" * 64,
+        "source_revision": REV, "task_workflow_version": REVIEWED_RESEARCH_TASK_WORKFLOW_VERSION,
+        "generation": 1,
+    }
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "final_runtime_matches_frozen_day9_identity" in result["blockers"]
+
+
+def test_day10_first_attempt_skill_digest_must_match_frozen_registry(monkeypatch):
+    rollout, artifacts = evidence()
+    artifacts["day9_first_run"]["case_run_receipts"][0]["reviewed_skills_sha256"] = "9" * 64
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "preserved_day9_first_run" in result["blockers"]
