@@ -172,3 +172,12 @@ After a schema-v4 bounded expansion has been deployed and verified, later stages
 When that gate returns `ELIGIBLE_FOR_REQUALIFICATION`, set this capacity plan's `final_stage` to the exact dynamic stage name and use the post-scale observation artifact as the progression input.
 
 The same simulated and live-provider capacity thresholds then apply again. A post-scale HOLD or STOP result cannot enter capacity qualification.
+
+For dynamic requalification, the report generation timestamp and declared test
+duration must allow the entire test to fit after the new activation epoch.
+A pre-epoch report or a duration that cannot fit after activation does not
+qualify, even if it is still inside the freshness limit. The post-load health
+timestamp must not be in the future. These are necessary timing checks:
+schema-v1 generation time is not independently verified test start/end evidence.
+The operator must retain the actual observed window and candidate-bound receipts
+for review; a timestamp check alone cannot establish operated capacity or SLO.

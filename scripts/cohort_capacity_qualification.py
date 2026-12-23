@@ -266,7 +266,9 @@ def validate_final_stage(progression: dict, plan: dict, release_id: str) -> None
         )
 
 
-def validate_operator_status(status: dict, release_id: str, *, not_before: datetime) -> None:
+def validate_operator_status(
+    status: dict, release_id: str, *, not_before: datetime, now: datetime,
+) -> None:
     if status.get("release_id") != release_id:
         raise CapacityQualificationError("Operator status release_id does not match.")
     if status.get("decision") != "CONTINUE_COHORT" or status.get("breaches") != []:
@@ -274,7 +276,10 @@ def validate_operator_status(status: dict, release_id: str, *, not_before: datet
     generated_at = status.get("generated_at")
     if not isinstance(generated_at, str):
         raise CapacityQualificationError("Operator status has no generated_at timestamp.")
-    if parse_time(generated_at, "operator status generated_at") < not_before:
+    observed_at = parse_time(generated_at, "operator status generated_at")
+    if observed_at > now:
+        raise CapacityQualificationError("Operator status is from the future.")
+    if observed_at < not_before:
         raise CapacityQualificationError(
             "Operator status must be generated after both capacity reports."
         )
@@ -384,10 +389,25 @@ def qualify(
     require_fresh(live, freshness_minutes=capacity_plan["freshness_minutes"], now=now)
     simulated_time = parse_time(simulated["generated_at"], "simulated.generated_at")
     live_time = parse_time(live["generated_at"], "live_provider.generated_at")
+    if progression["decision"] == "ELIGIBLE_FOR_REQUALIFICATION":
+        epoch_start = progression["epoch_start"]
+        if not isinstance(epoch_start, str):
+            raise CapacityQualificationError("Post-scale activation epoch must be a timestamp.")
+        epoch = parse_time(epoch_start, "post-scale activation epoch")
+        # V1 reports only have a generation timestamp and elapsed test time.
+        # Even using generation as the latest possible test end, the entire
+        # reported duration must fit after activation. This is a necessary
+        # temporal check, not independent proof of the actual test start.
+        for report, generated in ((simulated, simulated_time), (live, live_time)):
+            if (generated - epoch).total_seconds() < report["duration_seconds"]:
+                raise CapacityQualificationError(
+                    f"{report['kind']} capacity report cannot fit after the activation epoch."
+                )
     validate_operator_status(
         operator_status,
         release_id,
         not_before=max(simulated_time, live_time),
+        now=now,
     )
 
     failures = (
