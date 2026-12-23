@@ -294,3 +294,105 @@ def test_capacity_gate_rejects_future_post_load_health():
             operator_status=operator,
             now=datetime(2026, 9, 22, 8, 45, tzinfo=timezone.utc),
         )
+
+
+def _capacity_cli_inputs(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import sys
+    from datetime import timedelta
+    from scripts import cohort_capacity_qualification as capacity
+
+    now = datetime.now(timezone.utc)
+    simulated, live, operator = report("simulated"), report("live_provider"), status()
+    simulated["generated_at"] = live["generated_at"] = (now - timedelta(minutes=10)).isoformat()
+    operator["generated_at"] = (now - timedelta(minutes=5)).isoformat()
+    rollout = {"release_id": plan()["release_id"]}
+    values = {"plan": plan(), "rollout": rollout, "progression": progression(),
+              "simulated-report": simulated, "live-report": live, "operator-status": operator}
+    paths = {key: tmp_path / f"{key}.json" for key in values}
+    for key, path in paths.items():
+        path.write_text(json.dumps(values[key]) + "\n", encoding="utf-8")
+    hashes = {key: hashlib.sha256(path.read_bytes()).hexdigest() for key, path in paths.items()}
+    args = ["capacity"]
+    for key, path in paths.items():
+        args.extend([f"--{key}", str(path)])
+    output = tmp_path / "qualification.json"
+    monkeypatch.setattr(sys, "argv", [*args, "--output", str(output)])
+    return capacity, paths, hashes, args, output
+
+
+@pytest.mark.parametrize("destination", ["existing", "input", "hardlink", "symlink"])
+def test_capacity_cli_preserves_existing_evidence(tmp_path, monkeypatch, destination):
+    import os
+    import sys
+
+    capacity, paths, _, args, output = _capacity_cli_inputs(tmp_path, monkeypatch)
+    original = paths["simulated-report"]
+    if destination == "existing":
+        output.write_text("previous qualification\n", encoding="utf-8")
+        original = output
+    elif destination == "input":
+        output = original
+    elif destination == "hardlink":
+        os.link(original, output)
+    else:
+        output.symlink_to(original)
+    before = original.read_bytes()
+    monkeypatch.setattr(sys, "argv", [*args, "--output", str(output)])
+    with pytest.raises(SystemExit) as exc:
+        capacity.main()
+    assert exc.value.code == 1
+    assert original.read_bytes() == before
+
+
+def test_capacity_cli_binds_digests_of_actual_validated_input_snapshots(tmp_path, monkeypatch):
+    import json
+    import stat
+
+    capacity, paths, hashes, _, output = _capacity_cli_inputs(tmp_path, monkeypatch)
+    original_qualify = capacity.qualify
+
+    def validate_then_later_receipts(**kwargs):
+        result = original_qualify(**kwargs)
+        # New synthetic snapshots may arrive while the report is compiled.
+        # The evidence digest must describe what was validated, not new bytes.
+        for path in paths.values():
+            path.write_text("{}\n", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(capacity, "qualify", validate_then_later_receipts)
+    capacity.main()
+    result = json.loads(output.read_text(encoding="utf-8"))
+    assert result["decision"] == "ELIGIBLE_FOR_CAPACITY_REVIEW"
+    assert result["artifact_sha256"] == {
+        "capacity_plan": hashes["plan"], "rollout_manifest": hashes["rollout"],
+        "progression": hashes["progression"], "simulated_report": hashes["simulated-report"],
+        "live_report": hashes["live-report"], "operator_status": hashes["operator-status"],
+    }
+    assert stat.S_IMODE(output.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("key", ["plan", "progression", "simulated-report", "live-report", "operator-status"])
+def test_capacity_cli_rejects_ambiguous_duplicate_fields(tmp_path, monkeypatch, key):
+    capacity, paths, _, _, output = _capacity_cli_inputs(tmp_path, monkeypatch)
+    original = paths[key].read_text(encoding="utf-8")
+    paths[key].write_text('{"release_id":"old",' + original.lstrip()[1:], encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        capacity.main()
+    assert exc.value.code == 1
+    assert not output.exists()
+
+
+def test_capacity_cli_retains_negative_qualification_report(tmp_path, monkeypatch):
+    import json
+
+    capacity, paths, _, _, output = _capacity_cli_inputs(tmp_path, monkeypatch)
+    simulated = json.loads(paths["simulated-report"].read_text(encoding="utf-8"))
+    simulated["offered_concurrency"] = 14
+    paths["simulated-report"].write_text(json.dumps(simulated), encoding="utf-8")
+    with pytest.raises(SystemExit, match="Capacity qualification failed"):
+        capacity.main()
+    result = json.loads(output.read_text(encoding="utf-8"))
+    assert result["decision"] == "CAPACITY_NOT_QUALIFIED"
+    assert any(row["metric"] == "offered_concurrency" for row in result["failures"])
