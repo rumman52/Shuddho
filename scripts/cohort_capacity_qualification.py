@@ -8,7 +8,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from scripts.cohort_release_gate import load_rollout_with_sha
-from scripts.ruke_pilot_eval import _read_json_and_sha256
+from scripts.ruke_pilot_eval import (
+    _read_json_and_sha256, canonical_sha256, validate_candidate_identity,
+)
 from scripts.staging_release_evidence import StagingReleaseEvidenceError, write_private_json
 
 REPORT_KEYS = {
@@ -198,7 +200,7 @@ def load_report_with_sha(path: Path, kind: str, release_id: str) -> tuple[dict, 
     value, digest = load_json_with_sha(path, f"{kind} capacity report")
     if set(value) != REPORT_KEYS:
         raise CapacityQualificationError(f"{kind} capacity report has an unexpected schema.")
-    if value["schema_version"] != 1:
+    if type(value["schema_version"]) is not int or value["schema_version"] != 1:
         raise CapacityQualificationError(f"{kind} capacity report schema_version must be 1.")
     if value["release_id"] != release_id:
         raise CapacityQualificationError(f"{kind} capacity report release_id does not match.")
@@ -300,11 +302,12 @@ def validate_final_stage(progression: dict, plan: dict, release_id: str) -> None
 
 def validate_operator_status(
     status: dict, release_id: str, *, not_before: datetime, now: datetime,
+    expected_decision: str = "CONTINUE_COHORT",
 ) -> None:
     if status.get("release_id") != release_id:
         raise CapacityQualificationError("Operator status release_id does not match.")
-    if status.get("decision") != "CONTINUE_COHORT" or status.get("breaches") != []:
-        raise CapacityQualificationError("Operator status must be CONTINUE_COHORT with zero breaches.")
+    if status.get("decision") != expected_decision or status.get("breaches") != []:
+        raise CapacityQualificationError(f"Operator status must be {expected_decision} with zero breaches.")
     generated_at = status.get("generated_at")
     if not isinstance(generated_at, str):
         raise CapacityQualificationError("Operator status has no generated_at timestamp.")
@@ -445,6 +448,18 @@ def qualify(
         now=now,
     )
 
+    return _capacity_result(
+        capacity_plan, simulated, live, now=now,
+        rollout_sha256=progression.get("rollout_manifest_sha256"),
+    )
+
+
+def _capacity_result(
+    capacity_plan: dict, simulated: dict, live: dict, *, now: datetime,
+    rollout_sha256: str | None,
+) -> dict:
+    """Share measured thresholds and reporting across both capacity paths."""
+    release_id = capacity_plan["release_id"]
     failures = (
         evaluate_report(
             simulated,
@@ -465,8 +480,8 @@ def qualify(
         "release_id": release_id,
         "final_stage": capacity_plan["final_stage"],
         **({
-            "rollout_manifest_sha256": progression["rollout_manifest_sha256"],
-        } if progression.get("rollout_manifest_sha256") is not None else {}),
+            "rollout_manifest_sha256": rollout_sha256,
+        } if rollout_sha256 is not None else {}),
         "expected_peak_concurrency": capacity_plan["expected_peak_concurrency"],
         "required_test_concurrency": math.ceil(
             capacity_plan["expected_peak_concurrency"] * capacity_plan["min_reserve_ratio"]
@@ -505,18 +520,98 @@ def qualify(
     }
 
 
+
+def qualify_frozen_pilot(
+    *, capacity_plan: dict, rollout: dict, manifest: dict, binding: dict,
+    simulated: dict, live: dict, operator_status: dict,
+    artifact_sha256: dict, now: datetime | None = None,
+) -> dict:
+    """Evaluate safe, pre-admission synthetic staging load with existing thresholds.
+
+    The claim must be independently reviewed; hashes bind the read snapshots,
+    not the authenticity of the operator's measurements or budget approval.
+    """
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    release = capacity_plan["release_id"]
+    cohort = rollout.get("cohort")
+    limit = cohort.get("max_users") if isinstance(cohort, dict) else None
+    if (capacity_plan["final_stage"] != "pilot-preflight"
+            or type(limit) is not int or not 5 <= limit <= 10
+            or rollout.get("release_id") != release):
+        raise CapacityQualificationError("Pilot capacity requires the reviewed 5–10 user pilot plan.")
+    rollout_sha = artifact_sha256["rollout_manifest"]
+    if (type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 2
+            or manifest.get("release_id") != release
+            or manifest.get("rollout_manifest_sha256") != rollout_sha):
+        raise CapacityQualificationError("Pilot manifest does not bind the current release and rollout.")
+    identity = validate_candidate_identity(manifest)
+    capabilities = rollout.get("capabilities")
+    if (not isinstance(capabilities, dict) or any(type(v) is not bool for v in capabilities.values())
+            or capabilities != identity["runtime_capabilities"]):
+        raise CapacityQualificationError("Pilot rollout flags differ from the frozen candidate.")
+    if (set(binding) != {
+            "schema_version", "release_id", "source_revision", "environment", "frozen_at",
+            "verified_at", "candidate_runtime_verified", "synthetic_accounts_only",
+            "budget_approved", "evidence_ref", "artifact_sha256",
+        }
+            or type(binding.get("schema_version")) is not int or binding["schema_version"] != 1
+            or binding["release_id"] != release
+            or binding["source_revision"] != manifest["candidate_revision"]
+            or binding["environment"] != "staging"
+            or any(binding[name] is not True for name in (
+                "candidate_runtime_verified", "synthetic_accounts_only", "budget_approved"))
+            or not isinstance(binding["evidence_ref"], str) or not binding["evidence_ref"].strip()
+            or binding["artifact_sha256"] != artifact_sha256):
+        raise CapacityQualificationError("Pilot capacity binding is invalid or does not bind the original evidence.")
+    if any(not isinstance(binding[k], str) for k in ("frozen_at", "verified_at")):
+        raise CapacityQualificationError("Pilot capacity binding requires dated evidence.")
+    frozen_at = parse_time(binding["frozen_at"], "pilot frozen_at")
+    verified_at = parse_time(binding["verified_at"], "pilot verified_at")
+    for report in (simulated, live):
+        require_fresh(report, freshness_minutes=capacity_plan["freshness_minutes"], now=now)
+        generated = parse_time(report["generated_at"], "pilot capacity generated_at")
+        if generated > now or (generated - frozen_at).total_seconds() < report["duration_seconds"]:
+            raise CapacityQualificationError("Pilot capacity report cannot fit after the candidate was frozen.")
+    if operator_status.get("environment") != "staging":
+        raise CapacityQualificationError("Pilot capacity health must be from staging.")
+    validate_operator_status(
+        operator_status, release, now=now, expected_decision="STAGING_HEALTHY",
+        not_before=max(parse_time(r["generated_at"], "pilot generated_at") for r in (simulated, live)),
+    )
+    if not parse_time(operator_status["generated_at"], "pilot health generated_at") <= verified_at <= now:
+        raise CapacityQualificationError("Pilot capacity review must follow both measurements and staging health.")
+    result = _capacity_result(capacity_plan, simulated, live, now=now, rollout_sha256=rollout_sha)
+    if result["decision"] == "ELIGIBLE_FOR_CAPACITY_REVIEW":
+        result["decision"] = "ELIGIBLE_FOR_PILOT_CAPACITY_REVIEW"
+    result.update(
+        source_revision=manifest["candidate_revision"],
+        candidate_identity_sha256=canonical_sha256(identity),
+        candidate_manifest_sha256=artifact_sha256["candidate_manifest"],
+        pilot_max_users=limit,
+        pilot_binding_verified_at=verified_at.isoformat(),
+        mode="pre_pilot_staging",
+    )
+    return result
+
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Qualify measured Shuddho Coworker capacity after the final controlled cohort stage."
+        description="Qualify measured Shuddho Coworker capacity before pilot admission or after the final cohort stage."
     )
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--rollout", type=Path, required=True)
-    parser.add_argument("--progression", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--progression", type=Path)
+    mode.add_argument("--pilot-binding", type=Path)
+    parser.add_argument("--pilot-manifest", type=Path)
     parser.add_argument("--simulated-report", type=Path, required=True)
     parser.add_argument("--live-report", type=Path, required=True)
     parser.add_argument("--operator-status", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if (args.pilot_binding is None) != (args.pilot_manifest is None):
+        parser.error("--pilot-binding and --pilot-manifest must be supplied together")
 
     try:
         capacity_plan, plan_sha256 = load_plan_with_sha(args.plan)
@@ -525,15 +620,6 @@ def main() -> None:
             raise CapacityQualificationError(
                 "Rollout manifest release_id does not match the capacity plan."
             )
-        progression, progression_sha256 = load_json_with_sha(args.progression, "canary progression")
-        progression_rollout = progression.get("rollout_manifest_sha256")
-        if (
-            progression_rollout is not None
-            and progression_rollout != rollout_sha256
-        ):
-            raise CapacityQualificationError(
-                "Progression evidence does not bind the current rollout manifest."
-            )
         simulated, simulated_sha256 = load_report_with_sha(
             args.simulated_report, "simulated", capacity_plan["release_id"],
         )
@@ -541,29 +627,43 @@ def main() -> None:
             args.live_report, "live_provider", capacity_plan["release_id"],
         )
         status, status_sha256 = load_json_with_sha(args.operator_status, "operator status")
-        result = qualify(
-            capacity_plan=capacity_plan,
-            progression=progression,
-            simulated=simulated,
-            live=live,
-            operator_status=status,
-        )
-        result["rollout_manifest_sha256"] = rollout_sha256
-        result["artifact_sha256"] = {
+        input_sha256 = {
             "capacity_plan": plan_sha256,
             "rollout_manifest": rollout_sha256,
-            "progression": progression_sha256,
             "simulated_report": simulated_sha256,
             "live_report": live_sha256,
             "operator_status": status_sha256,
         }
+        if args.pilot_binding is not None:
+            manifest, manifest_sha = load_json_with_sha(args.pilot_manifest, "pilot manifest")
+            binding, binding_sha = load_json_with_sha(args.pilot_binding, "pilot binding")
+            input_sha256["candidate_manifest"] = manifest_sha
+            result = qualify_frozen_pilot(
+                capacity_plan=capacity_plan, rollout=rollout, manifest=manifest, binding=binding,
+                simulated=simulated, live=live, operator_status=status, artifact_sha256=input_sha256,
+            )
+            input_sha256["pilot_binding"] = binding_sha
+        else:
+            progression, progression_sha256 = load_json_with_sha(args.progression, "canary progression")
+            progression_rollout = progression.get("rollout_manifest_sha256")
+            if progression_rollout is not None and progression_rollout != rollout_sha256:
+                raise CapacityQualificationError(
+                    "Progression evidence does not bind the current rollout manifest."
+                )
+            result = qualify(
+                capacity_plan=capacity_plan, progression=progression,
+                simulated=simulated, live=live, operator_status=status,
+            )
+            input_sha256["progression"] = progression_sha256
+        result["rollout_manifest_sha256"] = rollout_sha256
+        result["artifact_sha256"] = input_sha256
         write_private_json(args.output, result)
         print(json.dumps({
             "written": str(args.output),
             "decision": result["decision"],
             "failures": len(result["failures"]),
         }, indent=2))
-        if result["decision"] != "ELIGIBLE_FOR_CAPACITY_REVIEW":
+        if result["decision"] not in {"ELIGIBLE_FOR_CAPACITY_REVIEW", "ELIGIBLE_FOR_PILOT_CAPACITY_REVIEW"}:
             raise SystemExit("Capacity qualification failed.")
     except (CapacityQualificationError, StagingReleaseEvidenceError, OSError, ValueError) as error:
         print(json.dumps({"status": "failed", "error": str(error)}, indent=2))
