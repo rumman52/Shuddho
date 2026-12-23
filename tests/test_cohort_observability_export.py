@@ -164,3 +164,12 @@ def test_terminal_agent_outcome_metrics_distinguish_unknown_and_zero():
     assert "shuddho_coworker_cohort_agents_needs_input 2\n" in metrics
     assert "shuddho_coworker_cohort_agents_blocked 1\n" in metrics
     assert "{" not in metrics
+
+
+def test_openmetrics_reports_all_time_unresolved_action_count_separately():
+    value = result()
+    value["snapshot"]["actions"]["unresolved_outcome_unknown"] = 2
+    text = render_openmetrics(value)
+    assert "shuddho_coworker_cohort_actions_outcome_unknown 0" in text
+    assert "shuddho_coworker_cohort_actions_unresolved_outcome_unknown 2" in text
+    assert "shuddho_coworker_cohort_actions_unresolved_outcome_unknown NaN" in render_openmetrics(result())
