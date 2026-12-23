@@ -19,10 +19,11 @@ import httpx
 from scripts.cohort_release_gate import validate_rollout
 from scripts.release_contract import pilot_canonical_only_capabilities_disabled
 from scripts.day10_release_decision import pilot_authorization_terms, read_json, read_json_with_sha
-from scripts.ruke_pilot_eval import _read_evidence_bytes, immutable_write, strict_json_loads
+from scripts.ruke_pilot_eval import _read_evidence_bytes, canonical_sha256, immutable_write, strict_json_loads
 from scripts.staging_api_exercise import env_secret, require_https_base
 from scripts.staging_release_freeze import (
     StagingReleaseFreezeError, api_runtime_capabilities_match_rollout, json_object,
+    reviewed_skills_manifest_ok,
 )
 from scripts.staging_cohort_admission import (
     CohortAdmissionFailure,
@@ -47,7 +48,7 @@ def require_pilot_authorization_claim(claim: object, rollout: dict) -> None:
         raise PilotVerificationFailure("Day 10 pilot authorization terms are absent, invalid, or expired.")
 
 
-def _require_release_decision_snapshot(rollout_path: Path, decision_path: Path, revision: str) -> tuple[dict, str, dict]:
+def _require_release_decision_snapshot(rollout_path: Path, decision_path: Path, revision: str) -> tuple[dict, str, dict, str]:
     """Check the exact released digest and canonical GO, without claiming human authentication."""
     if not SHA40.fullmatch(revision):
         raise PilotVerificationFailure("Expected an exact 40-character source revision.")
@@ -75,12 +76,15 @@ def _require_release_decision_snapshot(rollout_path: Path, decision_path: Path, 
         raise PilotVerificationFailure("Day 10 GO/approval decision is absent or mismatched.")
     claim = decision.get("pilot_authorization_claim")
     require_pilot_authorization_claim(claim, rollout)
-    return rollout, digest, claim
+    skill_digest = decision.get("reviewed_skills_sha256")
+    if not isinstance(skill_digest, str) or re.fullmatch(r"[0-9a-f]{64}", skill_digest) is None:
+        raise PilotVerificationFailure("Day 10 reviewed skill digest is absent or invalid.")
+    return rollout, digest, claim, skill_digest
 
 
 def require_release_decision(rollout_path: Path, decision_path: Path, revision: str) -> tuple[dict, str]:
     """Compatibility entrypoint: verify the exact decision and current pilot terms."""
-    rollout, digest, _ = _require_release_decision_snapshot(rollout_path, decision_path, revision)
+    rollout, digest, _, _ = _require_release_decision_snapshot(rollout_path, decision_path, revision)
     return rollout, digest
 
 
@@ -160,8 +164,8 @@ def probe_access(client: httpx.Client, member_tokens: list[str], denied_token: s
 
 
 def verify_live_runtime(client: httpx.Client, token: str, rollout: dict, revision: str,
-                        members_checked: int) -> None:
-    """Pin the admitted API to the exact reviewed source, full flags and cohort."""
+                        members_checked: int) -> str:
+    """Pin the API flags and cohort; return its complete registry readback digest."""
     runtime = read_live_json(
         client, "/api/v1/runtime-manifest", token, expected_status=200, label="Live API identity",
     )
@@ -176,7 +180,7 @@ def verify_live_runtime(client: httpx.Client, token: str, rollout: dict, revisio
         and runtime.get("environment") == rollout.get("environment")
         and api_runtime_capabilities_match_rollout(capabilities, declared)
         and pilot_canonical_only_capabilities_disabled(runtime.get("canonical_only_capabilities"))
-        and isinstance(runtime.get("reviewed_skills"), dict)
+        and reviewed_skills_manifest_ok(runtime.get("reviewed_skills"))
         and runtime.get("action_providers") == rollout.get("action_providers", [])
         and isinstance(cohort, dict)
         and isinstance(declared_cohort, dict)
@@ -187,6 +191,7 @@ def verify_live_runtime(client: httpx.Client, token: str, rollout: dict, revisio
         and cohort["configured_members"] == members_checked
     ):
         raise PilotVerificationFailure("Live API identity, flags or cohort differ from the frozen release.")
+    return canonical_sha256(runtime["reviewed_skills"])
 
 
 def immutable_report(path: Path, result: dict) -> None:
@@ -207,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        rollout, digest, claim = _require_release_decision_snapshot(args.rollout, args.decision, args.source_revision)
+        rollout, digest, claim, expected_skill_digest = _require_release_decision_snapshot(args.rollout, args.decision, args.source_revision)
         member_tokens = load_member_tokens(args.member_tokens_file)
         settings = Settings.from_env()
         denied_token = env_secret("SHUDDHO_PILOT_NONMEMBER_TOKEN")
@@ -219,8 +224,10 @@ def main(argv: list[str] | None = None) -> int:
         assert_denied_unprovisioned(settings, denied_id)
         with httpx.Client(base_url=base_url, timeout=20, follow_redirects=False,
                           trust_env=False) as client:
-            verify_live_runtime(client, member_tokens[0], rollout,
-                                args.source_revision, len(member_tokens))
+            observed_skill_digest = verify_live_runtime(client, member_tokens[0], rollout,
+                                                        args.source_revision, len(member_tokens))
+            if observed_skill_digest != expected_skill_digest:
+                raise PilotVerificationFailure("Live reviewed skills differ from the Day 10 decision.")
             probe_access(client, member_tokens, denied_token, member_ids)
         assert_denied_unprovisioned(settings, denied_id)
         require_pilot_authorization_claim(claim, rollout)
@@ -234,6 +241,7 @@ def main(argv: list[str] | None = None) -> int:
             "members_checked": len(member_tokens),
             "members_http_200": len(member_tokens),
             "runtime_manifest_verified": True,
+            "reviewed_skills_sha256": observed_skill_digest,
             "nonmember_http_403": True,
             "nonmember_unprovisioned_before_after": True,
             "observed_at": datetime.now(timezone.utc).isoformat(),

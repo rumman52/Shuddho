@@ -33,6 +33,7 @@ from scripts.staging_release_freeze import (  # noqa: E402
     PA10_REQUIRED_TRUE,
     RUNTIME_CAPABILITY_KEYS,
     api_runtime_capabilities_match_rollout,
+    reviewed_skills_manifest_ok,
 )
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -971,6 +972,8 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
     need("pilot_cohort_5_to_10", type(cohort_limit) is int and 5 <= cohort_limit <= 10)
     api = artifacts.get("api")
     capabilities = rollout.get("capabilities")
+    reviewed_skills = api.get("reviewed_skills") if isinstance(api, dict) else None
+    skill_readback_ok = reviewed_skills_manifest_ok(reviewed_skills)
     need("api_runtime_manifest_v2_exact_sha_and_flags", (
         isinstance(api, dict) and api.get("schema_version") == 2
         and api.get("source_revision") == revision
@@ -981,7 +984,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         # UI-derived field. Any unreviewed keys or unexpected drift fail closed.
         and api_runtime_capabilities_match_rollout(api.get("capabilities"), capabilities)
         and pilot_canonical_only_capabilities_disabled(api.get("canonical_only_capabilities"))
-        and isinstance(api.get("reviewed_skills"), dict)
+        and skill_readback_ok
         and api.get("action_providers") == rollout.get("action_providers", [])
         and isinstance(api.get("cohort"), dict)
         and api["cohort"].get("enforced") is True
@@ -1091,6 +1094,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         "release_id": release,
         "source_revision": revision,
         "rollout_manifest_sha256": rollout_hash,
+        "reviewed_skills_sha256": canonical_sha256(reviewed_skills) if skill_readback_ok else None,
         "scorecard": {
             "day9_first_run_scores": first_run.get("scores") if isinstance(first_run, dict) else None,
             "day9_first_run_run_id": first_run.get("run_id") if isinstance(first_run, dict) else None,

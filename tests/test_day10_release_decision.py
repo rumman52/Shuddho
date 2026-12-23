@@ -39,7 +39,11 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
     api = {"schema_version": 2, "source_revision": REV, "environment": "production",
            "build_digest": "sha256:" + "1" * 64,
            "capabilities": {**capabilities, "grounded_conversation_replies": capabilities["conversation_replies"]},
-           "action_providers": [], "reviewed_skills": {},
+           "action_providers": [], "reviewed_skills": {"research": {
+               "state": "unselected", "publication_version": None, "publication_sha256": None,
+               "review_sha256": None, "source_revision": None, "task_workflow_version": None,
+               "generation": None,
+           }},
            "canonical_only_capabilities": {"suggestion_model_relevance": False},
            "cohort": {"enforced": True, "max_users": 5, "configured_members": 0}}
     worker = {**proof(), "deployment_reference": "worker-image-sha256:abc",
@@ -2034,3 +2038,18 @@ def test_day10_final_ci_allows_explicit_run_attempt_reference(monkeypatch):
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     assert result["pilot_activated"] is False
+
+
+def test_day10_final_api_requires_complete_reviewed_skill_record(monkeypatch):
+    rollout, artifacts = evidence()
+    artifacts["api"]["reviewed_skills"] = {"research": {"state": "unselected"}}
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "api_runtime_manifest_v2_exact_sha_and_flags" in result["blockers"]
+
+
+def test_day10_records_digest_of_final_reviewed_skills(monkeypatch):
+    rollout, artifacts = evidence()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert result["reviewed_skills_sha256"] == day10.canonical_sha256(artifacts["api"]["reviewed_skills"])
