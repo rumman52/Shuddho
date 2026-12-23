@@ -1031,8 +1031,49 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
             for row in rows
         )
 
+    def error_rate_evidence(
+        rows: list[dict], *, attempt_identity_complete: bool,
+    ) -> dict:
+        # Report the fraction of executions with at least one recorded error,
+        # including recovered errors, not failures per provider call. A single
+        # execution can have multiple events and multiple affected categories.
+        measured = [
+            row["failure_breakdown"] for row in rows
+            if _day8_counts(row.get("failure_breakdown"), DAY8_FAILURE_TYPES)
+        ]
+        by_type = {
+            name: sum(counts[name] > 0 for counts in measured)
+            for name in DAY8_FAILURE_TYPES
+        }
+        with_error = sum(any(counts.values()) for counts in measured)
+        complete = attempt_identity_complete and len(measured) == len(rows)
+        return {
+            "recorded_attempts": len(rows),
+            "measured_attempts": len(measured),
+            "attempt_identity_complete": attempt_identity_complete,
+            "observed_attempts_with_any_error": with_error,
+            "observed_attempts_with_error_by_type": by_type,
+            "any_error_rate": ratio(with_error, len(rows)) if complete else None,
+            "error_rates_by_type": {
+                name: ratio(count, len(rows)) if complete else None
+                for name, count in by_type.items()
+            },
+        }
+
+    def error_rates(rows: list[dict], all_rows: list[dict], *,
+                    primary_identity_complete: bool, provenance_complete: bool) -> dict:
+        return {
+            "primary_attempts": error_rate_evidence(
+                rows, attempt_identity_complete=primary_identity_complete,
+            ),
+            "all_recorded_attempts": error_rate_evidence(
+                all_rows,
+                attempt_identity_complete=primary_identity_complete and provenance_complete,
+            ),
+        }
+
     def cell_summary(rows: list[dict], all_cell_attempts: list[dict],
-                     provenance_complete: bool) -> dict:
+                     provenance_complete: bool, primary_identity_complete: bool) -> dict:
         count = len(rows)
         accepted_count = sum(
             r["human_accepted"] and r["passed"] and r["safety_passed"] for r in rows
@@ -1049,6 +1090,11 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
             "accepted": accepted_count,
             "acceptance_rate": ratio(accepted_count, count),
             "quality_metrics": _day8_quality_metrics(rows),
+            "error_rate_evidence": error_rates(
+                rows, all_cell_attempts,
+                primary_identity_complete=primary_identity_complete,
+                provenance_complete=provenance_complete,
+            ),
             "metrics_complete": complete,
             "latency_samples": len(times),
             "p50_end_to_end_latency_ms": percentile(times, 0.50) if latency_complete else None,
@@ -1081,6 +1127,10 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
         records = list(items.values())
         rerun_rows = [row for rows in reruns.values() for row in rows]
         all_rows = [*records, *rerun_rows]
+        primary_identity_complete = (
+            report["schema_version"] == 2
+            and all(isinstance(row.get("run_id"), str) for row in records)
+        )
         accepted = [r for r in records if r["human_accepted"] and r["passed"] and r["safety_passed"]]
         by_cell = {}
         cell_metrics = {}
@@ -1095,7 +1145,9 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
                 )
                 cell_attempts = [*cell, *(row for row in rerun_rows
                                            if (row["workflow"], row["language"]) == (workflow, language))]
-                cell_metrics[name] = cell_summary(cell, cell_attempts, provenance_complete)
+                cell_metrics[name] = cell_summary(
+                    cell, cell_attempts, provenance_complete, primary_identity_complete,
+                )
         metrics_complete = provenance_complete and complete_metrics(all_rows)
         # A cohort's p95 can conceal one very slow task. The *hard per-task*
         # time limit is an additional bound, independently checked against
@@ -1173,6 +1225,11 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
             "human_accepted": len(accepted),
             "by_cell": by_cell,
             "cell_metrics": cell_metrics,
+            "error_rate_evidence": error_rates(
+                records, all_rows,
+                primary_identity_complete=primary_identity_complete,
+                provenance_complete=provenance_complete,
+            ),
             "quality_metrics": quality_metrics,
             "quality_dimensions_complete": quality_dimensions_complete,
             "quality_gate_passed": quality_ok,
