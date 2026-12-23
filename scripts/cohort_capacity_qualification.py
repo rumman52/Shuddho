@@ -179,6 +179,21 @@ def load_plan(path: Path) -> dict:
     return load_plan_with_sha(path)[0]
 
 
+def validate_report_consistency(report: dict, kind: str) -> None:
+    # The reported reserve must be supported by actual submissions. Each
+    # distinct participating account and simultaneously offered task needs at
+    # least one submitted task, regardless of later completion or rejection.
+    for key in ("accounts", "offered_concurrency"):
+        if report[key] > report["submitted"]:
+            raise CapacityQualificationError(f"{kind}.{key} cannot exceed submitted count.")
+    # Percentiles describe the same observations within each latency series.
+    # Equality is valid; absent values are handled by the existing thresholds.
+    for prefix in ("submit", "completion"):
+        p95, p99 = f"{prefix}_p95_ms", f"{prefix}_p99_ms"
+        if report[p95] is not None and report[p99] is not None and report[p99] < report[p95]:
+            raise CapacityQualificationError(f"{kind}.{p99} cannot be less than {p95}.")
+
+
 def load_report_with_sha(path: Path, kind: str, release_id: str) -> tuple[dict, str]:
     value, digest = load_json_with_sha(path, f"{kind} capacity report")
     if set(value) != REPORT_KEYS:
@@ -216,6 +231,7 @@ def load_report_with_sha(path: Path, kind: str, release_id: str) -> tuple[dict, 
         raise CapacityQualificationError(
             f"{kind} provider_failed cannot exceed provider_samples."
         )
+    validate_report_consistency(value, kind)
     return value, digest
 
 
@@ -302,6 +318,9 @@ def validate_operator_status(
 
 
 def evaluate_report(report: dict, thresholds: dict, *, kind: str, plan: dict) -> list[dict]:
+    # Programmatic callers may not use the file reader. Reject contradictions
+    # before any report can qualify on otherwise passing thresholds.
+    validate_report_consistency(report, kind)
     failures: list[dict] = []
 
     def fail(metric: str, actual, threshold, reason: str) -> None:

@@ -83,7 +83,13 @@ Examples:
 - `docs/cohort-capacity-simulated-report.example.json`
 - `docs/cohort-capacity-live-report.example.json`
 
-The gate validates report arithmetic and schema before evaluating thresholds.
+The gate validates report arithmetic and schema before evaluating thresholds. Participating
+account count and offered concurrent tasks cannot exceed actual submitted
+tasks. The p99 of each submission/completion latency series cannot be below
+its p95; equal percentiles are valid. Contradictory evidence is malformed,
+not proof of reserve capacity. Missing measurements remain subject to the
+existing threshold checks, and consistent aggregates still require independently
+authenticated load receipts.
 
 ## Reserve capacity
 
