@@ -1702,6 +1702,80 @@ def summarize_sli_evidence(value: dict) -> dict:
     }
 
 
+
+def bind_sli_provenance(
+    value: dict, *, rollout: dict, definition: dict, receipt: dict,
+    rollout_sha256: str, definition_sha256: str, source_receipt_sha256: str,
+) -> dict:
+    """Link observed counts to the reviewed definition and original receipt bytes.
+
+    This is offline consistency checking, not independent authentication of
+    an operator or monitoring source. The outcome remains REPORT_ONLY.
+    """
+    if (value.get("rollout_manifest_sha256") != rollout_sha256
+            or value.get("definition_sha256") != definition_sha256
+            or value.get("source_evidence_sha256") != source_receipt_sha256):
+        raise ValueError("SLI evidence digest mismatch")
+    release = rollout.get("release_id")
+    if not isinstance(release, str) or not release.strip():
+        raise ValueError("SLI rollout release_id is required")
+    for artifact in (definition, receipt):
+        if (not isinstance(artifact, dict)
+                or type(artifact.get("schema_version")) is not int
+                or artifact["schema_version"] != 1
+                or artifact.get("release_id") != release
+                or artifact.get("revision") != value["revision"]
+                or artifact.get("rollout_manifest_sha256") != rollout_sha256):
+            raise ValueError("SLI provenance release identity mismatch")
+    definition_refs = (
+        "collection_boundary_ref", "monitoring_ref", "alerts_ref",
+        "rollback_owner_ref", "owner_c_review_ref",
+    )
+    base = {"schema_version", "release_id", "revision", "rollout_manifest_sha256"}
+    if (set(definition) != base | {"approved_at", "route_deadlines_ms", *definition_refs}
+            or any(not isinstance(definition[k], str) or not definition[k].strip()
+                   for k in definition_refs)):
+        raise ValueError("SLI definition requires reviewed scope and operations ownership")
+    deadlines = definition["route_deadlines_ms"]
+    if (not isinstance(deadlines, dict) or set(deadlines) != set(value["enabled_route_classes"])
+            or any(type(ms) is not int or ms < 1 for ms in deadlines.values())):
+        raise ValueError("SLI definition must cover exactly the reviewed route deadlines")
+    if (set(receipt) != base | {
+            "definition_sha256", "window_start", "window_end", "aggregate_sha256",
+            "source_ref", "verified_at", "independently_verified",
+        }
+            or receipt["definition_sha256"] != definition_sha256
+            or receipt["window_start"] != value["window_start"]
+            or receipt["window_end"] != value["window_end"]
+            or receipt["independently_verified"] is not True
+            or not isinstance(receipt["source_ref"], str) or not receipt["source_ref"].strip()
+            or receipt["aggregate_sha256"] != _sha256_json({
+                k: v for k, v in value.items() if k != "source_evidence_sha256"
+            })):
+        raise ValueError("SLI source receipt does not match the observed aggregate")
+    def timestamp(raw):
+        if not isinstance(raw, str):
+            raise ValueError("SLI provenance requires dated evidence")
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            raise ValueError("SLI provenance requires timezone-aware evidence")
+        return parsed.astimezone(timezone.utc)
+
+    if not (timestamp(definition["approved_at"]) <= timestamp(value["window_start"])
+            < timestamp(value["window_end"]) <= timestamp(receipt["verified_at"]) <= utcnow()):
+        raise ValueError("SLI definition must precede collection; review must follow the observation")
+    # Do not copy private evidence references into the summary.
+    return {
+        "status": "MATCHED_REVIEWED_RECEIPTS",
+        "release_id": release,
+        "route_deadlines_ms": deadlines,
+        "rollout_manifest_sha256": rollout_sha256,
+        "definition_sha256": definition_sha256,
+        "source_receipt_sha256": source_receipt_sha256,
+    }
+
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Export Phase 10 Core Agent observability and economics.")
     parser.add_argument("--window-minutes", type=int, default=60)
@@ -1712,17 +1786,41 @@ def main() -> int:
     parser.add_argument("--day8-report", type=Path)
     parser.add_argument("--sli-input", type=Path)
     parser.add_argument("--sli-report", type=Path)
+    parser.add_argument("--sli-rollout", type=Path)
+    parser.add_argument("--sli-definition", type=Path)
+    parser.add_argument("--sli-source-receipt", type=Path)
     args = parser.parse_args()
-    if args.sli_input or args.sli_report:
+    provenance_paths = (args.sli_rollout, args.sli_definition, args.sli_source_receipt)
+    if args.sli_input or args.sli_report or any(provenance_paths):
         if not args.sli_input or not args.sli_report or any((
             args.day8_baseline, args.day8_candidate, args.day8_report,
             args.json_output, args.prom_output,
         )):
             parser.error("SLI mode requires both SLI paths and cannot be combined with other exports")
+        if any(provenance_paths) and not all(provenance_paths):
+            parser.error("SLI provenance requires rollout, definition and source receipt together")
         from scripts.ruke_pilot_eval import _read_evidence_bytes, strict_json_loads
         try:
             content, _ = _read_evidence_bytes(args.sli_input, max_bytes=2_000_000)
-            report = summarize_sli_evidence(strict_json_loads(content.decode("utf-8")))
+            counts = strict_json_loads(content.decode("utf-8"))
+            report = summarize_sli_evidence(counts)
+            report["provenance"] = {"status": "UNVERIFIED"}
+            if all(provenance_paths):
+                def read_snapshot(path):
+                    raw, _ = _read_evidence_bytes(path, max_bytes=2_000_000)
+                    obj = strict_json_loads(raw.decode("utf-8"))
+                    if not isinstance(obj, dict):
+                        raise ValueError("SLI provenance files must be objects")
+                    return obj, hashlib.sha256(raw).hexdigest()
+
+                rollout, rollout_digest = read_snapshot(args.sli_rollout)
+                definition, definition_digest = read_snapshot(args.sli_definition)
+                receipt, receipt_digest = read_snapshot(args.sli_source_receipt)
+                report["provenance"] = bind_sli_provenance(
+                    counts, rollout=rollout, definition=definition, receipt=receipt,
+                    rollout_sha256=rollout_digest, definition_sha256=definition_digest,
+                    source_receipt_sha256=receipt_digest,
+                )
         except (ValueError, OSError, OverflowError):
             parser.error("Invalid SLI evidence; verify the bounded aggregate input schema and window")
         report["input_sha256"] = hashlib.sha256(content).hexdigest()

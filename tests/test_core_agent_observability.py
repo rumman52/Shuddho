@@ -2060,3 +2060,110 @@ def test_day8_private_report_retains_unknown_rerun_measurements_without_raw_valu
     for field in ("failure_breakdown", "safety_passed", "verified_artifact_refs", "accepted_outcome_ref"):
         assert row[field] is None
     assert row["cost_microusd"] == rerun["cost_microusd"]
+
+
+def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None):
+    """Synthetic sanitized aggregates and reviewer receipts only."""
+    value = _sli_fixture()
+    rollout = {"release_id": "sli-synthetic", "environment": "staging"}
+    paths = {key: tmp_path / f"{key}.json" for key in (
+        "rollout", "definition", "source-receipt", "input", "report",
+    )}
+    def write(key, obj):
+        paths[key].write_text(json.dumps(obj) + "\n", encoding="utf-8")
+        return hashlib.sha256(paths[key].read_bytes()).hexdigest()
+    rollout_hash = write("rollout", rollout)
+    value["rollout_manifest_sha256"] = rollout_hash
+    definition = {
+        "schema_version": 1,
+        "release_id": rollout["release_id"],
+        "revision": value["revision"],
+        "rollout_manifest_sha256": rollout_hash,
+        "approved_at": "2026-08-31T23:59:00Z",
+        "route_deadlines_ms": {route: 5000 for route in value["enabled_route_classes"]},
+        "collection_boundary_ref": "ingress-review",
+        "monitoring_ref": "monitoring-review",
+        "alerts_ref": "alerts-review",
+        "rollback_owner_ref": "rollback-owner-review",
+        "owner_c_review_ref": "owner-c-review",
+    }
+    if change == "route":
+        definition["route_deadlines_ms"]["artifact_access"] = 5000
+    elif change == "deadline":
+        definition["route_deadlines_ms"]["writing_review"] = True
+    elif change == "late-definition":
+        definition["approved_at"] = value["window_end"]
+    elif change == "owner":
+        definition["rollback_owner_ref"] = ""
+    value["definition_sha256"] = write("definition", definition)
+    aggregate = {k: v for k, v in value.items() if k != "source_evidence_sha256"}
+    aggregate_hash = hashlib.sha256(json.dumps(
+        aggregate, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        allow_nan=False,
+    ).encode()).hexdigest()
+    receipt = {
+        "schema_version": 1,
+        "release_id": rollout["release_id"],
+        "revision": value["revision"],
+        "rollout_manifest_sha256": rollout_hash,
+        "definition_sha256": value["definition_sha256"],
+        "window_start": value["window_start"],
+        "window_end": value["window_end"],
+        "aggregate_sha256": aggregate_hash,
+        "source_ref": "reviewed-private-aggregate",
+        "verified_at": "2026-10-01T00:01:00Z",
+        "independently_verified": True,
+    }
+    if change == "aggregate":
+        receipt["aggregate_sha256"] = "0" * 64
+    elif change == "early-receipt":
+        receipt["verified_at"] = value["window_start"]
+    elif change == "unverified":
+        receipt["independently_verified"] = False
+    elif change == "revision":
+        receipt["revision"] = "f" * 40
+    value["source_evidence_sha256"] = write("source-receipt", receipt)
+    if change == "rollout":
+        write("rollout", {**rollout, "release_id": "different"})
+    write("input", value)
+    args = ["core_agent_observability"]
+    for key, path in paths.items():
+        args.extend(["--sli-" + key, str(path)])
+    monkeypatch.setattr("sys.argv", args)
+    return paths
+
+
+def test_sli_matches_independently_reviewed_route_scope_and_receipts(tmp_path, monkeypatch):
+    paths = _bound_sli_inputs(tmp_path, monkeypatch)
+    assert main() == 0
+    result = json.loads(paths["report"].read_text())
+    assert result["qualification"] == "REPORT_ONLY"
+    assert result["provenance"]["status"] == "MATCHED_REVIEWED_RECEIPTS"
+    assert result["provenance"]["release_id"] == "sli-synthetic"
+    assert result["provenance"]["route_deadlines_ms"]["writing_review"] == 5000
+    assert result["provenance"]["source_receipt_sha256"] == hashlib.sha256(paths["source-receipt"].read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("change", [
+    "route", "deadline", "late-definition", "owner", "aggregate",
+    "early-receipt", "unverified", "revision", "rollout",
+])
+def test_sli_rejects_unbound_or_unreviewed_measurement_receipts(tmp_path, monkeypatch, change, capsys):
+    paths = _bound_sli_inputs(tmp_path, monkeypatch, change=change)
+    with pytest.raises(SystemExit) as err:
+        main()
+    assert err.value.code == 2
+    assert "Invalid SLI evidence" in capsys.readouterr().err
+    assert not paths["report"].exists()
+
+
+def test_sli_refuses_partial_provenance_inputs(tmp_path, monkeypatch, capsys):
+    import sys
+    paths = _bound_sli_inputs(tmp_path, monkeypatch)
+    index = sys.argv.index("--sli-source-receipt")
+    monkeypatch.setattr(sys, "argv", sys.argv[:index] + sys.argv[index + 2:])
+    with pytest.raises(SystemExit) as err:
+        main()
+    assert err.value.code == 2
+    assert "requires rollout, definition and source receipt together" in capsys.readouterr().err
+    assert not paths["report"].exists()

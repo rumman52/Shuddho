@@ -141,3 +141,35 @@ The compared policy is always loaded from the checked-in
 with inconsistent review settings or weaker required checks. Inputs are bounded and output is
 created once with private permissions. Never commit the captured
 administrator readbacks or evidence files.
+
+### Native configuration diagnostic: preserve matching inventory and details
+
+The separate, read-only `scripts.v01_native_protection_audit.py` diagnostic
+accepts administrator-observed branch protection and a captured ruleset inventory
+with one detail file for each listed ID. For example, from an approved private
+evidence directory:
+
+```bash
+python -m scripts.v01_native_protection_audit \
+  --branch-protection-json /secure/native/protection.json \
+  --rulesets-json /secure/native/rulesets.json \
+  --ruleset-detail-json /secure/native/ruleset-27324410.json
+```
+
+Provide every detail from the actual captured inventory (including inherited
+rules as applicable); capture all pages, never substitute an unrelated detail.
+The tool rejects inconsistent, duplicate or missing IDs, malformed/ambiguous
+JSON, oversized or linked evidence. Saved input raw SHA-256 digests accompany
+the diagnostic: `branch_protection`, `ruleset_inventory`, and
+`ruleset_details` keyed by the observed numeric ID. A details-only run remains
+a diagnostic but is explicitly labelled `saved_details_only`, not a matched
+inventory. The live GET-only path validates each returned detail against the
+requested inventory ID, and continues to refuse a potentially truncated page.
+
+A matched saved inventory is **only** a consistency check of the supplied
+snapshots. It does not prove the capture is complete, current, administrator
+authenticated, correctly applied or enforced; independent effective-rule and
+review/CI evidence remain mandatory. The diagnostic stays nonzero (2 for
+blocked, 3 for a configuration candidate) and `enforcement_verified=false`.
+It never changes a rule, approval, credential, branch, merge or deployment.
+Keep raw administrator snapshots private.
