@@ -24,6 +24,12 @@ from scripts import pilot_admission_verify as pilot
 from scripts.staging_release_freeze import RUNTIME_CAPABILITY_KEYS
 
 REV = "a" * 40
+UNSELECTED_SKILLS = {"research": {
+    "state": "unselected", "publication_version": None, "publication_sha256": None,
+    "review_sha256": None, "source_revision": None, "task_workflow_version": None,
+    "generation": None,
+}}
+SKILL_DIGEST = day10.canonical_sha256(UNSELECTED_SKILLS)
 
 
 def ready_files(tmp_path: Path, monkeypatch):
@@ -53,6 +59,7 @@ def ready_files(tmp_path: Path, monkeypatch):
         "source_revision": REV,
         "rollout_manifest_sha256": digest,
         "pilot_authorization_claim": claim,
+        "reviewed_skills_sha256": SKILL_DIGEST,
     }
     decision_path = tmp_path / "decision.json"
     decision_path.write_text(json.dumps(decision), encoding="utf-8")
@@ -280,7 +287,7 @@ def live_runtime(rollout, revision=REV, members=5):
         "source_revision": revision,
         "environment": "production",
         "capabilities": {**capabilities, "grounded_conversation_replies": capabilities["conversation_replies"]},
-        "reviewed_skills": {},
+        "reviewed_skills": json.loads(json.dumps(UNSELECTED_SKILLS)),
         "canonical_only_capabilities": {"suggestion_model_relevance": False},
         "action_providers": [],
         "cohort": {
@@ -495,7 +502,7 @@ def test_post_admission_expiry_during_probe_cannot_publish_pass(tmp_path, monkey
     monkeypatch.setattr(pilot, "env_secret", lambda name: "https://example.test" if "BASE_URL" in name else "synthetic-denied")
     monkeypatch.setattr(pilot, "require_exact_pilot_members", lambda *args: (members, "synthetic-outsider"))
     monkeypatch.setattr(pilot, "assert_denied_unprovisioned", lambda *args: None)
-    monkeypatch.setattr(pilot, "verify_live_runtime", lambda *args: None)
+    monkeypatch.setattr(pilot, "verify_live_runtime", lambda *args: SKILL_DIGEST)
 
     class SyntheticClient:
         def __init__(self, **kwargs):
@@ -686,3 +693,57 @@ def test_pilot_live_evidence_is_strict_bounded_and_streamed(target, variant):
     elif variant == "oversized":
         assert selected.consumed <= MAX_ROLLOUT_MANIFEST_BYTES + 65536
         assert selected.consumed < len(raw)
+
+
+def test_pilot_requires_final_reviewed_skill_digest_in_decision(tmp_path, monkeypatch):
+    rollout, decision_path, decision = ready_files(tmp_path, monkeypatch)
+    decision.pop("reviewed_skills_sha256")
+    decision_path.write_text(json.dumps(decision), encoding="utf-8")
+    with pytest.raises(pilot.PilotVerificationFailure, match="reviewed skill"):
+        pilot.require_release_decision(rollout, decision_path, REV)
+
+
+@pytest.mark.parametrize("variant", ["changed", "malformed", "matching"])
+def test_admission_cli_binds_live_registry_to_day10(tmp_path, monkeypatch, variant):
+    from services.coworker.reviewed_skill_registry import REVIEWED_RESEARCH_TASK_WORKFLOW_VERSION
+    rollout_path, decision_path, decision = ready_files(tmp_path, monkeypatch)
+    rollout = json.loads(rollout_path.read_text())
+    observed = live_runtime(rollout)
+    if variant == "changed":
+        observed["reviewed_skills"]["research"] = {
+            "state": "selected", "publication_version": "research_reviewed_v1",
+            "publication_sha256": "b" * 64, "review_sha256": "c" * 64,
+            "source_revision": REV, "task_workflow_version": REVIEWED_RESEARCH_TASK_WORKFLOW_VERSION,
+            "generation": 1,
+        }
+    elif variant == "malformed":
+        observed["reviewed_skills"] = {"research": {"state": "unselected"}}
+    tokens = [f"synthetic-token-{i}" for i in range(5)]
+    members = [f"synthetic-member-{i}" for i in range(5)]
+    monkeypatch.setattr(pilot, "load_member_tokens", lambda *args: tokens)
+    monkeypatch.setattr(pilot.Settings, "from_env", lambda: SimpleNamespace())
+    monkeypatch.setattr(pilot, "env_secret", lambda name: "https://example.test" if "BASE_URL" in name else "synthetic-denied")
+    monkeypatch.setattr(pilot, "require_exact_pilot_members", lambda *args: (members, "synthetic-outsider"))
+    monkeypatch.setattr(pilot, "assert_denied_unprovisioned", lambda *args: None)
+    probes = []
+    monkeypatch.setattr(pilot, "probe_access", lambda *args: probes.append(True))
+    @contextmanager
+    def client_factory(**kwargs):
+        yield Client([Response(200, observed)])
+    monkeypatch.setattr(pilot.httpx, "Client", client_factory)
+    output = tmp_path / "skill-readback.json"
+    result = pilot.main([
+        "--rollout", str(rollout_path), "--decision", str(decision_path),
+        "--source-revision", REV, "--member-tokens-file", str(tmp_path / "synthetic.json"),
+        "--output", str(output),
+    ])
+    report = json.loads(output.read_text())
+    if variant == "matching":
+        assert result == 0
+        assert report["status"] == "passed"
+        assert report["reviewed_skills_sha256"] == SKILL_DIGEST
+        assert probes == [True]
+    else:
+        assert result == 1
+        assert report["status"] == "failed"
+        assert probes == []
