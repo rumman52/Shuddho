@@ -10,8 +10,8 @@ MERGE = '2026-10-20T18:42:34Z'
 
 
 def evidence(*, run_conclusion='success', gate='success', gate_end='2026-10-20T18:30:38Z', reviews=None):
-    pr = {'number': 519, 'merged_at': MERGE, 'head': {'sha': HEAD, 'ref': 'feature-safe', 'repo': {'id': 17}}, 'base': {'repo': {'id': 34}}, 'user': {'login': 'proposing-author'}}
-    run = {'head_sha': HEAD, 'head_branch': 'feature-safe', 'head_repository': {'id': 17}, 'repository': {'id': 34}, 'status': 'completed', 'conclusion': run_conclusion, 'event': 'pull_request'}
+    pr = {'number': 519, 'merged_at': MERGE, 'head': {'sha': HEAD, 'ref': 'feature-safe', 'repo': {'id': 17}}, 'base': {'ref': 'main', 'repo': {'id': 34}}, 'user': {'login': 'proposing-author'}}
+    run = {'head_sha': HEAD, 'head_branch': 'feature-safe', 'head_repository': {'id': 17}, 'repository': {'id': 34}, 'status': 'completed', 'conclusion': run_conclusion, 'event': 'pull_request', 'path': CI_PATH, 'display_title': ci_title(pr['number'], 'b' * 40)}
     jobs = [
         {'name': 'test-and-build', 'status': 'completed', 'conclusion': 'success', 'completed_at': '2026-10-20T18:05:33Z'},
         {'name': 'coworker', 'status': 'completed', 'conclusion': 'success', 'completed_at': '2026-10-20T18:30:27Z'},
@@ -220,3 +220,82 @@ def test_post_merge_change_request_does_not_rewrite_historical_approval():
     reviews.append({**reviews[0], 'id': 40, 'state': 'CHANGES_REQUESTED',
                     'submitted_at': '2026-10-20T18:50:00Z'})
     assert inspect_premerge_evidence(pr, run, jobs, reviews)['findings'] == []
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda pr, run: pr["base"].update(ref="develop"),
+    lambda pr, run: run.update(path=".github/workflows/other.yml"),
+    lambda pr, run: run.update(display_title=ci_title(pr["number"] + 1, "b" * 40)),
+    lambda pr, run: run.pop("display_title"),
+    lambda pr, run: run.update(pull_requests=[{"number": pr["number"] + 1}]),
+], ids=["target", "workflow", "different-pr", "missing-association", "unrelated-association"])
+def test_historical_merge_rejects_unbound_pr_association(mutation):
+    pr, run, jobs, reviews = evidence()
+    mutation(pr, run)
+    with pytest.raises(EvidenceError):
+        inspect_premerge_evidence(pr, run, jobs, reviews)
+
+
+def test_historical_legacy_run_can_use_exact_native_pr_association():
+    pr, run, jobs, reviews = evidence()
+    run.pop("display_title")
+    run["pull_requests"] = [{
+        "number": pr["number"], "head": pr["head"], "base": pr["base"],
+    }]
+    report = inspect_premerge_evidence(pr, run, jobs, reviews)
+    assert report["classification"] == "no_incident_in_supplied_evidence"
+    assert report["pr_binding"] == "native_pr_association"
+    assert "native_policy_not_verified" in report["limitations"]
+
+
+@pytest.mark.parametrize("field", ["base", "head"])
+def test_native_association_must_match_exact_branch_and_repository(field):
+    from copy import deepcopy
+    pr, run, jobs, reviews = evidence()
+    row = {"number": pr["number"], "head": deepcopy(pr["head"]), "base": deepcopy(pr["base"])}
+    row[field]["ref"] = "unrelated"
+    run["pull_requests"] = [row]
+    with pytest.raises(EvidenceError):
+        inspect_premerge_evidence(pr, run, jobs, reviews)
+
+
+def test_exact_title_with_empty_native_rows_remains_diagnostic():
+    pr, run, jobs, reviews = evidence()
+    run["pull_requests"] = []
+    report = inspect_premerge_evidence(pr, run, jobs, reviews)
+    assert report["pr_binding"] == "canonical_ci_title"
+    assert report["classification"] == "no_incident_in_supplied_evidence"
+
+
+def test_exact_title_and_native_rows_corroborate():
+    pr, run, jobs, reviews = evidence()
+    run["pull_requests"] = [{"number": pr["number"], "head": pr["head"], "base": pr["base"]}]
+    report = inspect_premerge_evidence(pr, run, jobs, reviews)
+    assert report["pr_binding"] == "native_pr_association_and_ci_title"
+    assert "native_policy_not_verified" in report["limitations"]
+
+
+@pytest.mark.parametrize("mismatch", ["pr", "run"])
+def test_cli_rejects_unrelated_requested_response_identity(monkeypatch, capsys, mismatch):
+    import json
+    from scripts import v01_merge_evidence as audit
+    pr, run, _, _ = evidence()
+    run["id"] = 123
+    if mismatch == "pr":
+        pr["number"] += 1
+    else:
+        run["id"] += 1
+
+    def fetch(url, token):
+        if "/pulls/" in url:
+            return pr
+        if "/runs/" in url:
+            return run
+        pytest.fail("unexpected evidence request")
+
+    monkeypatch.setattr(audit, "_get_json", fetch)
+    monkeypatch.setattr(audit, "_pages", lambda *a, **k: pytest.fail("unmatched response must stop before job reads"))
+    monkeypatch.setattr("sys.argv", ["audit", "--repository", "rumman52/Shuddho",
+                                   "--pr", "519", "--run", "123"])
+    assert audit.main() == 2
+    assert json.loads(capsys.readouterr().out)["classification"] == "evidence_unavailable"
