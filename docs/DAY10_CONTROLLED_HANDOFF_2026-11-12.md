@@ -133,6 +133,13 @@ uv run --extra coworker python scripts/day10_release_decision.py \
   --final-runtime-readbacks /secure/release/final-runtime-readbacks.json \
   --holdout /secure/release/independent-D-holdout.json \
   --recovery /secure/release/operated-recovery.json \
+  --pilot-capacity /secure/pilot/capacity-qualification.json \
+  --capacity-plan /secure/pilot/capacity-plan.json \
+  --capacity-manifest /secure/pilot/frozen-candidate-manifest.json \
+  --capacity-binding /secure/pilot/capacity-binding.json \
+  --capacity-simulated-report /secure/pilot/simulated-report.json \
+  --capacity-live-report /secure/pilot/live-provider-report.json \
+  --capacity-operator-status /secure/pilot/post-load-staging-health.json \
   --staging /secure/release/staging-evidence.json \
   --model /secure/release/live-planner-eval.json \
   --quality /secure/release/live-curated-quality-eval.json \
@@ -167,6 +174,28 @@ a fresh comparison rather than rewriting old outputs. This is offline consistenc
 checking, not an independent attestation of actual provider costs, runtime settings
 or human reviews. Missing, blocked, stale or mismatched evidence remains NO-GO;
 never substitute synthetic tests for actual operated inputs. Keep all receipts private.
+
+### Required measured pre-pilot capacity
+
+Use the existing [pre-pilot capacity qualifier](CONTROLLED_COHORT_CAPACITY_QUALIFICATION.md)
+on actual authorized staging load and healthy post-load receipts, not the
+post-canary expansion mode. Supply its original write-once report plus the
+six input files shown above. Day 10 re-reads and validates the same bounded
+snapshots, re-runs the existing capacity thresholds as of the original
+report's generation time, and compares the exact canonical recomputed
+result with the original report. A changed report or input, missing evidence,
+failed threshold, or expansion result cannot qualify a private pilot.
+
+The report must bind the exact release, candidate revision, rollout, preserved
+Day 9 manifest and canonical identity, including the 5–10-user scope. Each
+owner's signoff must follow the capacity review as well as the other
+operated proofs. The decision retains the capacity summary and raw report
+SHA-256 separately. The original assessment time is retained; both measurement reports must also
+remain within the reviewed plan freshness limit at Day 10. Historical
+evidence is not represented as a new measurement. An operator must
+independently verify load receipt authenticity, staging health, budget and
+receipt dates. This is not an authorization to run paid load, activate a
+cohort, or claim observed 99.9% availability.
 
 When `artifact_services=true`, supply the separate `--artifact-quality` artifact. Omitting it causes the existing canonical gate to remain NO-GO. For source-only assessment, run with just `--rollout` and `--source-revision`; missing evidence is an explicit blocker and the process exits nonzero. The output preserves the original Day 9 score object and its file SHA-256 independently from the final golden run ID. **Do not use a manually edited JSON file as independent evidence:** owners must validate CI links, Render/Supabase readbacks, signed logs, independent D custody and reviewer identity in their source systems. A self-asserted file has no automatic authenticity.
 
