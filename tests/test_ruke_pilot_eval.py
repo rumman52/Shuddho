@@ -144,6 +144,7 @@ def _candidate_identity_base():
         "model_id": "synthetic",
         "prompt_registry_sha256": "3" * 64,
         "tool_registry_sha256": "4" * 64,
+        "reviewed_skills_sha256": "5" * 64,
         "context_budget_bytes": 12_288,
         "runtime_capabilities": {key: False for key in RUNTIME_CAPABILITY_KEYS},
         "canonical_only_capabilities": {"suggestion_model_relevance": False},
@@ -159,6 +160,7 @@ def _readback_payloads(value):
         "model_id": identity["model_id"],
         "prompt_registry_sha256": identity["prompt_registry_sha256"],
         "tool_registry_sha256": identity["tool_registry_sha256"],
+        "reviewed_skills_sha256": identity["reviewed_skills_sha256"],
         "context_budget_bytes": identity["context_budget_bytes"],
         "rollout_manifest_sha256": value["rollout_manifest_sha256"],
         "runtime_capabilities": identity["runtime_capabilities"],
@@ -618,6 +620,7 @@ def candidate_outputs_for_manifest(value, manifest_digest="a" * 64):
             "provider_id": identity["provider_id"], "model_id": identity["model_id"],
             "prompt_registry_sha256": identity["prompt_registry_sha256"],
             "tool_registry_sha256": identity["tool_registry_sha256"],
+            "reviewed_skills_sha256": identity["reviewed_skills_sha256"],
             "context_budget_bytes": identity["context_budget_bytes"],
             "time_limit_seconds": value["time_limit_seconds"],
             "run_id": "agent-run-" + task["case_id"],
@@ -2821,3 +2824,34 @@ def test_prepare_blind_rejects_packet_preparation_before_candidate_or_competitor
             tasks(), manifest(), bundle["candidate"], bundle["competitor_outputs"],
             packet_prepared_at="2026-11-12T00:00:00Z", **common,
         )
+
+
+def test_day9_candidate_requires_reviewed_skill_digest():
+    value = manifest()
+    value["candidate_identity"].pop("reviewed_skills_sha256", None)
+    with pytest.raises(EvidenceError, match="candidate identity"):
+        validate_candidate_identity(value)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_day9_candidate_attempt_requires_frozen_reviewed_skill_digest(missing):
+    value = manifest()
+    rows = candidate_outputs_for_manifest(value, "a" * 64)
+    if missing:
+        rows[0].pop("reviewed_skills_sha256")
+    else:
+        rows[0]["reviewed_skills_sha256"] = "9" * 64
+    with pytest.raises(EvidenceError, match="candidate run identity"):
+        candidate_ledger(tasks(), rows, manifest_sha256="a" * 64, manifest=value)
+
+
+@pytest.mark.parametrize("role", ["api", "worker"])
+def test_day9_reviewed_skill_readback_mismatch_rejected_even_after_rehash(role):
+    value = manifest()
+    readbacks = candidate_readbacks(value)
+    row = readbacks[role]
+    row["reviewed_skills_sha256"] = "9" * 64
+    row["readback_sha256"] = canonical_sha256({k: v for k, v in row.items() if k != "readback_sha256"})
+    value["candidate_identity"][f"{role}_readback_sha256"] = row["readback_sha256"]
+    with pytest.raises(EvidenceError, match="readback"):
+        validate_candidate_readbacks(value, readbacks)

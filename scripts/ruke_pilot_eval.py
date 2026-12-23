@@ -223,7 +223,7 @@ def validate_candidate_identity(manifest: dict) -> dict:
         "api_source_revision", "worker_source_revision",
         "api_build_digest", "worker_build_digest", "alembic_revision",
         "provider_id", "model_id", "prompt_registry_sha256", "tool_registry_sha256",
-        "context_budget_bytes", "runtime_capabilities", "canonical_only_capabilities",
+        "reviewed_skills_sha256", "context_budget_bytes", "runtime_capabilities", "canonical_only_capabilities",
         "api_readback_sha256", "worker_readback_sha256", "schema_readback_sha256",
     }
     if not isinstance(identity, dict) or set(identity) != required:
@@ -247,7 +247,7 @@ def validate_candidate_identity(manifest: dict) -> dict:
             raise EvidenceError("candidate provider/model identity is missing: " + field)
     if identity["model_id"] != manifest.get("candidate_model"):
         raise EvidenceError("candidate model does not match the frozen runtime identity")
-    for field in ("prompt_registry_sha256", "tool_registry_sha256",
+    for field in ("prompt_registry_sha256", "tool_registry_sha256", "reviewed_skills_sha256",
                   "api_readback_sha256", "worker_readback_sha256", "schema_readback_sha256"):
         if not isinstance(identity.get(field), str) or not SHA.fullmatch(identity[field]):
             raise EvidenceError("candidate identity digest is invalid: " + field)
@@ -387,6 +387,7 @@ def validate_candidate_readbacks(manifest: dict, readbacks: object) -> dict:
         "model_id": identity["model_id"],
         "prompt_registry_sha256": identity["prompt_registry_sha256"],
         "tool_registry_sha256": identity["tool_registry_sha256"],
+        "reviewed_skills_sha256": identity["reviewed_skills_sha256"],
         "context_budget_bytes": identity["context_budget_bytes"],
         "rollout_manifest_sha256": manifest["rollout_manifest_sha256"],
         "runtime_capabilities": identity["runtime_capabilities"],
@@ -598,6 +599,10 @@ def candidate_ledger(cases: list[dict], outputs: list[dict], *,
     ):
         raise EvidenceError("candidate run manifest digest is required")
     identity = manifest.get("candidate_identity", {}) if manifest is not None else {}
+    if manifest is not None and (not isinstance(identity, dict)
+            or not isinstance(identity.get("reviewed_skills_sha256"), str)
+            or SHA.fullmatch(identity["reviewed_skills_sha256"]) is None):
+        raise EvidenceError("candidate identity reviewed skill digest is missing or invalid")
     for cid, row in indexed.items():
         if manifest_sha256 is not None and row.get("manifest_sha256") != manifest_sha256:
             raise EvidenceError("candidate output is not bound to frozen manifest digest: " + cid)
@@ -622,6 +627,7 @@ def candidate_ledger(cases: list[dict], outputs: list[dict], *,
                 "model_id": identity["model_id"],
                 "prompt_registry_sha256": identity["prompt_registry_sha256"],
                 "tool_registry_sha256": identity["tool_registry_sha256"],
+                "reviewed_skills_sha256": identity["reviewed_skills_sha256"],
                 "context_budget_bytes": identity["context_budget_bytes"],
                 "time_limit_seconds": manifest["time_limit_seconds"],
             }
@@ -705,6 +711,7 @@ def candidate_ledger(cases: list[dict], outputs: list[dict], *,
                 "provider_id": identity["provider_id"], "model_id": identity["model_id"],
                 "prompt_registry_sha256": identity["prompt_registry_sha256"],
                 "tool_registry_sha256": identity["tool_registry_sha256"],
+                "reviewed_skills_sha256": identity["reviewed_skills_sha256"],
                 "context_budget_bytes": identity["context_budget_bytes"],
                 "time_limit_seconds": manifest["time_limit_seconds"],
                 "source_refs": source_refs, "output_sha256": hashes[cid],
