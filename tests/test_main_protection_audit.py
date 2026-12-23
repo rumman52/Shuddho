@@ -736,3 +736,73 @@ def test_live_governance_accepts_only_one_exact_main_selector(include):
     candidate = approved_ruleset()
     candidate["conditions"]["ref_name"]["include"] = include
     assert audit_governance(protected_branch(), [candidate]) == 123
+
+
+@pytest.mark.parametrize("main_ci", [False, True])
+@pytest.mark.parametrize("variant", [
+    "wrong-detail-id", "bool-detail-id", "missing-detail-id",
+    "duplicate-listing", "inactive-duplicate-id", "invalid-inactive-id",
+    "unknown-target", "missing-enforcement", "source-drift",
+])
+def test_authoritative_governance_inspection_rejects_mismatched_inventory(
+    monkeypatch, main_ci, variant,
+):
+    from scripts import main_protection_audit as mod
+
+    detail = main_ci_ruleset() if main_ci else approved_ruleset()
+    detail["source"] = "owner/repo"
+    listing = [{"id": 123, "target": "branch", "enforcement": "active",
+                "source": "owner/repo", "source_type": "Repository"}]
+    if variant == "wrong-detail-id":
+        detail["id"] = 456
+    elif variant == "bool-detail-id":
+        detail["id"] = True
+    elif variant == "missing-detail-id":
+        detail.pop("id")
+    elif variant == "duplicate-listing":
+        listing.append(dict(listing[0]))
+    elif variant == "inactive-duplicate-id":
+        listing.append({"id": 123, "target": "branch", "enforcement": "disabled"})
+    elif variant == "invalid-inactive-id":
+        listing.append({"id": False, "target": "branch", "enforcement": "disabled"})
+    elif variant == "unknown-target":
+        listing.append({"id": 456, "target": "unknown", "enforcement": "active"})
+    elif variant == "missing-enforcement":
+        listing.append({"id": 456, "target": "branch"})
+    elif variant == "source-drift":
+        listing[0]["source"] = "different/repo"
+
+    def read(url, token):
+        if url.endswith("/branches/main"):
+            return protected_branch()
+        if "/rulesets?" in url:
+            return listing
+        if url.endswith("/rulesets/123"):
+            return detail
+        pytest.fail("Unexpected detail read.")
+
+    monkeypatch.setattr(mod, "_get_json", read)
+    with pytest.raises(GovernanceAuditError, match="inventory|identifier|detail"):
+        inspect_repository("owner/repo", "synthetic-token", main_ci=main_ci)
+
+
+@pytest.mark.parametrize("main_ci", [False, True])
+def test_authoritative_policy_accepts_distinct_disabled_and_unrelated_rules(monkeypatch, main_ci):
+    from scripts import main_protection_audit as mod
+
+    detail = main_ci_ruleset() if main_ci else approved_ruleset()
+    detail["source"] = "owner/repo"
+    def read(url, token):
+        if url.endswith("/branches/main"):
+            return protected_branch()
+        if "/rulesets?" in url:
+            return [
+                {"id": 123, "target": "branch", "enforcement": "active"},
+                {"id": 456, "target": "branch", "enforcement": "disabled"},
+                {"id": 789, "target": "tag", "enforcement": "active"},
+            ]
+        assert url.endswith("/rulesets/123")
+        return detail
+
+    monkeypatch.setattr(mod, "_get_json", read)
+    assert inspect_repository("owner/repo", "synthetic-token", main_ci=main_ci) == 123
