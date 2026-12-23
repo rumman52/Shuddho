@@ -27,6 +27,14 @@ uv run --extra coworker python scripts/agent_eval.py --live --runtime-v3 --relea
 ```
 
 Do not run paid live evaluation in CI. Do not add user prompts, user files, secrets, hidden reasoning, or production data to the fixture set or generated artifacts.
+Both live collectors bind fixture and rollout digests to the exact bounded bytes
+used for the evaluation. Provide a new output file for each authorized run in
+its protected evidence directory. An occupied output path (including an input
+alias) is refused before any model call; private write-once publication also
+refuses a path that becomes occupied later. Preserve failed evaluation reports
+as original receipts. Offline CI output behavior is unchanged. Hashes establish
+which input bytes were used, not independent proof of the actual provider run.
+
 
 The initial release threshold is 100% on this deliberately small contract set. Expanding the fixture set is preferred over lowering the threshold when new tools or languages are introduced.
 
