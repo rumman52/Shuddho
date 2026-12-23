@@ -28,6 +28,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from scripts.main_protection_audit import _review_settings_valid
+from scripts.day1_ruleset_drift import _read_json_value
 
 REQUIRED_JOBS = frozenset({'test-and-build', 'coworker', 'ci-merge-gate'})
 REPO_PATTERN = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z')
@@ -199,6 +200,21 @@ def _fetch_json(url: str, token: str) -> object:
         return json.load(response)
 
 
+
+def _inventory_ids(rows: object) -> set[int]:
+    """Require exact unique positive GitHub IDs, not just a candidate detail."""
+    if not isinstance(rows, list):
+        raise ValueError("malformed ruleset inventory")
+    ids = set()
+    for item in rows:
+        if (not isinstance(item, dict) or type(item.get("id")) is not int
+                or item["id"] < 1 or item["id"] in ids):
+            raise ValueError("missing, invalid or duplicate ruleset inventory ID")
+        ids.add(item["id"])
+    return ids
+
+
+
 def _live_evidence(repository: str, token: str) -> tuple[object, object]:
     if not REPO_PATTERN.fullmatch(repository) or any(
         component in {'.', '..'} for component in repository.split('/')
@@ -221,15 +237,19 @@ def _live_evidence(repository: str, token: str) -> tuple[object, object]:
     # Never treat a possibly truncated page as a complete policy inventory.
     if isinstance(listings, list) and len(listings) >= 100:
         raise ValueError('ruleset inventory possibly truncated')
-    try:
-        if isinstance(listings, list):
+    if listings is not None:
+        expected_ids = _inventory_ids(listings)
+        try:
             rulesets = []
             for listing in listings:
-                if not isinstance(listing, dict) or type(listing.get('id')) is not int:
-                    raise ValueError('malformed ruleset listing')
-                rulesets.append(_fetch_json(f"{base}/rulesets/{listing['id']}", token))
-    except (HTTPError, URLError, OSError, ValueError):
-        rulesets = None
+                detail = _fetch_json(f"{base}/rulesets/{listing['id']}", token)
+                if not isinstance(detail, dict) or type(detail.get("id")) is not int or detail["id"] != listing["id"]:
+                    raise ValueError("ruleset detail ID does not match requested inventory ID")
+                rulesets.append(detail)
+        except (HTTPError, URLError, OSError):
+            rulesets = None
+        if rulesets is not None and _inventory_ids(rulesets) != expected_ids:
+            raise ValueError("ruleset detail inventory is incomplete")
     return protection, rulesets
 
 
@@ -241,18 +261,42 @@ def main() -> None:
     parser.add_argument('--live-repository')
     args = parser.parse_args()
     try:
+        artifacts = {}
+        inventory_status = "not_supplied"
         if args.live_repository:
             if args.branch_protection_json or args.rulesets_json or args.ruleset_detail_json:
                 raise ValueError('do not combine live and saved evidence')
             protection, rulesets = _live_evidence(args.live_repository, os.environ.get('GITHUB_TOKEN', ''))
+            inventory_status = "matched_live_inventory" if rulesets is not None else "unavailable_live_inventory"
         else:
-            protection = json.loads(args.branch_protection_json.read_text()) if args.branch_protection_json else None
-            rulesets = json.loads(args.rulesets_json.read_text()) if args.rulesets_json else None
-            details = [json.loads(path.read_text()) for path in args.ruleset_detail_json]
-            if details:
+            protection = None
+            rulesets = None
+            inventory_ids = None
+            if args.branch_protection_json:
+                protection, artifacts["branch_protection"] = _read_json_value(args.branch_protection_json)
+            if args.rulesets_json:
+                rulesets, artifacts["ruleset_inventory"] = _read_json_value(args.rulesets_json)
+                inventory_ids = _inventory_ids(rulesets)
+                inventory_status = "saved_inventory_only"
+            if args.ruleset_detail_json:
+                details = []
+                detail_hashes = {}
+                for path in args.ruleset_detail_json:
+                    detail, digest = _read_json_value(path)
+                    rule_id = next(iter(_inventory_ids([detail])))
+                    if str(rule_id) in detail_hashes:
+                        raise ValueError("duplicate ruleset detail ID")
+                    detail_hashes[str(rule_id)] = digest
+                    details.append(detail)
+                if inventory_ids is not None and _inventory_ids(details) != inventory_ids:
+                    raise ValueError("saved ruleset details do not match the inventory")
                 rulesets = details
+                artifacts["ruleset_details"] = detail_hashes
+                inventory_status = "matched_saved_inventory" if inventory_ids is not None else "saved_details_only"
         result = assess_native_policy(branch_protection=protection, rulesets=rulesets)
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        result["inventory_status"] = inventory_status
+        result["artifact_sha256"] = artifacts
+    except (OSError, ValueError, TypeError, RecursionError, json.JSONDecodeError):
         # Never include exception values: paths, tokens or URLs might be untrusted.
         result = assess_native_policy()
         result['findings'] = ['evidence_read_or_validation_failed']

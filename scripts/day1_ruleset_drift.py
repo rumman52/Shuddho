@@ -256,7 +256,7 @@ def _reject_nonfinite_json_float(value: str) -> float:
     return number
 
 
-def _read_json(path: Path) -> tuple[dict, str]:
+def _read_json_value(path: Path) -> tuple[object, str]:
     # A separate is_symlink/stat/read_bytes sequence can read an attacker-
     # swapped symlink. Open once with no-follow and inspect that same inode.
     nofollow = getattr(os, "O_NOFOLLOW", None)
@@ -294,7 +294,12 @@ def _read_json(path: Path) -> tuple[dict, str]:
         )
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise EvidenceError("invalid JSON input") from exc
-    return _object(data, "JSON input"), hashlib.sha256(raw).hexdigest()
+    return data, hashlib.sha256(raw).hexdigest()
+
+
+def _read_json(path: Path) -> tuple[dict, str]:
+    data, digest = _read_json_value(path)
+    return _object(data, "JSON input"), digest
 
 
 def main(argv: list[str] | None = None) -> int:

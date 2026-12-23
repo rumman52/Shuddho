@@ -255,3 +255,99 @@ def test_live_inventory_rejects_path_traversal_repository_selector(monkeypatch, 
     )
     with pytest.raises(ValueError, match="invalid repository selector"):
         audit._live_evidence(invalid_repo, "placeholder-token")
+
+
+@pytest.mark.parametrize("inventory,details", [
+    ([{"id": 100}, {"id": 200}], [ruleset()]),
+    ([{"id": 200}], [ruleset()]),
+    ([{"id": 100}, {"id": 100}], [ruleset()]),
+    ([{"id": 100}], [ruleset(), ruleset()]),
+], ids=["missing-detail", "wrong-detail", "duplicate-inventory", "duplicate-detail"])
+def test_saved_native_inventory_must_match_exact_details(tmp_path, inventory, details):
+    listing = tmp_path / "inventory.json"
+    listing.write_text(json.dumps(inventory))
+    cmd = [sys.executable, "-m", "scripts.v01_native_protection_audit",
+           "--rulesets-json", str(listing)]
+    for index, detail in enumerate(details):
+        path = tmp_path / f"rule-{index}.json"
+        path.write_text(json.dumps(detail))
+        cmd.extend(["--ruleset-detail-json", str(path)])
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    assert result.returncode == 2
+    assert json.loads(result.stdout)["classification"] == "blocked"
+
+
+def test_saved_native_inventory_matches_and_binds_snapshot_bytes(tmp_path):
+    import hashlib
+    listing = tmp_path / "inventory.json"
+    detail = tmp_path / "rule.json"
+    listing.write_text('[{"id":100}]\n')
+    detail.write_text(json.dumps(ruleset()) + "\n")
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.v01_native_protection_audit",
+         "--rulesets-json", str(listing), "--ruleset-detail-json", str(detail)],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 3
+    value = json.loads(result.stdout)
+    assert value["enforcement_verified"] is False
+    assert value["inventory_status"] == "matched_saved_inventory"
+    assert value["artifact_sha256"] == {
+        "ruleset_inventory": hashlib.sha256(listing.read_bytes()).hexdigest(),
+        "ruleset_details": {"100": hashlib.sha256(detail.read_bytes()).hexdigest()},
+    }
+
+
+def test_saved_native_audit_rejects_duplicate_json_fields(tmp_path):
+    target = tmp_path / "protection.json"
+    # Ambiguous duplicate metadata is invalid even if the last value is well formed.
+    target.write_text('{"required_status_checks":{},' + json.dumps(protection())[1:])
+    result = subprocess.run([sys.executable, "-m", "scripts.v01_native_protection_audit",
+                             "--branch-protection-json", str(target)], capture_output=True, text=True)
+    assert result.returncode == 2
+    assert json.loads(result.stdout)["classification"] == "blocked"
+
+
+@pytest.mark.parametrize("listings,detail", [
+    ([{"id": 100}, {"id": 100}], ruleset()),
+    ([{"id": 100}], ruleset(id=200)),
+], ids=["duplicate-inventory", "mismatched-detail"])
+def test_live_inventory_rejects_inconsistent_returned_ids(monkeypatch, listings, detail):
+    from scripts import v01_native_protection_audit as audit
+
+    def fake_fetch(url, token):
+        if url.endswith("/branches/main/protection"):
+            return protection()
+        if url.endswith("/rulesets?includes_parents=true&per_page=100"):
+            return listings
+        return detail
+
+    monkeypatch.setattr(audit, "_fetch_json", fake_fetch)
+    with pytest.raises(ValueError, match="inventory|detail"):
+        audit._live_evidence("rumman52/Shuddho", "placeholder-token")
+
+
+def test_saved_details_without_listing_remain_explicitly_unmatched(tmp_path):
+    detail = tmp_path / "rule.json"
+    detail.write_text(json.dumps(ruleset()))
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.v01_native_protection_audit",
+         "--ruleset-detail-json", str(detail)], capture_output=True, text=True,
+    )
+    assert result.returncode == 3
+    report = json.loads(result.stdout)
+    assert report["inventory_status"] == "saved_details_only"
+    assert report["enforcement_verified"] is False
+
+
+def test_saved_native_audit_rejects_linked_evidence(tmp_path):
+    detail = tmp_path / "rule.json"
+    detail.write_text(json.dumps(ruleset()))
+    link = tmp_path / "alias.json"
+    link.symlink_to(detail)
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.v01_native_protection_audit",
+         "--ruleset-detail-json", str(link)], capture_output=True, text=True,
+    )
+    assert result.returncode == 2
+    assert json.loads(result.stdout)["classification"] == "blocked"
