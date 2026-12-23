@@ -2012,11 +2012,19 @@ def main(argv=None) -> int:
                 outside_repo(args.holdout_report)
                 if args.action != "evaluate":
                     raise EvidenceError("--holdout-report is only valid with evaluate")
-            output_paths = [path.resolve() for path in (args.report, args.recovery_report, args.holdout_report) if path]
+            output_paths = [path for path in (args.report, args.recovery_report, args.holdout_report) if path]
             if args.action == "prepare-blind" and args.packet_receipt:
-                output_paths.append(args.packet_receipt.resolve())
-            if len(output_paths) != len(set(output_paths)):
+                output_paths.append(args.packet_receipt)
+            if len(output_paths) != len({path.resolve() for path in output_paths}):
                 raise EvidenceError("main, recovery, holdout and packet receipt outputs must be different files")
+            # Do not access protected D inputs for a run whose publication
+            # plan cannot succeed. Check the entire output set before reading
+            # any evidence, retaining the atomic writer as the final fence.
+            for destination in output_paths:
+                if os.path.lexists(destination):
+                    raise EvidenceError("qualification output path already exists; choose a new path")
+                if not destination.parent.is_dir():
+                    raise EvidenceError("qualification output parent directory must already exist")
             if args.action != "evaluate" and args.blind_packet:
                 raise EvidenceError("--blind-packet is only valid with evaluate")
             if args.action not in ("prepare-blind", "evaluate") and args.packet_receipt:
@@ -2048,11 +2056,13 @@ def main(argv=None) -> int:
                 raise EvidenceError("manifest revision differs from exact checkout head; heldout corpus was not read")
             if args.action == "evaluate":
                 require_review_role_separation(evidence, evidence["custody"])
+                if not args.candidate:
+                    raise EvidenceError("external independently scored evidence and candidate outputs required")
+            elif (not args.candidate or not args.competitor_outputs or not args.blinding_key
+                    or not args.report or not args.packet_receipt):
+                raise EvidenceError("candidate/competitor outputs, D-only key, packet and private receipt paths required")
             cases = validate_manifest(manifest, args.heldout, custody_verified=True)
             if args.action == "prepare-blind":
-                if (not args.candidate or not args.competitor_outputs or not args.blinding_key
-                        or not args.report or not args.packet_receipt):
-                    raise EvidenceError("candidate/competitor outputs, D-only key, packet and private receipt paths required")
                 candidate_rows, candidate_digest = _read_jsonl_and_sha256(args.candidate)
                 candidate_hashes, candidate_usage = candidate_ledger(
                     cases, candidate_rows, manifest_sha256=manifest_digest, manifest=manifest
@@ -2078,8 +2088,6 @@ def main(argv=None) -> int:
                 # The packet remains anonymized; the mapping and source identities stay in D custody.
                 obj = rows
             else:
-                if not args.candidate:
-                    raise EvidenceError("external independently scored evidence and candidate outputs required")
                 candidate_rows, candidate_digest = _read_jsonl_and_sha256(args.candidate)
                 output_hashes, usage = candidate_ledger(
                     cases, candidate_rows, manifest_sha256=manifest_digest,
