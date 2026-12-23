@@ -2001,3 +2001,36 @@ def test_final_golden_requires_a_bounded_canonical_run_identity(monkeypatch, bad
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "SOURCE_ONLY"
     assert "final_sha_integrated_golden" in result["blockers"]
+
+
+@pytest.mark.parametrize("reference", [
+    "https://github.com/rumman52/Shuddho/pull/123",
+    "https://github.com/another-owner/another-repo/actions/runs/123",
+    "https://github.com/rumman52/Shuddho/actions/runs/not-a-run",
+    "https://github.com/rumman52/Shuddho/actions/runs/0",
+    "https://github.com/rumman52/Shuddho/actions/runs/123/job/456",
+])
+def test_day10_final_ci_requires_canonical_repository_run_reference(monkeypatch, reference):
+    rollout, artifacts = evidence()
+    artifacts["ci"]["workflow_run_url"] = reference
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "final_head_ci" in result["blockers"]
+
+
+@pytest.mark.parametrize("field", ["verified_at", "evidence_ref"])
+def test_day10_final_ci_requires_dated_evidence_reference_even_without_approval(monkeypatch, field):
+    rollout, artifacts = evidence()
+    artifacts["ci"].pop(field)
+    artifacts["approval"] = None
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "final_head_ci" in result["blockers"]
+
+
+def test_day10_final_ci_allows_explicit_run_attempt_reference(monkeypatch):
+    rollout, artifacts = evidence()
+    artifacts["ci"]["workflow_run_url"] = "https://github.com/Rumman52/shuddho/actions/runs/123/attempts/2"
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert result["pilot_activated"] is False

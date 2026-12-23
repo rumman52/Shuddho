@@ -37,6 +37,12 @@ from scripts.staging_release_freeze import (  # noqa: E402
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
+# A PR/job/another repository link is not a reference to the exact CI run.
+# Allow the same repository's case-insensitive name and explicit run attempts.
+CI_RUN_URL = re.compile(
+    r"https://github\.com/(?i:rumman52/shuddho)/actions/runs/[1-9][0-9]*"
+    r"(?:/attempts/[1-9][0-9]*)?/?"
+)
 CELLS = {(workflow, language) for workflow in ("research_brief", "project_report_email") for language in ("bn", "en")}
 PROOFS = ("rollback", "cancellation", "paused_schedule", "owner_isolation")
 ATTEMPT_FIELDS = (
@@ -1003,9 +1009,9 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
          and pilot_canonical_only_capabilities_disabled(worker.get("canonical_only_capabilities"))
          and worker.get("action_providers") == rollout.get("action_providers", []))
     ci = artifacts.get("ci")
-    need("final_head_ci", bound(ci, release, revision, rollout_hash)
-         and ci.get("status") == "passed"
-         and isinstance(ci.get("workflow_run_url"), str) and ci["workflow_run_url"].startswith("https://github.com/")
+    need("final_head_ci", proof_ok(ci, release, revision, rollout_hash)
+         and isinstance(ci.get("workflow_run_url"), str)
+         and CI_RUN_URL.fullmatch(ci["workflow_run_url"]) is not None
          and isinstance(ci.get("required_checks"), dict)
          and all(ci["required_checks"].get(key) == "success" for key in REQUIRED_DAY9_CI))
     for key in PROOFS:
