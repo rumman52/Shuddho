@@ -434,3 +434,133 @@ def test_capacity_allows_equal_percentiles_and_concurrency_equal_to_submitted():
                      live=live, operator_status=status(),
                      now=datetime(2026, 9, 22, 8, 45, tzinfo=timezone.utc))
     assert result["decision"] == "ELIGIBLE_FOR_CAPACITY_REVIEW"
+
+
+def _pilot_cli_inputs(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import sys
+    from datetime import timedelta
+    from test_ruke_pilot_eval import manifest
+
+    capacity, paths, _, _, output = _capacity_cli_inputs(tmp_path, monkeypatch)
+    def read(key):
+        return json.loads(paths[key].read_text())
+    def write(key, value):
+        paths.setdefault(key, tmp_path / (key + ".json"))
+        paths[key].write_text(json.dumps(value) + "\n", encoding="utf-8")
+    def sha(key):
+        return hashlib.sha256(paths[key].read_bytes()).hexdigest()
+
+    candidate = manifest()
+    rollout = {
+        "release_id": plan()["release_id"],
+        "environment": "production",
+        "cohort": {"reference": "pilot", "max_users": 5},
+        "capabilities": candidate["candidate_identity"]["runtime_capabilities"],
+    }
+    write("rollout", rollout)
+    candidate.update(release_id=rollout["release_id"], rollout_manifest_sha256=sha("rollout"))
+    write("pilot-manifest", candidate)
+    approved = plan()
+    approved["final_stage"] = "pilot-preflight"
+    write("plan", approved)
+    operator = read("operator-status")
+    operator.update(decision="STAGING_HEALTHY", environment="staging")
+    write("operator-status", operator)
+    now = datetime.now(timezone.utc)
+    frozen = now - timedelta(minutes=30)
+    binding = {
+        "schema_version": 1,
+        "release_id": rollout["release_id"],
+        "source_revision": candidate["candidate_revision"],
+        "environment": "staging",
+        "frozen_at": frozen.isoformat(),
+        "verified_at": now.isoformat(),
+        "candidate_runtime_verified": True,
+        "synthetic_accounts_only": True,
+        "budget_approved": True,
+        "evidence_ref": "review:synthetic-capacity",
+        "artifact_sha256": {
+            "capacity_plan": sha("plan"),
+            "rollout_manifest": sha("rollout"),
+            "candidate_manifest": sha("pilot-manifest"),
+            "simulated_report": sha("simulated-report"),
+            "live_report": sha("live-report"),
+            "operator_status": sha("operator-status"),
+        },
+    }
+    write("pilot-binding", binding)
+    args = ["capacity"]
+    for key, path in paths.items():
+        if key != "progression":
+            args.extend([f"--{key}", str(path)])
+    monkeypatch.setattr(sys, "argv", [*args, "--output", str(output)])
+    return capacity, paths, output
+
+
+def test_pre_pilot_capacity_qualifies_without_completed_canary(tmp_path, monkeypatch):
+    import json
+    capacity, paths, output = _pilot_cli_inputs(tmp_path, monkeypatch)
+    capacity.main()
+    value = json.loads(output.read_text())
+    assert value["decision"] == "ELIGIBLE_FOR_PILOT_CAPACITY_REVIEW"
+    assert value["source_revision"] == "a" * 40
+    assert value["final_stage"] == "pilot-preflight"
+    assert value["failures"] == []
+    assert value["artifact_sha256"]["candidate_manifest"]
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda row: row.update(candidate_runtime_verified=False),
+    lambda row: row.update(synthetic_accounts_only=False),
+    lambda row: row.update(budget_approved=False),
+    lambda row: row.update(environment="production"),
+    lambda row: row.update(source_revision="b" * 40),
+    lambda row: row["artifact_sha256"].update(live_report="0" * 64),
+    lambda row: row.update(frozen_at=row["verified_at"]),
+], ids=["identity", "synthetic", "budget", "environment", "revision", "report", "window"])
+def test_pre_pilot_capacity_rejects_unbound_or_unapproved_evidence(tmp_path, monkeypatch, mutation):
+    import json
+    capacity, paths, output = _pilot_cli_inputs(tmp_path, monkeypatch)
+    receipt = json.loads(paths["pilot-binding"].read_text())
+    mutation(receipt)
+    paths["pilot-binding"].write_text(json.dumps(receipt))
+    with pytest.raises(SystemExit) as exc:
+        capacity.main()
+    assert exc.value.code == 1
+    assert not output.exists()
+
+
+def test_pre_pilot_capacity_preserves_a_failed_threshold_report(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    capacity, paths, output = _pilot_cli_inputs(tmp_path, monkeypatch)
+    live = json.loads(paths["live-report"].read_text())
+    live["offered_concurrency"] = 14
+    paths["live-report"].write_text(json.dumps(live))
+    receipt = json.loads(paths["pilot-binding"].read_text())
+    receipt["artifact_sha256"]["live_report"] = hashlib.sha256(paths["live-report"].read_bytes()).hexdigest()
+    paths["pilot-binding"].write_text(json.dumps(receipt))
+    with pytest.raises(SystemExit, match="Capacity qualification failed"):
+        capacity.main()
+    value = json.loads(output.read_text())
+    assert value["decision"] == "CAPACITY_NOT_QUALIFIED"
+    assert value["mode"] == "pre_pilot_staging"
+    assert any(item["metric"] == "offered_concurrency" for item in value["failures"])
+    original = output.read_bytes()
+    with pytest.raises(SystemExit) as err:
+        capacity.main()
+    assert err.value.code == 1
+    assert output.read_bytes() == original
+
+
+def test_capacity_report_rejects_boolean_schema_version(tmp_path):
+    import json
+    from scripts.cohort_capacity_qualification import load_report
+    value = report("simulated")
+    value["schema_version"] = True
+    p = tmp_path / "report.json"
+    p.write_text(json.dumps(value))
+    with pytest.raises(CapacityQualificationError, match="schema_version"):
+        load_report(p, "simulated", plan()["release_id"])
