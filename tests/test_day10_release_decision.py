@@ -29,6 +29,31 @@ def proof():
             "evidence_ref": "https://evidence.example.test/receipt", "verified_at": NOW}
 
 
+def _synthetic_canonical_suite(kind):
+    # Minimal original-row metadata for Day 10 composition tests. The canonical
+    # release evaluator is independently tested in test_live_evaluation_evidence.
+    fixture = Path(__file__).parent / "fixtures" / (
+        "agent_eval_cases.jsonl" if kind == "model" else "coworker_quality_eval_cases.jsonl"
+    )
+    raw = fixture.read_bytes()
+    rows = []
+    for line in raw.decode("utf-8").splitlines():
+        if not line.strip():
+            continue
+        case = json.loads(line)
+        row = {"id": case["id"], "language": case["language"], "passed": True}
+        if kind == "model":
+            row.update(expected=case.get("expected_live_tools", case["expected_tools"]),
+                       expected_initial_decisions=sorted(case.get("expected_initial_decisions", [])))
+        else:
+            row.update(skill_id=case["skill_id"], task_type=case["expected_task_type"],
+                       facts_total=len(case["required_terms"]), facts_matched=len(case["required_terms"]))
+        rows.append(row)
+    return {**proof(), "provider_model": "model-r", "mode": "live-runtime-v3" if kind == "model" else "live",
+            "fixture_sha256": hashlib.sha256(raw).hexdigest(), "cases": len(rows),
+            "evaluated_cases": len(rows), "results": rows}
+
+
 def evidence(schema_revision="0073_worker_runtime_identity"):
     # A schema-v2 release must enumerate every runtime capability (including false).
     capabilities = {key: key in {"coworker", "agent_runtime"}
@@ -168,8 +193,8 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
                                      "max_users": 5, "rollback_owner": "operator-C"}}
     artifacts = {"api": api, "worker": worker, "schema": schema, "ci": ci, "golden": golden,
                  "day9_first_run": first, "holdout": holdout, "recovery": recovery,
-                 "staging": {}, "quality": {**proof(), "provider_model": "model-r"},
-                 "model": {**proof(), "provider_model": "model-r"}, "approval": approval}
+                 "staging": {}, "quality": _synthetic_canonical_suite("quality"),
+                 "model": _synthetic_canonical_suite("model"), "approval": approval}
     artifacts.update({key: proof() for key in day10.PROOFS})
     artifacts["rollback"].update(
         rollback_owner="operator-C",
@@ -2078,3 +2103,61 @@ def test_day10_first_attempt_skill_digest_must_match_frozen_registry(monkeypatch
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "SOURCE_ONLY"
     assert "preserved_day9_first_run" in result["blockers"]
+
+
+@pytest.mark.parametrize("kind", ["model", "quality"])
+@pytest.mark.parametrize("mutation", ["omitted", "duplicate", "wrong_hash", "wrong_language", "wrong_rubric", "wrong_mode"])
+def test_day10_requires_exact_canonical_live_suite(monkeypatch, kind, mutation):
+    rollout, artifacts = evidence()
+    report = artifacts[kind]
+    if mutation == "omitted":
+        report["results"].pop()
+        report["cases"] = report["evaluated_cases"] = len(report["results"])
+    elif mutation == "duplicate":
+        report["results"][-1] = deepcopy(report["results"][0])
+    elif mutation == "wrong_hash":
+        report["fixture_sha256"] = "0" * 64
+    elif mutation == "wrong_language":
+        report["results"][0]["language"] = "different"
+    elif mutation == "wrong_rubric":
+        if kind == "model":
+            report["results"][0]["expected"] = ["unexpected.synthetic.tool"]
+        else:
+            report["results"][0]["facts_total"] = report["results"][0]["facts_total"] + 1
+            report["results"][0]["facts_matched"] = report["results"][0]["facts_total"]
+    else:
+        report["mode"] = "offline"
+    outcome = decision(monkeypatch, rollout, artifacts)
+    assert outcome["decision"] == "SOURCE_ONLY"
+    assert f"{kind}_canonical_live_suite" in outcome["blockers"]
+
+
+def test_day10_canonical_suites_allow_original_row_order_independent_receipts(monkeypatch):
+    rollout, artifacts = evidence()
+    for kind in ("model", "quality"):
+        artifacts[kind]["results"].reverse()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+
+
+@pytest.mark.parametrize("kind", ["model", "quality"])
+def test_internally_valid_reduced_suite_cannot_stand_in_for_the_canonical_suite(kind):
+    from live_evaluation_fixtures import model_evidence, quality_evidence
+    from scripts.coworker_model_evidence import validate_live_model_evidence
+    from scripts.coworker_quality_evidence import validate_live_quality_evidence
+
+    # These are existing valid, but intentionally tiny, synthetic evidence
+    # fixtures. Passing the real row-summary validators is not full coverage.
+    common = {"release_id": RELEASE, "rollout_sha256": HASH, "model": "model-r", "revision": REV}
+    if kind == "model":
+        report = model_evidence(mode="live-runtime-v3", **common)
+        report["fixture_sha256"] = _synthetic_canonical_suite(kind)["fixture_sha256"]
+        validate_live_model_evidence(report, release_id=RELEASE, rollout_sha256=HASH,
+                                     expected_provider_model="model-r")
+    else:
+        report = quality_evidence(**common)
+        report["fixture_sha256"] = _synthetic_canonical_suite(kind)["fixture_sha256"]
+        validate_live_quality_evidence(report, release_id=RELEASE, rollout_sha256=HASH,
+                                       expected_provider_model="model-r", expected_source_revision=REV,
+                                       min_pass_rate=1.0, min_fact_recall=1.0)
+    assert day10.canonical_live_suite_complete(report, kind) is False
