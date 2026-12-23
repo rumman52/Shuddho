@@ -97,6 +97,45 @@ def _synthetic_day8_receipt(first):
     }
 
 
+def _synthetic_pilot_capacity(rollout, first):
+    from scripts.cohort_capacity_qualification import qualify_frozen_pilot
+    from test_cohort_capacity_qualification import plan, report, status
+
+    reviewed = plan()
+    reviewed.update(release_id=RELEASE, final_stage="pilot-preflight")
+    manifest = {
+        "schema_version": 2, "release_id": RELEASE, "candidate_revision": REV,
+        "candidate_model": first["candidate_identity"]["model_id"],
+        "rollout_manifest_sha256": HASH, "candidate_identity": first["candidate_identity"],
+    }
+    simulated, live = report("simulated"), report("live_provider")
+    for row in (simulated, live):
+        row.update(release_id=RELEASE, generated_at="2026-11-11T23:40:00Z")
+    operator = status()
+    operator.update(release_id=RELEASE, decision="STAGING_HEALTHY",
+                    environment="staging", generated_at="2026-11-11T23:41:00Z")
+    digests = {
+        "capacity_plan": "1" * 64, "rollout_manifest": HASH,
+        "simulated_report": "2" * 64, "live_report": "3" * 64,
+        "operator_status": "4" * 64, "candidate_manifest": first["manifest_sha256"],
+    }
+    binding = {
+        "schema_version": 1, "release_id": RELEASE, "source_revision": REV,
+        "environment": "staging", "frozen_at": "2026-11-11T23:00:00Z",
+        "verified_at": "2026-11-11T23:42:00Z", "candidate_runtime_verified": True,
+        "synthetic_accounts_only": True, "budget_approved": True,
+        "evidence_ref": "synthetic:capacity-review", "artifact_sha256": digests,
+    }
+    result = qualify_frozen_pilot(
+        capacity_plan=reviewed, rollout=rollout, manifest=manifest, binding=binding,
+        simulated=simulated, live=live, operator_status=operator, artifact_sha256=digests,
+        now=datetime.fromisoformat("2026-11-11T23:43:00+00:00"),
+    )
+    result["artifact_sha256"] = {**digests, "pilot_binding": "5" * 64}
+    assert result["decision"] == "ELIGIBLE_FOR_PILOT_CAPACITY_REVIEW"
+    return result
+
+
 def evidence(schema_revision="0073_worker_runtime_identity"):
     # A schema-v2 release must enumerate every runtime capability (including false).
     capabilities = {key: key in {"coworker", "agent_runtime"}
@@ -339,6 +378,11 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
     # and exports identical bytes for the separate Day 10 holdout artifact.
     artifacts["day9_first_run"]["day10_holdout"] = deepcopy(holdout)
     artifacts["day8_development"] = _synthetic_day8_receipt(first)
+    # Deliberately invalid schema fixtures cannot produce valid capacity evidence.
+    artifacts["pilot_capacity"] = (
+        _synthetic_pilot_capacity(rollout, first)
+        if schema_revision == day10.EXPECTED_SCHEMA_REVISION else None
+    )
     return rollout, artifacts
 
 
@@ -2251,3 +2295,75 @@ def test_day10_cli_records_raw_day8_artifact_digest(tmp_path, monkeypatch, capsy
                        "--day8-development", str(day8_path)]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["scorecard"]["day8_development_artifact_sha256"] == hashlib.sha256(raw).hexdigest()
+
+
+def test_final_release_requires_qualified_pre_pilot_capacity(monkeypatch):
+    rollout, artifacts = evidence()
+    artifacts.pop("pilot_capacity", None)
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "measured_pre_pilot_capacity" in result["blockers"]
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda row: row.update(decision="ELIGIBLE_FOR_CAPACITY_REVIEW"),
+    lambda row: row.update(decision="CAPACITY_NOT_QUALIFIED"),
+    lambda row: row.update(source_revision="f" * 40),
+    lambda row: row.update(pilot_max_users=25),
+    lambda row: row.update(candidate_identity_sha256="f" * 64),
+    lambda row: row.update(candidate_manifest_sha256="0" * 64),
+    lambda row: row["artifact_sha256"].pop("pilot_binding"),
+    lambda row: row.update(failures=[{"metric": "offered_concurrency"}]),
+], ids=["expansion", "failed", "revision", "cohort", "identity", "manifest", "missing-input", "threshold"])
+def test_final_release_rejects_capacity_not_bound_to_exact_candidate(monkeypatch, mutation):
+    rollout, artifacts = evidence()
+    mutation(artifacts["pilot_capacity"])
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "measured_pre_pilot_capacity" in result["blockers"]
+
+
+@pytest.mark.parametrize("tampered", [False, True, "stale"])
+def test_day10_cli_recomputes_actual_capacity_snapshot(tmp_path, monkeypatch, capsys, tampered):
+    from test_cohort_capacity_qualification import _pilot_cli_inputs
+    capacity, paths, compiled = _pilot_cli_inputs(tmp_path, monkeypatch)
+    capacity.main()
+    capsys.readouterr()
+    if tampered == "stale":
+        class LaterDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + timedelta(hours=3)
+        monkeypatch.setattr(day10, "datetime", LaterDatetime)
+    elif tampered:
+        report = json.loads(compiled.read_text())
+        report["summary"]["simulated"]["submitted"] += 1
+        compiled.write_text(json.dumps(report))
+
+    def captured(rollout, rollout_hash, *, revision, artifacts):
+        assert artifacts["pilot_capacity"]["decision"] == "ELIGIBLE_FOR_PILOT_CAPACITY_REVIEW"
+        return {"decision": "SOURCE_ONLY", "scorecard": {}}
+
+    monkeypatch.setattr(day10, "decide", captured)
+    args = ["--rollout", str(paths["rollout"]), "--source-revision", REV,
+            "--pilot-capacity", str(compiled),
+            "--capacity-plan", str(paths["plan"]),
+            "--capacity-manifest", str(paths["pilot-manifest"]),
+            "--capacity-binding", str(paths["pilot-binding"]),
+            "--capacity-simulated-report", str(paths["simulated-report"]),
+            "--capacity-live-report", str(paths["live-report"]),
+            "--capacity-operator-status", str(paths["operator-status"])]
+    assert day10.main(args) == 1
+    value = json.loads(capsys.readouterr().out)
+    if tampered:
+        assert "capacity" in value["blockers"][0].lower()
+    else:
+        assert value["scorecard"]["pilot_capacity_artifact_sha256"] == hashlib.sha256(compiled.read_bytes()).hexdigest()
+
+
+def test_pilot_owner_signoffs_must_follow_capacity_review(monkeypatch):
+    rollout, artifacts = evidence()
+    artifacts["pilot_capacity"]["generated_at"] = datetime.now(timezone.utc).isoformat()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "STAGING_ONLY"
+    assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]

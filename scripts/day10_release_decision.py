@@ -894,6 +894,7 @@ def separate_pilot_authorization_ok(
     release: str, revision: str, digest: str, cohort_limit: object, *,
     rollout: dict, final_readbacks: object,
     cancellation: object, paused_schedule: object, owner_isolation: object,
+    capacity: object = None,
 ) -> bool:
     """Check two distinct, dated *claimed* owner decisions, never signer authenticity.
 
@@ -940,6 +941,11 @@ def separate_pilot_authorization_ok(
     if outer_stamp is None or any(stamp is None for stamp in timestamps):
         return False
     minimum_signoff_at = max(timestamps)
+    if capacity is not None:
+        capacity_at = timestamp(capacity.get("generated_at")) if isinstance(capacity, dict) else None
+        if capacity_at is None:
+            return False
+        minimum_signoff_at = max(minimum_signoff_at, capacity_at)
     receipt_refs: set[str] = set()
     for role, identity in (("founder", founder_id), ("owner_c", owner_id)):
         receipt = approval.get(role + "_decision")
@@ -1078,6 +1084,96 @@ def day8_measured_freeze_ok(
 
 
 
+
+def pilot_capacity_ok(
+    value: object, first_run: object, release: str, revision: str, rollout_hash: str,
+    cohort_limit: object,
+) -> bool:
+    """Require a pre-pilot result bound to the preserved Day 9 candidate."""
+    if (not bound(value, release, revision, rollout_hash)
+            or not isinstance(first_run, dict)
+            or not isinstance(first_run.get("candidate_identity"), dict)
+            or value.get("decision") != "ELIGIBLE_FOR_PILOT_CAPACITY_REVIEW"
+            or value.get("mode") != "pre_pilot_staging"
+            or value.get("final_stage") != "pilot-preflight"
+            or value.get("failures") != []
+            or type(cohort_limit) is not int or not 5 <= cohort_limit <= 10
+            or type(value.get("pilot_max_users")) is not int
+            or value["pilot_max_users"] != cohort_limit
+            or not isinstance(value.get("summary"), dict)
+            or type(value.get("required_test_concurrency")) is not int
+            or value["required_test_concurrency"] < 1
+            or not ordered_times(value, "pilot_binding_verified_at", "generated_at")):
+        return False
+    hashes = value.get("artifact_sha256")
+    if (not isinstance(hashes, dict) or set(hashes) != {
+            "capacity_plan", "rollout_manifest", "candidate_manifest", "simulated_report",
+            "live_report", "operator_status", "pilot_binding",
+        }
+            or any(not isinstance(h, str) or not DIGEST.fullmatch(h) for h in hashes.values())
+            or hashes["rollout_manifest"] != rollout_hash
+            or hashes["candidate_manifest"] != value.get("candidate_manifest_sha256")
+            or hashes["candidate_manifest"] != first_run.get("manifest_sha256")):
+        return False
+    try:
+        return value.get("candidate_identity_sha256") == canonical_sha256(first_run["candidate_identity"])
+    except ValueError:
+        return False
+
+
+def recompute_pilot_capacity(
+    args: argparse.Namespace, rollout: dict, rollout_digest: str,
+) -> tuple[dict | None, str | None]:
+    """Re-read original private inputs once and recompute the preserved report.
+
+    The initial report's generation instant is the original freshness check,
+    not a reason to relabel historical data as a fresh run. Current release
+    identity and approval ordering are checked again in decide().
+    """
+    paths = (args.pilot_capacity, args.capacity_plan, args.capacity_manifest,
+             args.capacity_binding, args.capacity_simulated_report,
+             args.capacity_live_report, args.capacity_operator_status)
+    if not all(path is not None for path in paths):
+        return None, None
+    from scripts.cohort_capacity_qualification import (
+        CapacityQualificationError, load_json_with_sha, load_plan_with_sha,
+        load_report_with_sha, qualify_frozen_pilot, require_fresh,
+    )
+    original, report_digest = read_json_with_sha(args.pilot_capacity)
+    assessed_at = timestamp(original.get("generated_at"))
+    if assessed_at is None:
+        raise ValueError("Pilot capacity report lacks a valid original generation timestamp")
+    try:
+        plan, plan_digest = load_plan_with_sha(args.capacity_plan)
+        manifest, manifest_digest = load_json_with_sha(args.capacity_manifest, "pilot manifest")
+        binding, binding_digest = load_json_with_sha(args.capacity_binding, "pilot binding")
+        simulated, sim_digest = load_report_with_sha(args.capacity_simulated_report, "simulated", plan["release_id"])
+        live, live_digest = load_report_with_sha(args.capacity_live_report, "live_provider", plan["release_id"])
+        status, status_digest = load_json_with_sha(args.capacity_operator_status, "pilot operator status")
+        # The original report must also be fresh for today's release decision;
+        # an earlier valid capacity review does not renew its measurement window.
+        current_time = datetime.now(timezone.utc)
+        for measurement in (simulated, live):
+            require_fresh(measurement, freshness_minutes=plan["freshness_minutes"], now=current_time)
+        hashes = {
+            "capacity_plan": plan_digest, "rollout_manifest": rollout_digest,
+            "candidate_manifest": manifest_digest, "simulated_report": sim_digest,
+            "live_report": live_digest, "operator_status": status_digest,
+        }
+        result = qualify_frozen_pilot(
+            capacity_plan=plan, rollout=rollout, manifest=manifest, binding=binding,
+            simulated=simulated, live=live, operator_status=status, artifact_sha256=hashes,
+            now=assessed_at,
+        )
+        result["artifact_sha256"] = {**hashes, "pilot_binding": binding_digest}
+        if canonical_sha256(result) != canonical_sha256(original):
+            raise ValueError("Pilot capacity report differs from recomputed original evidence")
+    except (CapacityQualificationError, OSError, ValueError, TypeError, KeyError, OverflowError):
+        raise ValueError("Pilot capacity original evidence or recomputation is invalid") from None
+    return result, report_digest
+
+
+
 def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[str, dict | None]) -> dict:
     """Use the canonical cohort gate unchanged; add stricter Day-10 exact-release proofs."""
     release = rollout.get("release_id")
@@ -1147,6 +1243,9 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
          and isinstance(model, dict) and isinstance(model.get("provider_model"), str)
          and golden.get("provider_model") == model["provider_model"])
     first_run = artifacts.get("day9_first_run")
+    capacity = artifacts.get("pilot_capacity")
+    capacity_qualified = pilot_capacity_ok(capacity, first_run, release, revision, rollout_hash, cohort_limit)
+    need("measured_pre_pilot_capacity", capacity_qualified)
     day8 = artifacts.get("day8_development")
     day8_qualified = day8_measured_freeze_ok(day8, first_run, release, revision, rollout_hash)
     need("day8_measured_profile_frozen_for_candidate", day8_qualified)
@@ -1210,6 +1309,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         cancellation=artifacts.get("cancellation"),
         paused_schedule=artifacts.get("paused_schedule"),
         owner_isolation=artifacts.get("owner_isolation"),
+        capacity=capacity if capacity_qualified else None,
     )
     if not approved:
         blockers.append("separate_founder_and_C_pilot_authorization")
@@ -1221,6 +1321,11 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         "rollout_manifest_sha256": rollout_hash,
         "reviewed_skills_sha256": canonical_sha256(reviewed_skills) if skill_readback_ok else None,
         "scorecard": {
+            "pre_pilot_capacity": ({
+                "decision": capacity["decision"], "generated_at": capacity["generated_at"],
+                "required_test_concurrency": capacity["required_test_concurrency"],
+                "summary": capacity["summary"],
+            } if capacity_qualified else None),
             "day8_selected_profile": day8["selected_profile"] if day8_qualified else None,
             "day8_freeze_sha256": day8["freeze_sha256"] if day8_qualified else None,
             "day9_first_run_scores": first_run.get("scores") if isinstance(first_run, dict) else None,
@@ -1251,8 +1356,12 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("api", "worker", "schema", "ci", *PROOFS, "golden", "day8_development", "day9_first_run", "final_runtime_readbacks", "holdout", "recovery",
                  "staging", "quality", "model", "artifact_quality", "approval"):
         parser.add_argument("--" + name.replace("_", "-"), type=Path)
+    for name in ("pilot_capacity", "capacity_plan", "capacity_manifest", "capacity_binding",
+                 "capacity_simulated_report", "capacity_live_report", "capacity_operator_status"):
+        parser.add_argument("--" + name.replace("_", "-"), type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
+    capacity_digest = None
     day8_digest = None
     day9_digest = None
     final_readbacks_digest = None
@@ -1270,10 +1379,13 @@ def main(argv: list[str] | None = None) -> int:
                 day9_digest = digest
             elif name == "final_runtime_readbacks":
                 final_readbacks_digest = digest
+        artifacts["pilot_capacity"], capacity_digest = recompute_pilot_capacity(args, rollout, rollout_digest)
         result = decide(rollout, rollout_digest, revision=args.source_revision, artifacts=artifacts)
     except (OSError, ValueError) as exc:
         result = {"decision": "SOURCE_ONLY", "canonical_decision": "NO-GO", "pilot_activated": False,
                   "blockers": [str(exc)]}
+    if capacity_digest is not None and "scorecard" in result:
+        result["scorecard"]["pilot_capacity_artifact_sha256"] = capacity_digest
     if day8_digest is not None and "scorecard" in result:
         result["scorecard"]["day8_development_artifact_sha256"] = day8_digest
     if day9_digest is not None and "scorecard" in result:
