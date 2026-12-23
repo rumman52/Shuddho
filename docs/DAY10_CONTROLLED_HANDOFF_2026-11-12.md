@@ -128,6 +128,7 @@ uv run --extra coworker python scripts/day10_release_decision.py \
   --paused-schedule /secure/release/paused-schedule.json \
   --owner-isolation /secure/release/owner-isolation.json \
   --golden /secure/release/final-golden-rerun.json \
+  --day8-development /secure/release/day8-development-binding.json \
   --day9-first-run /secure/release/day9-original-first-run.json \
   --final-runtime-readbacks /secure/release/final-runtime-readbacks.json \
   --holdout /secure/release/independent-D-holdout.json \
@@ -138,6 +139,34 @@ uv run --extra coworker python scripts/day10_release_decision.py \
   --approval /secure/release/founder-C-approval.json \
   --output /secure/release/day10-decision.json
 ```
+
+### Required Day 8 measured-profile binding
+
+Before Day 9 starts, preserve the original two development-only operator inputs to
+`compare_day8_development` and its selected freeze hash. Owner C and the independent
+reviewer must verify receipt custody and that the selected measured configuration
+is the configuration of the exact frozen Day 9 candidate, not a later replacement.
+Supply `--day8-development` as a private JSON object with exactly these fields:
+
+| Fields | Required value |
+| --- | --- |
+| `schema_version`, `status` | Integer 1, string `passed` |
+| `release_id`, `source_revision`, `rollout_manifest_sha256` | Exact integrated release and rollout file digest |
+| `evidence_ref`, `verified_at` | Independently reviewed evidence reference; dated strictly before the Day 9 run started |
+| `candidate_configuration_verified` | Boolean true only after the operator independently checks the selected configuration against the exact candidate |
+| `candidate_identity_sha256`, `day9_manifest_sha256` | Canonical SHA-256 of the Day 9 manifest's candidate identity object, and original Day 9 manifest file SHA-256 |
+| `freeze_sha256`, `selected_profile` | Original Day 8 comparison's freeze digest and selected least-cost eligible profile |
+| `baseline`, `candidate` | Original private structured Day 8 input objects, including all first attempts and reruns |
+
+The decision recomputes the existing paired comparison on the pinned 40 development
+cases (development-only loader), requires the freeze digest and least-cost profile to
+match, checks the provider/model against the preserved candidate, and retains a raw
+artifact SHA-256 in the scorecard. The corpus source revision is distinct from the
+integrated release revision. Changes to files committed by the Day 8 freeze require
+a fresh comparison rather than rewriting old outputs. This is offline consistency
+checking, not an independent attestation of actual provider costs, runtime settings
+or human reviews. Missing, blocked, stale or mismatched evidence remains NO-GO;
+never substitute synthetic tests for actual operated inputs. Keep all receipts private.
 
 When `artifact_services=true`, supply the separate `--artifact-quality` artifact. Omitting it causes the existing canonical gate to remain NO-GO. For source-only assessment, run with just `--rollout` and `--source-revision`; missing evidence is an explicit blocker and the process exits nonzero. The output preserves the original Day 9 score object and its file SHA-256 independently from the final golden run ID. **Do not use a manually edited JSON file as independent evidence:** owners must validate CI links, Render/Supabase readbacks, signed logs, independent D custody and reviewer identity in their source systems. A self-asserted file has no automatic authenticity.
 
