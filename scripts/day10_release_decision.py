@@ -711,7 +711,10 @@ def first_run_matches_holdout(
     # matching two editable scorecards alone cannot establish first-run lineage.
     receipts = first_run.get("case_run_receipts")
     candidate_digest = first_run.get("candidate_outputs_sha256")
-    if (not isinstance(receipts, list) or len(receipts) != 40
+    identity = first_run.get("candidate_identity")
+    skill_digest = identity.get("reviewed_skills_sha256") if isinstance(identity, dict) else None
+    if (not isinstance(skill_digest, str) or DIGEST.fullmatch(skill_digest) is None
+            or not isinstance(receipts, list) or len(receipts) != 40
             or not isinstance(candidate_digest, str) or not DIGEST.fullmatch(candidate_digest)):
         return False
     receipts_by_id: dict[str, dict] = {}
@@ -723,6 +726,7 @@ def first_run_matches_holdout(
                 or receipt["case_id"] in receipts_by_id
                 or not bound(receipt, release, revision, rollout_hash)
                 or receipt.get("manifest_sha256") != manifest_sha
+                or receipt.get("reviewed_skills_sha256") != skill_digest
                 or not first_attempt_identity_ok(receipt)
                 or receipt["run_id"] in run_ids):
             return False
@@ -875,6 +879,8 @@ def final_runtime_matches_frozen_day9(
             and identity["worker_build_digest"] == worker.get("build_digest")
             and identity["alembic_revision"] == schema.get("migration_revision")
             and canonical_sha256(identity["runtime_capabilities"]) == canonical_sha256(capabilities)
+            and reviewed_skills_manifest_ok(api.get("reviewed_skills"))
+            and identity["reviewed_skills_sha256"] == canonical_sha256(api["reviewed_skills"])
             and identity["model_id"] == model.get("provider_model") == quality.get("provider_model")
         )
     except (ValueError, TypeError, KeyError, AttributeError):
