@@ -54,6 +54,49 @@ def _synthetic_canonical_suite(kind):
             "evaluated_cases": len(rows), "results": rows}
 
 
+def _synthetic_day8_receipt(first):
+    """Use the real development-only comparator with synthetic measured rows."""
+    from scripts.core_agent_observability import compare_day8_development
+    from scripts.pilot_workflow_eval import load_suite
+    from test_core_agent_observability import _day8_fixture
+
+    _, baseline, candidate = _day8_fixture()
+    suite = load_suite(development_only=True)
+    for arm in (baseline, candidate):
+        arm.update(
+            suite_id=suite["manifest"]["suite_id"],
+            source_revision=suite["manifest"]["source_revision"],
+            case_file_sha256=suite["manifest"]["files"]["development"]["sha256"],
+        )
+        arm["configuration"]["model"] = first["candidate_identity"]["model_id"]
+        by_cell = {}
+        for row in arm["results"]:
+            by_cell.setdefault((row["workflow"], row["language"]), []).append(row)
+        for case in suite["cases"]:
+            row = by_cell[(case["workflow"], case["language"])].pop(0)
+            row.update(
+                id=case["id"],
+                case_input_sha256=day10.canonical_sha256({
+                    key: value for key, value in case.items() if key != "_source"
+                }),
+                source_snapshot_sha256=case["_source"]["sha256"],
+            )
+    result = compare_day8_development(baseline, candidate, suite)
+    assert result["status"] == "FROZEN_FOR_DAY9"
+    return {
+        **proof(),
+        "verified_at": "2026-11-11T23:59:59Z",
+        "schema_version": 1,
+        "candidate_identity_sha256": day10.canonical_sha256(first["candidate_identity"]),
+        "day9_manifest_sha256": first["manifest_sha256"],
+        "candidate_configuration_verified": True,
+        "freeze_sha256": result["freeze"]["freeze_sha256"],
+        "selected_profile": result["selected_least_cost_qualified_profile"],
+        "baseline": baseline,
+        "candidate": candidate,
+    }
+
+
 def evidence(schema_revision="0073_worker_runtime_identity"):
     # A schema-v2 release must enumerate every runtime capability (including false).
     capabilities = {key: key in {"coworker", "agent_runtime"}
@@ -295,6 +338,7 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
     # The Day 9 evaluator writes this original object to the first-run report
     # and exports identical bytes for the separate Day 10 holdout artifact.
     artifacts["day9_first_run"]["day10_holdout"] = deepcopy(holdout)
+    artifacts["day8_development"] = _synthetic_day8_receipt(first)
     return rollout, artifacts
 
 
@@ -311,6 +355,8 @@ def test_not_a_production_activation_even_when_qualified(monkeypatch):
     assert result["canonical_decision"] == "GO_CONTROLLED_COHORT"
     assert result["pilot_activated"] is False
     assert result["blockers"] == []
+    assert result["scorecard"]["day8_selected_profile"] == "bounded_context_compact_observations"
+    assert len(result["scorecard"]["day8_freeze_sha256"]) == 64
 
 
 @pytest.mark.parametrize("mutation", [
@@ -2161,3 +2207,47 @@ def test_internally_valid_reduced_suite_cannot_stand_in_for_the_canonical_suite(
                                        expected_provider_model="model-r", expected_source_revision=REV,
                                        min_pass_rate=1.0, min_fact_recall=1.0)
     assert day10.canonical_live_suite_complete(report, kind) is False
+
+
+def test_day10_requires_measured_day8_profile_selection(monkeypatch):
+    rollout, artifacts = evidence()
+    artifacts.pop("day8_development", None)
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day8_measured_profile_frozen_for_candidate" in result["blockers"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda row: row.update(freeze_sha256="0" * 64),
+    lambda row: row.update(selected_profile="baseline"),
+    lambda row: row.update(candidate_identity_sha256="0" * 64),
+    lambda row: row.update(day9_manifest_sha256="0" * 64),
+    lambda row: row.update(candidate_configuration_verified=False),
+    lambda row: row.update(verified_at=NOW),
+    lambda row: row["candidate"]["results"][0].update(cost_microusd=None),
+    lambda row: row["candidate"]["configuration"].update(model="different-model"),
+], ids=["freeze", "profile", "identity", "manifest", "unverified", "late", "missing-cost", "model"])
+def test_day10_requires_original_consistent_day8_freeze(monkeypatch, change):
+    rollout, artifacts = evidence()
+    change(artifacts["day8_development"])
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day8_measured_profile_frozen_for_candidate" in result["blockers"]
+
+
+def test_day10_cli_records_raw_day8_artifact_digest(tmp_path, monkeypatch, capsys):
+    rollout_path = tmp_path / "rollout.json"
+    rollout_path.write_text('{"release_id":"synthetic"}', encoding="utf-8")
+    day8_path = tmp_path / "day8.json"
+    raw = b'{"selected_profile": "baseline"}'
+    day8_path.write_bytes(raw)
+
+    def captured(rollout, rollout_hash, *, revision, artifacts):
+        assert artifacts["day8_development"] == {"selected_profile": "baseline"}
+        return {"decision": "SOURCE_ONLY", "scorecard": {}}
+
+    monkeypatch.setattr(day10, "decide", captured)
+    assert day10.main(["--rollout", str(rollout_path), "--source-revision", REV,
+                       "--day8-development", str(day8_path)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["scorecard"]["day8_development_artifact_sha256"] == hashlib.sha256(raw).hexdigest()

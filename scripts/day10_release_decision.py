@@ -1022,6 +1022,62 @@ def canonical_live_suite_complete(report: object, kind: str) -> bool:
         return False
 
 
+def day8_measured_freeze_ok(
+    evidence: object, first_run: object, release: str, revision: str, rollout_hash: str,
+) -> bool:
+    """Recompute the paired development decision, never trust a claimed PASS.
+
+    Independent operator custody remains necessary: the receipt must certify
+    that the selected measured configuration was the exact frozen candidate.
+    The development corpus revision is not the executable release revision.
+    """
+    if not proof_ok(evidence, release, revision, rollout_hash) or not isinstance(first_run, dict):
+        return False
+    if (set(evidence) != {
+                "schema_version", "release_id", "source_revision", "rollout_manifest_sha256",
+                "status", "evidence_ref", "verified_at", "candidate_identity_sha256",
+                "day9_manifest_sha256", "candidate_configuration_verified",
+                "freeze_sha256", "selected_profile", "baseline", "candidate",
+            }
+            or type(evidence.get("schema_version")) is not int or evidence["schema_version"] != 1
+            or evidence.get("candidate_configuration_verified") is not True
+            or not isinstance(first_run.get("candidate_identity"), dict)
+            or not isinstance(first_run.get("manifest_sha256"), str)
+            or not DIGEST.fullmatch(first_run["manifest_sha256"])
+            or evidence.get("day9_manifest_sha256") != first_run["manifest_sha256"]
+            or not isinstance(evidence.get("baseline"), dict)
+            or not isinstance(evidence.get("candidate"), dict)):
+        return False
+    verified_at = timestamp(evidence.get("verified_at"))
+    started_at = timestamp(first_run.get("run_started_at"))
+    if verified_at is None or started_at is None or verified_at >= started_at:
+        return False
+    identity = first_run["candidate_identity"]
+    try:
+        if evidence.get("candidate_identity_sha256") != canonical_sha256(identity):
+            return False
+        # Use the existing comparison and pinned development-only loader;
+        # never load protected D inputs or run any provider.
+        from scripts.core_agent_observability import compare_day8_development
+        from scripts.pilot_workflow_eval import load_suite
+
+        result = compare_day8_development(
+            evidence["baseline"], evidence["candidate"], load_suite(development_only=True),
+        )
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        return False
+    frozen = result.get("freeze")
+    if (result.get("status") != "FROZEN_FOR_DAY9" or result.get("blockers") != []
+            or not isinstance(frozen, dict)
+            or evidence.get("freeze_sha256") != frozen.get("freeze_sha256")
+            or evidence.get("selected_profile") != result.get("selected_least_cost_qualified_profile")):
+        return False
+    config = frozen["configuration"]
+    return (config["provider"] == identity.get("provider_id")
+            and config["model"] == identity.get("model_id"))
+
+
+
 def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[str, dict | None]) -> dict:
     """Use the canonical cohort gate unchanged; add stricter Day-10 exact-release proofs."""
     release = rollout.get("release_id")
@@ -1091,6 +1147,9 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
          and isinstance(model, dict) and isinstance(model.get("provider_model"), str)
          and golden.get("provider_model") == model["provider_model"])
     first_run = artifacts.get("day9_first_run")
+    day8 = artifacts.get("day8_development")
+    day8_qualified = day8_measured_freeze_ok(day8, first_run, release, revision, rollout_hash)
+    need("day8_measured_profile_frozen_for_candidate", day8_qualified)
     need("day9_original_evidence_gate", day9_original_evidence_gate_ok(first_run, artifacts.get("holdout")))
     final_readbacks = artifacts.get("final_runtime_readbacks")
     need("final_runtime_matches_frozen_day9_identity", final_runtime_matches_frozen_day9(
@@ -1162,6 +1221,8 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         "rollout_manifest_sha256": rollout_hash,
         "reviewed_skills_sha256": canonical_sha256(reviewed_skills) if skill_readback_ok else None,
         "scorecard": {
+            "day8_selected_profile": day8["selected_profile"] if day8_qualified else None,
+            "day8_freeze_sha256": day8["freeze_sha256"] if day8_qualified else None,
             "day9_first_run_scores": first_run.get("scores") if isinstance(first_run, dict) else None,
             "day9_first_run_run_id": first_run.get("run_id") if isinstance(first_run, dict) else None,
             "final_golden_run_id": golden.get("run_id") if isinstance(golden, dict) else None,
@@ -1187,22 +1248,25 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rollout", type=Path, required=True)
     parser.add_argument("--source-revision", required=True)
-    for name in ("api", "worker", "schema", "ci", *PROOFS, "golden", "day9_first_run", "final_runtime_readbacks", "holdout", "recovery",
+    for name in ("api", "worker", "schema", "ci", *PROOFS, "golden", "day8_development", "day9_first_run", "final_runtime_readbacks", "holdout", "recovery",
                  "staging", "quality", "model", "artifact_quality", "approval"):
         parser.add_argument("--" + name.replace("_", "-"), type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
+    day8_digest = None
     day9_digest = None
     final_readbacks_digest = None
     try:
         rollout, rollout_digest = read_json_with_sha(args.rollout)
         artifacts = {}
-        for name in ("api", "worker", "schema", "ci", *PROOFS, "golden",
+        for name in ("api", "worker", "schema", "ci", *PROOFS, "golden", "day8_development",
                      "day9_first_run", "final_runtime_readbacks", "holdout", "recovery", "staging", "quality",
                      "model", "artifact_quality", "approval"):
             value, digest = read_json_with_sha(getattr(args, name))
             artifacts[name] = value
-            if name == "day9_first_run":
+            if name == "day8_development":
+                day8_digest = digest
+            elif name == "day9_first_run":
                 day9_digest = digest
             elif name == "final_runtime_readbacks":
                 final_readbacks_digest = digest
@@ -1210,6 +1274,8 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         result = {"decision": "SOURCE_ONLY", "canonical_decision": "NO-GO", "pilot_activated": False,
                   "blockers": [str(exc)]}
+    if day8_digest is not None and "scorecard" in result:
+        result["scorecard"]["day8_development_artifact_sha256"] = day8_digest
     if day9_digest is not None and "scorecard" in result:
         result["scorecard"]["day9_first_run_artifact_sha256"] = day9_digest
     if final_readbacks_digest is not None and "scorecard" in result:
