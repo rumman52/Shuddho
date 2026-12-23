@@ -74,3 +74,28 @@ Atomic replacement prevents a scraper from reading a partially written metrics f
 If snapshot collection fails entirely, the previous metrics file may remain on disk. Monitoring must therefore alert on a stale `shuddho_coworker_cohort_snapshot_timestamp_seconds` value and on scheduler/exporter execution failure.
 
 A `CONTINUE_COHORT` result is not permission to expand the cohort. Cohort expansion remains a separately reviewed release decision.
+
+## Scheduled automation admission diagnostics
+
+The same read-only collector now emits
+`shuddho_coworker_cohort_scheduled_ledger_*`. These metrics cover **observed
+durable occurrence rows** with due times in [cutoff, snapshot time), scoped
+to the configured cohort. They use the immutable automation revision rather
+than the current edited schedule and validate the canonical occurrence key,
+owner, goal/revision and linked run or reminder receipt.
+
+The total observed rows reconcile into time-triggered, non-time-triggered and
+unclassified lineage. Time-triggered rows reconcile into valid Agent run
+admissions, valid reminder enqueues, invalid bindings/clocks, blocked/skipped/
+buffered/accepting and other states. Report due-to-admission and due-to-enqueue
+p50/p95 separately. The reminder timestamps refer to durable enqueue, not
+visibility, browser-push delivery or user reading; quiet hours can defer
+visibility. Skipped rows are not automatically approved exclusions. Missing
+historical measurements remain NaN; no samples means no percentile.
+
+This is supporting diagnostic evidence, **not** the scheduled timeliness SLI
+denominator. A missing Temporal firing may produce no occurrence row at all.
+An independently reviewed expected-occurrence inventory, approved deadlines
+and pause/exclusion policy, incident and missing-interval accounting are still
+required by the SLO contract. No schedule, notification, provider call, or
+cohort is modified by the collector.

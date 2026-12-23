@@ -4,9 +4,13 @@ from __future__ import annotations
 import math
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, or_, select
 
-from services.coworker.models import AgentOutbox, AgentRun, Outbox, Task, WorkerClaim, WorkerInstance
+from services.coworker.automation_repository import AutomationRepository
+from services.coworker.models import (
+    AgentOutbox, AgentRun, Automation, AutomationOccurrence, AutomationRevision,
+    Notification, Outbox, Task, WorkerClaim, WorkerInstance,
+)
 from services.coworker.reviewed_skill_registry import WORKER_ACTIVE_STATES, WORKER_HEARTBEAT_TTL_SECONDS
 
 
@@ -90,6 +94,83 @@ def _worker_summary(db, *, task_queue, now):
     }
 
 
+def _scheduled_ledger_summary(db, *, owners, cutoff, now):
+    """Measure only observed time-triggered rows, not unseen schedule firings.
+
+    Read the immutable occurrence revision rather than the mutable current
+    schedule. Owner/goal/occurrence bindings prevent unrelated runs or notices
+    from becoming admission observations. Never infer delivery or completion.
+    """
+    occurrence = AutomationOccurrence
+    revision = AutomationRevision
+    schedule_kind = revision.snapshot["schedule"]["kind"].as_string()
+    profile = revision.snapshot["run_profile"].as_string()
+    statement = (
+        select(occurrence.owner_id, occurrence.automation_id, occurrence.automation_revision,
+               occurrence.occurrence_key, occurrence.due_at, occurrence.created_at,
+               occurrence.state, occurrence.run_id, schedule_kind, profile,
+               AgentRun.created_at, Notification.created_at, Automation.id,
+               or_(occurrence.trigger_event_id.is_not(None), occurrence.trigger_snapshot_id.is_not(None),
+                   occurrence.trigger_start_at.is_not(None)))
+        .select_from(occurrence)
+        .outerjoin(Automation, and_(Automation.id == occurrence.automation_id,
+                                    Automation.owner_id == occurrence.owner_id))
+        .outerjoin(revision, and_(revision.automation_id == occurrence.automation_id,
+                                  revision.revision == occurrence.automation_revision,
+                                  revision.owner_id == occurrence.owner_id))
+        .outerjoin(AgentRun, and_(AgentRun.id == occurrence.run_id,
+                                  AgentRun.owner_id == occurrence.owner_id,
+                                  AgentRun.goal_id == revision.snapshot["goal_id"].as_string(),
+                                  AgentRun.goal_revision == revision.snapshot["goal_revision"].as_integer()))
+        .outerjoin(Notification, and_(Notification.occurrence_id == occurrence.id,
+                                       Notification.automation_id == occurrence.automation_id,
+                                       Notification.owner_id == occurrence.owner_id,
+                                       Notification.source_kind == AutomationRepository.REMINDER_SOURCE_KIND,
+                                       Notification.source_id == occurrence.id))
+        .where(occurrence.owner_id.in_(owners), occurrence.due_at >= cutoff,
+               occurrence.due_at < now)
+    )
+    counts = dict.fromkeys(("observed_rows", "time_triggered", "non_time_triggered", "unclassified",
+                           "run_samples", "reminder_samples", "invalid_binding", "invalid_clock",
+                           "skipped", "blocked", "buffered", "accepting", "other_state"), 0)
+    runs, reminders = [], []
+    for owner, automation, rev, key, due, created, state, run_id, kind, run_profile, run_at, notice_at, automation_match, other_trigger in db.execute(statement):
+        counts["observed_rows"] += 1
+        if automation_match is None or kind not in ("daily", "weekly", "once", "event", "meeting", "deadline") or not run_profile:
+            counts["unclassified"] += 1
+            continue
+        if kind not in ("daily", "weekly", "once"):
+            counts["non_time_triggered"] += 1
+            continue
+        due = _utc(due)
+        if (other_trigger or run_profile not in ("goal", "reminder", "briefing", "email", "proactive")
+                or key != AutomationRepository.occurrence_key(owner, automation, rev, due)):
+            counts["unclassified"] += 1
+            continue
+        counts["time_triggered"] += 1
+        if state == "accepted" and run_profile != "reminder" and run_at is not None and notice_at is None:
+            event_at, observations, key = _utc(run_at), runs, "run_samples"
+        elif state == "notified" and run_profile == "reminder" and run_id is None and notice_at is not None:
+            event_at, observations, key = _utc(notice_at), reminders, "reminder_samples"
+        elif state in ("skipped", "blocked", "buffered", "accepting") and run_id is None and notice_at is None:
+            counts[state] += 1
+            continue
+        else:
+            counts["invalid_binding" if state in ("accepted", "notified") or run_id is not None or notice_at is not None else "other_state"] += 1
+            continue
+        if not due <= _utc(created) <= event_at <= now:
+            counts["invalid_clock"] += 1
+            continue
+        observations.append((event_at - due) // timedelta(milliseconds=1))
+        counts[key] += 1
+
+    for prefix, values in (("run", runs), ("reminder", reminders)):
+        values.sort()
+        for label, quantile in (("p50_ms", 0.50), ("p95_ms", 0.95)):
+            counts[f"{prefix}_{label}"] = values[math.ceil(len(values) * quantile) - 1] if values else None
+    return counts
+
+
 def collect_dispatch_observability(db, *, owners, task_queue: str, cutoff: datetime, now: datetime) -> dict:
     """Measure dispatch admission-to-claim lag, not Temporal execution latency.
 
@@ -107,4 +188,5 @@ def collect_dispatch_observability(db, *, owners, task_queue: str, cutoff: datet
             "agents": _dispatch_summary(db, AgentRun, AgentOutbox.run_id, "agent_dispatch", **scope),
         },
         "workers": _worker_summary(db, task_queue=task_queue, now=now),
+        "scheduled_ledger": _scheduled_ledger_summary(db, owners=owners, cutoff=cutoff, now=now),
     }
