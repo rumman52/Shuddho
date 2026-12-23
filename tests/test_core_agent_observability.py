@@ -2062,7 +2062,7 @@ def test_day8_private_report_retains_unknown_rerun_measurements_without_raw_valu
     assert row["cost_microusd"] == rerun["cost_microusd"]
 
 
-def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None):
+def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None, with_candidate=False):
     """Synthetic sanitized aggregates and reviewer receipts only."""
     value = _sli_fixture()
     rollout = {"release_id": "sli-synthetic", "environment": "staging"}
@@ -2072,7 +2072,35 @@ def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None):
     def write(key, obj):
         paths[key].write_text(json.dumps(obj) + "\n", encoding="utf-8")
         return hashlib.sha256(paths[key].read_bytes()).hexdigest()
+    if with_candidate:
+        from scripts.staging_release_freeze import EXPECTED_SCHEMA_REVISION, RUNTIME_CAPABILITY_KEYS
+        rollout["capabilities"] = dict.fromkeys(RUNTIME_CAPABILITY_KEYS, False)
     rollout_hash = write("rollout", rollout)
+    if with_candidate:
+        identity = {
+            "api_source_revision": value["revision"], "worker_source_revision": value["revision"],
+            "api_build_digest": "sha256:" + "1" * 64, "worker_build_digest": "sha256:" + "2" * 64,
+            "alembic_revision": EXPECTED_SCHEMA_REVISION, "provider_id": "synthetic-provider",
+            "model_id": "synthetic-model", "context_budget_bytes": 4096,
+            "runtime_capabilities": dict(rollout["capabilities"]),
+            "canonical_only_capabilities": {"suggestion_model_relevance": False},
+            **{key: "3" * 64 for key in ("prompt_registry_sha256", "tool_registry_sha256",
+                "reviewed_skills_sha256", "api_readback_sha256", "worker_readback_sha256",
+                "schema_readback_sha256")},
+        }
+        if change == "candidate-flags":
+            identity["runtime_capabilities"]["coworker"] = True
+        if change == "candidate-build":
+            identity["worker_build_digest"] = "unverified"
+        manifest = {"schema_version": 2, "release_id": rollout["release_id"],
+                    "candidate_revision": value["revision"], "candidate_model": identity["model_id"],
+                    "rollout_manifest_sha256": rollout_hash, "candidate_identity": identity}
+        if change == "candidate-revision":
+            manifest["candidate_revision"] = "f" * 40
+        paths["candidate-manifest"] = tmp_path / "candidate-manifest.json"
+        candidate_hash = write("candidate-manifest", manifest)
+        if change == "candidate-hash":
+            candidate_hash = "0" * 64
     value["rollout_manifest_sha256"] = rollout_hash
     definition = {
         "schema_version": 1,
@@ -2087,6 +2115,8 @@ def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None):
         "rollback_owner_ref": "rollback-owner-review",
         "owner_c_review_ref": "owner-c-review",
     }
+    if with_candidate:
+        definition.update(schema_version=2, candidate_manifest_sha256=candidate_hash)
     if change == "route":
         definition["route_deadlines_ms"]["artifact_access"] = 5000
     elif change == "deadline":
@@ -2114,6 +2144,10 @@ def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None):
         "verified_at": "2026-10-01T00:01:00Z",
         "independently_verified": True,
     }
+    if with_candidate:
+        receipt.update(schema_version=2, candidate_manifest_sha256=candidate_hash)
+        if change == "candidate-receipt":
+            receipt["candidate_manifest_sha256"] = "f" * 64
     if change == "aggregate":
         receipt["aggregate_sha256"] = "0" * 64
     elif change == "early-receipt":
@@ -2140,6 +2174,7 @@ def test_sli_matches_independently_reviewed_route_scope_and_receipts(tmp_path, m
     assert result["qualification"] == "REPORT_ONLY"
     assert result["provenance"]["status"] == "MATCHED_REVIEWED_RECEIPTS"
     assert result["provenance"]["release_id"] == "sli-synthetic"
+    assert result["provenance"]["candidate_identity_status"] == "UNVERIFIED"
     assert result["provenance"]["route_deadlines_ms"]["writing_review"] == 5000
     assert result["provenance"]["source_receipt_sha256"] == hashlib.sha256(paths["source-receipt"].read_bytes()).hexdigest()
 
@@ -2166,4 +2201,39 @@ def test_sli_refuses_partial_provenance_inputs(tmp_path, monkeypatch, capsys):
         main()
     assert err.value.code == 2
     assert "requires rollout, definition and source receipt together" in capsys.readouterr().err
+    assert not paths["report"].exists()
+
+
+def test_sli_binds_full_sanitized_candidate_runtime_identity(tmp_path, monkeypatch):
+    from scripts.ruke_pilot_eval import canonical_sha256
+    paths = _bound_sli_inputs(tmp_path, monkeypatch, with_candidate=True)
+    assert main() == 0
+    report = json.loads(paths["report"].read_text())
+    manifest = json.loads(paths["candidate-manifest"].read_text())
+    assert report["qualification"] == "REPORT_ONLY"
+    assert report["provenance"]["candidate_identity_status"] == "MATCHED_FROZEN_CANDIDATE"
+    assert report["provenance"]["candidate_identity_sha256"] == canonical_sha256(manifest["candidate_identity"])
+    assert report["provenance"]["candidate_manifest_sha256"] == hashlib.sha256(paths["candidate-manifest"].read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("change", [
+    "candidate-flags", "candidate-build", "candidate-revision", "candidate-hash", "candidate-receipt",
+])
+def test_sli_rejects_candidate_identity_drift(tmp_path, monkeypatch, change, capsys):
+    paths = _bound_sli_inputs(tmp_path, monkeypatch, change=change, with_candidate=True)
+    with pytest.raises(SystemExit) as err:
+        main()
+    assert err.value.code == 2
+    assert "Invalid SLI evidence" in capsys.readouterr().err
+    assert not paths["report"].exists()
+
+def test_sli_candidate_bound_receipts_cannot_omit_candidate_manifest(tmp_path, monkeypatch, capsys):
+    import sys
+    paths = _bound_sli_inputs(tmp_path, monkeypatch, with_candidate=True)
+    idx = sys.argv.index("--sli-candidate-manifest")
+    monkeypatch.setattr(sys, "argv", sys.argv[:idx] + sys.argv[idx + 2:])
+    with pytest.raises(SystemExit) as err:
+        main()
+    assert err.value.code == 2
+    assert "Invalid SLI evidence" in capsys.readouterr().err
     assert not paths["report"].exists()
