@@ -42,7 +42,13 @@ It fails closed unless all of these are true:
 2. The unmodified Day 10 decision receipt is bound to the **exact byte hash**
    of that rollout and the exact source revision, has canonical
    `GO_CONTROLLED_COHORT`, decision `READY_FOR_OWNER_CONTROLLED_PILOT`,
-   no blockers and no claimed activation by the decision CLI.
+   no blockers and no claimed activation by the decision CLI. The current
+   decision CLI scorecard must record a recognized measured Day 8 profile,
+   its freeze hash, the original Day 8 development and Day 9 first-run
+   artifact hashes, and the final runtime readbacks artifact hash. A legacy
+   READY summary is insufficient. The successful access receipt records the
+   exact SHA-256 of the decision bytes that were read; the operator must
+   compare this against the separately authenticated decision and evidence.
 3. An independently owner-controlled, private (0600), non-symlink JSON file
    supplies **5–10 distinct signed member credentials**; they map to
    **exactly** the configured backend cohort accounts (no extras and no

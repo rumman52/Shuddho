@@ -1706,6 +1706,7 @@ def summarize_sli_evidence(value: dict) -> dict:
 def bind_sli_provenance(
     value: dict, *, rollout: dict, definition: dict, receipt: dict,
     rollout_sha256: str, definition_sha256: str, source_receipt_sha256: str,
+    candidate_manifest: dict | None = None, candidate_manifest_sha256: str | None = None,
 ) -> dict:
     """Link observed counts to the reviewed definition and original receipt bytes.
 
@@ -1719,10 +1720,37 @@ def bind_sli_provenance(
     release = rollout.get("release_id")
     if not isinstance(release, str) or not release.strip():
         raise ValueError("SLI rollout release_id is required")
+    candidate_fields = {}
+    version = 1
+    if candidate_manifest is not None or candidate_manifest_sha256 is not None:
+        from scripts.ruke_pilot_eval import canonical_sha256, validate_candidate_identity
+
+        # Read only the sanitized runtime envelope, not D's protected corpus
+        # or its custody manifest. The original candidate must be reviewed.
+        if (not isinstance(candidate_manifest, dict)
+                or set(candidate_manifest) != {"schema_version", "release_id",
+                    "candidate_revision", "candidate_model", "rollout_manifest_sha256",
+                    "candidate_identity"}
+                or type(candidate_manifest.get("schema_version")) is not int
+                or candidate_manifest["schema_version"] != 2
+                or candidate_manifest["release_id"] != release
+                or candidate_manifest["candidate_revision"] != value["revision"]
+                or candidate_manifest["rollout_manifest_sha256"] != rollout_sha256
+                or not _day8_digest(candidate_manifest_sha256)):
+            raise ValueError("SLI candidate manifest must bind the exact release and rollout")
+        identity = validate_candidate_identity(candidate_manifest)
+        capabilities = rollout.get("capabilities")
+        if (not isinstance(capabilities, dict)
+                or any(type(flag) is not bool for flag in capabilities.values())
+                or capabilities != identity["runtime_capabilities"]):
+            raise ValueError("SLI rollout capabilities differ from the frozen candidate")
+        version = 2
+        candidate_fields = {"candidate_manifest_sha256": candidate_manifest_sha256}
     for artifact in (definition, receipt):
         if (not isinstance(artifact, dict)
                 or type(artifact.get("schema_version")) is not int
-                or artifact["schema_version"] != 1
+                or artifact["schema_version"] != version
+                or any(artifact.get(k) != v for k, v in candidate_fields.items())
                 or artifact.get("release_id") != release
                 or artifact.get("revision") != value["revision"]
                 or artifact.get("rollout_manifest_sha256") != rollout_sha256):
@@ -1731,7 +1759,7 @@ def bind_sli_provenance(
         "collection_boundary_ref", "monitoring_ref", "alerts_ref",
         "rollback_owner_ref", "owner_c_review_ref",
     )
-    base = {"schema_version", "release_id", "revision", "rollout_manifest_sha256"}
+    base = {"schema_version", "release_id", "revision", "rollout_manifest_sha256", *candidate_fields}
     if (set(definition) != base | {"approved_at", "route_deadlines_ms", *definition_refs}
             or any(not isinstance(definition[k], str) or not definition[k].strip()
                    for k in definition_refs)):
@@ -1772,6 +1800,9 @@ def bind_sli_provenance(
         "rollout_manifest_sha256": rollout_sha256,
         "definition_sha256": definition_sha256,
         "source_receipt_sha256": source_receipt_sha256,
+        "candidate_identity_status": "MATCHED_FROZEN_CANDIDATE" if version == 2 else "UNVERIFIED",
+        **({**candidate_fields, "candidate_identity_sha256": canonical_sha256(identity)}
+           if version == 2 else {}),
     }
 
 
@@ -1789,15 +1820,16 @@ def main() -> int:
     parser.add_argument("--sli-rollout", type=Path)
     parser.add_argument("--sli-definition", type=Path)
     parser.add_argument("--sli-source-receipt", type=Path)
+    parser.add_argument("--sli-candidate-manifest", type=Path)
     args = parser.parse_args()
     provenance_paths = (args.sli_rollout, args.sli_definition, args.sli_source_receipt)
-    if args.sli_input or args.sli_report or any(provenance_paths):
+    if args.sli_input or args.sli_report or any(provenance_paths) or args.sli_candidate_manifest:
         if not args.sli_input or not args.sli_report or any((
             args.day8_baseline, args.day8_candidate, args.day8_report,
             args.json_output, args.prom_output,
         )):
             parser.error("SLI mode requires both SLI paths and cannot be combined with other exports")
-        if any(provenance_paths) and not all(provenance_paths):
+        if (any(provenance_paths) or args.sli_candidate_manifest) and not all(provenance_paths):
             parser.error("SLI provenance requires rollout, definition and source receipt together")
         from scripts.ruke_pilot_eval import _read_evidence_bytes, strict_json_loads
         try:
@@ -1816,10 +1848,14 @@ def main() -> int:
                 rollout, rollout_digest = read_snapshot(args.sli_rollout)
                 definition, definition_digest = read_snapshot(args.sli_definition)
                 receipt, receipt_digest = read_snapshot(args.sli_source_receipt)
+                candidate, candidate_digest = (
+                    read_snapshot(args.sli_candidate_manifest) if args.sli_candidate_manifest else (None, None)
+                )
                 report["provenance"] = bind_sli_provenance(
                     counts, rollout=rollout, definition=definition, receipt=receipt,
                     rollout_sha256=rollout_digest, definition_sha256=definition_digest,
                     source_receipt_sha256=receipt_digest,
+                    candidate_manifest=candidate, candidate_manifest_sha256=candidate_digest,
                 )
         except (ValueError, OSError, OverflowError):
             parser.error("Invalid SLI evidence; verify the bounded aggregate input schema and window")

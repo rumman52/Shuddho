@@ -19,3 +19,25 @@
 ## External blocking controls
 - [V-01 #484](https://github.com/rumman52/Shuddho/issues/484) remains OPEN: only an authorized GitHub owner/admin can configure and **negatively test** a non-bypassable `main` protection/ruleset requiring final-head `ci-merge-gate` and independent review. Do not merge draft PR #521 until final-head checks, independent human review and native enforcement have been demonstrated.
 - [Staging prerequisites #291](https://github.com/rumman52/Shuddho/issues/291) remain separate and blocked. Production qualification/activation is not claimed.
+
+## Follow-up: bind historical evidence to the exact protected-target PR
+
+The historical inspector also requires a positive integer PR number, target
+`main`, and the existing repository CI workflow path. A matching head
+revision, head branch and repositories alone do not identify a single PR.
+Require either the canonical CI title for that precise PR number or a
+matching native GitHub `pull_requests` association with the same PR number,
+head SHA, head/base refs and repository IDs. If both forms are supplied,
+they must corroborate; a nonempty native association list that does not
+contain the exact PR is rejected. This allows historical runs with an older
+workflow title to remain diagnosable if their exact native association is
+available; incomplete historical provenance is evidence-unavailable rather
+than proof of a clean merge.
+
+The CLI also verifies the returned PR/workflow-run IDs against its exact
+read-only selectors before reading their jobs and review evidence. The
+report describes which PR binding was checked. Matching provenance still
+does not prove effective native protection, historical reviewer permissions,
+or live release authorization. Keep independently authenticated operator
+evidence, positive and negative controls separate; never perform a
+prohibited merge to test the policy.
