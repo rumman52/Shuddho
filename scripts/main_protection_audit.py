@@ -255,16 +255,34 @@ def inspect_repository(
     items = _get_json(root + "/rulesets?includes_parents=true&per_page=100", token)
     if not isinstance(items, list) or len(items) >= 100:
         raise GovernanceAuditError("ruleset listing invalid or possibly truncated")
-    details = []
+    # Validate the whole inventory before selecting active branch policies.
+    # Duplicate IDs or unclassified entries are not a consistent readback.
+    ids: set[int] = set()
+    active = []
     for item in items:
         if not isinstance(item, dict):
-            raise GovernanceAuditError("malformed ruleset listing")
-        if item.get("target") != "branch" or item.get("enforcement") != "active":
-            continue
+            raise GovernanceAuditError("malformed ruleset inventory")
         rid = item.get("id")
-        if type(rid) is not int or rid < 1:
-            raise GovernanceAuditError("invalid active ruleset identifier")
-        details.append(_get_json(root + f"/rulesets/{rid}", audit_token))
+        if type(rid) is not int or rid < 1 or rid in ids:
+            raise GovernanceAuditError("invalid or duplicate ruleset inventory identifier")
+        ids.add(rid)
+        if (item.get("target") not in ("branch", "tag", "push")
+                or item.get("enforcement") not in ("active", "disabled", "evaluate")):
+            raise GovernanceAuditError("unclassified ruleset inventory entry")
+        if item["target"] == "branch" and item["enforcement"] == "active":
+            active.append(item)
+
+    details = []
+    for item in active:
+        rid = item["id"]
+        detail = _get_json(root + f"/rulesets/{rid}", audit_token)
+        if (not isinstance(detail, dict) or type(detail.get("id")) is not int
+                or detail["id"] != rid
+                or any(detail.get(key) != item[key] for key in ("target", "enforcement"))
+                or any(key in item and detail.get(key) != item[key]
+                       for key in ("source", "source_type"))):
+            raise GovernanceAuditError("ruleset detail does not match the inspected inventory")
+        details.append(detail)
     return audit_governance(branch, details, repository=repository, main_ci=main_ci)
 
 
