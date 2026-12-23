@@ -162,16 +162,21 @@ def validate_rollout(rollout: dict, *, max_cohort_users: int) -> list[str]:
                     failures.append(f"{item.capability}_dependency")
 
     providers_value = rollout.get("action_providers")
-    if providers_value is not None:
-        providers_valid = (
+    # Check each JSON element before using a set; malformed arrays/objects
+    # must become a manifest failure rather than crash the decision reader.
+    providers_shape_valid = (
+        providers_value is None
+        or (
             isinstance(providers_value, list)
-            and len(providers_value) == len(set(providers_value))
             and all(
                 isinstance(item, str) and item in ACTION_PROVIDERS
                 for item in providers_value
             )
+            and len(providers_value) == len(set(providers_value))
         )
-        if not providers_valid:
+    )
+    if providers_value is not None:
+        if not providers_shape_valid:
             failures.append("action_providers")
         else:
             actions_enabled = (
@@ -182,17 +187,6 @@ def validate_rollout(rollout: dict, *, max_cohort_users: int) -> list[str]:
                 failures.append("action_providers_without_actions")
             if actions_enabled and "google" not in providers_value:
                 failures.append("action_providers_google_required")
-    providers_shape_valid = (
-        providers_value is None
-        or (
-            isinstance(providers_value, list)
-            and len(providers_value) == len(set(providers_value))
-            and all(
-                isinstance(item, str) and item in ACTION_PROVIDERS
-                for item in providers_value
-            )
-        )
-    )
     if providers_shape_valid and isinstance(capabilities, dict):
         declared = declared_action_providers(rollout)
         for item in OPTIONAL_CAPABILITIES:
@@ -207,12 +201,12 @@ def validate_rollout(rollout: dict, *, max_cohort_users: int) -> list[str]:
     transaction_operations = rollout.get("transaction_operations", [])
     operations_valid = (
         isinstance(transaction_operations, list)
-        and len(transaction_operations) == len(set(transaction_operations))
         and all(
             isinstance(item, str)
             and item in registered_transaction_operations()
             for item in transaction_operations
         )
+        and len(transaction_operations) == len(set(transaction_operations))
     )
     if not operations_valid:
         failures.append("transaction_operations")
