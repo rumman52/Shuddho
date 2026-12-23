@@ -876,3 +876,65 @@ def test_prepare_then_verify_accepts_valid_current_receipt(tmp_path):
     assert evidence["status"] == "frozen"
     assert evidence["release"]["provider_policy_sha256"] == state["provider_policy_sha256"]
     assert evidence["release"]["rollout_manifest_sha256"] == state["rollout_manifest_sha256"]
+
+
+def _runtime_with_reviewed_skill(state, skills):
+    from services.coworker.runtime_identity import WORKER_IDENTITY_KEYS
+    observed = runtime(state)
+    observed["reviewed_skills"] = skills
+    identity = {k: v for k, v in observed.items() if k not in {
+        "runtime_identity_sha256", "worker_fleet_ready", "blocked_worker_count",
+        "worker_inventory", "worker_inventory_sha256",
+    }}
+    observed["runtime_identity_sha256"] = freeze.canonical_sha256(identity)
+    observed["worker_inventory"] = [{k: observed[k] for k in WORKER_IDENTITY_KEYS}]
+    observed["worker_inventory_sha256"] = freeze.canonical_sha256(observed["worker_inventory"])
+    return observed
+
+
+def _selected_reviewed_skill():
+    from services.coworker.reviewed_skill_registry import REVIEWED_RESEARCH_TASK_WORKFLOW_VERSION
+    return {
+        "state": "selected", "publication_version": "research_reviewed_v1",
+        "publication_sha256": "c" * 64, "review_sha256": "d" * 64,
+        "source_revision": "e" * 40,
+        "task_workflow_version": REVIEWED_RESEARCH_TASK_WORKFLOW_VERSION,
+        "generation": 1,
+    }
+
+
+@pytest.mark.parametrize("case", [
+    "missing_research", "unknown_skill", "missing_field", "unselected_with_generation",
+    "boolean_generation", "invalid_publication_digest", "unknown_workflow",
+])
+def test_v3_freeze_requires_complete_typed_reviewed_skill_readback(tmp_path, case):
+    state = prepared(tmp_path)
+    skills = runtime(state)["reviewed_skills"]
+    if case == "missing_research":
+        skills = {}
+    elif case == "unknown_skill":
+        skills["unreviewed"] = {"state": "unselected"}
+    elif case == "missing_field":
+        del skills["research"]["publication_sha256"]
+    elif case == "unselected_with_generation":
+        skills["research"]["generation"] = 1
+    else:
+        skills["research"] = _selected_reviewed_skill()
+        if case == "boolean_generation":
+            skills["research"]["generation"] = True
+        elif case == "invalid_publication_digest":
+            skills["research"]["publication_sha256"] = "invalid"
+        elif case == "unknown_workflow":
+            skills["research"]["task_workflow_version"] = "unknown"
+    observed = _runtime_with_reviewed_skill(state, skills)
+    with pytest.raises(freeze.StagingReleaseFreezeError, match="reviewed_skills"):
+        freeze.verify_runtime(state, observed)
+
+
+def test_v3_freeze_preserves_valid_inactive_selected_skill_evidence(tmp_path):
+    state = prepared(tmp_path)
+    skills = {"research": _selected_reviewed_skill()}
+    observed = _runtime_with_reviewed_skill(state, skills)
+    result = freeze.verify_runtime(state, observed)
+    assert result["reviewed_skills_sha256"] == freeze.canonical_sha256(skills)
+    assert result["capabilities"]["reviewed_research"] is False

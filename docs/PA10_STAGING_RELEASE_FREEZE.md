@@ -122,3 +122,14 @@ through the module invocation above and run
 Its current cases reject legacy v2 responses, build/schema/model/queue drift,
 missing or mismatched workers, and altered capability fields. Synthetic
 tests are not an authenticated hosted freeze or a pilot GO.
+
+The v3 verifier additionally requires the full registry projection returned
+by the authenticated API: exactly the reviewed research skill record, with
+explicit null publication/review/source/workflow/generation fields for an
+unselected skill, or a selected publication version, SHA-256 review and
+publication references, full source revision, supported workflow version and
+positive integer selection generation. Matching self-reported API and worker
+digests cannot make a missing, partial, unknown or malformed registry record
+qualify. An inactive but selected historical publication remains observable;
+the PA-10 rollout's reviewed-research capability stays disabled. This is a
+typed readback check, not authentication of a live registry review.
