@@ -251,3 +251,46 @@ def test_capacity_propagates_dynamic_rollout_identity():
         now=datetime(2026, 9, 22, 8, 45, tzinfo=timezone.utc),
     )
     assert value["rollout_manifest_sha256"] == "b" * 64
+
+
+@pytest.mark.parametrize("kind,generated_at", [
+    ("simulated", "2026-09-22T07:59:00+00:00"),
+    ("live_provider", "2026-09-22T08:05:00+00:00"),
+])
+def test_dynamic_capacity_requires_load_window_after_activation_epoch(kind, generated_at):
+    dynamic_plan = plan()
+    dynamic_plan["final_stage"] = "cohort-40"
+    dynamic_progression = {
+        "decision": "ELIGIBLE_FOR_REQUALIFICATION",
+        "release_id": "coworker-cohort-001",
+        "current_stage": "cohort-40",
+        "next_stage": None,
+        "stage_max_users": 40,
+        "epoch_start": "2026-09-22T08:00:00+00:00",
+        "reasons": [],
+    }
+    simulated, live = report("simulated"), report("live_provider")
+    (simulated if kind == "simulated" else live)["generated_at"] = generated_at
+    with pytest.raises(CapacityQualificationError, match="activation epoch"):
+        qualify(
+            capacity_plan=dynamic_plan,
+            progression=dynamic_progression,
+            simulated=simulated,
+            live=live,
+            operator_status=status(),
+            now=datetime(2026, 9, 22, 8, 45, tzinfo=timezone.utc),
+        )
+
+
+def test_capacity_gate_rejects_future_post_load_health():
+    operator = status()
+    operator["generated_at"] = "2026-09-22T08:46:00+00:00"
+    with pytest.raises(CapacityQualificationError, match="future"):
+        qualify(
+            capacity_plan=plan(),
+            progression=progression(),
+            simulated=report("simulated"),
+            live=report("live_provider"),
+            operator_status=operator,
+            now=datetime(2026, 9, 22, 8, 45, tzinfo=timezone.utc),
+        )
