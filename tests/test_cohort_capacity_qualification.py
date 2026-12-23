@@ -396,3 +396,41 @@ def test_capacity_cli_retains_negative_qualification_report(tmp_path, monkeypatc
     result = json.loads(output.read_text(encoding="utf-8"))
     assert result["decision"] == "CAPACITY_NOT_QUALIFIED"
     assert any(row["metric"] == "offered_concurrency" for row in result["failures"])
+
+
+@pytest.mark.parametrize("kind", ["simulated", "live_provider"])
+@pytest.mark.parametrize("field", ["accounts", "offered_concurrency", "submit_p99_ms", "completion_p99_ms"])
+def test_capacity_rejects_impossible_measurements_at_both_entrypoints(tmp_path, kind, field):
+    import json
+    from scripts.cohort_capacity_qualification import load_report
+
+    malformed = report(kind)
+    if field in ("accounts", "offered_concurrency"):
+        malformed[field] = malformed["submitted"] + 1
+        reason = f"{field}.*submitted"
+    else:
+        prefix = field.split("_")[0]
+        malformed[field] = malformed[f"{prefix}_p95_ms"] - 1
+        reason = f"{prefix}_p99_ms.*{prefix}_p95_ms"
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(malformed), encoding="utf-8")
+    with pytest.raises(CapacityQualificationError, match=reason):
+        load_report(path, kind, plan()["release_id"])
+    with pytest.raises(CapacityQualificationError, match=reason):
+        qualify(capacity_plan=plan(), progression=progression(),
+                simulated=malformed if kind == "simulated" else report("simulated"),
+                live=malformed if kind == "live_provider" else report("live_provider"),
+                operator_status=status(), now=datetime(2026, 9, 22, 8, 45, tzinfo=timezone.utc))
+
+
+def test_capacity_allows_equal_percentiles_and_concurrency_equal_to_submitted():
+    simulated, live = report("simulated"), report("live_provider")
+    for value in (simulated, live):
+        value["offered_concurrency"] = value["submitted"]
+        value["accounts"] = value["submitted"]
+        value["submit_p99_ms"] = value["submit_p95_ms"]
+        value["completion_p99_ms"] = value["completion_p95_ms"]
+    result = qualify(capacity_plan=plan(), progression=progression(), simulated=simulated,
+                     live=live, operator_status=status(),
+                     now=datetime(2026, 9, 22, 8, 45, tzinfo=timezone.utc))
+    assert result["decision"] == "ELIGIBLE_FOR_CAPACITY_REVIEW"
