@@ -148,6 +148,14 @@ uv run python scripts/cohort_capacity_qualification.py \
 ```
 
 A successful output means only that the measured evidence is eligible for human capacity review. New operational runs bind the exact rollout-manifest SHA-256 into the qualification so later scale review cannot reuse capacity evidence across a changed rollout.
+The capacity CLI parses, validates and hashes the same bounded, stable
+snapshot of each of its six input files. Duplicate or ambiguous JSON and
+symlinked/non-regular evidence are rejected by the shared evidence reader.
+Use a new output pathname inside the protected evidence directory for every
+run: the report is created atomically with private permissions and never
+overwrites a prior report nor an input. Negative qualification reports are
+retained too. Hashes attest the bytes used by the gate, not that an operator
+actually ran the load or independently authenticated the receipts.
 
 It is **not** authorization to:
 - exceed 25 users;

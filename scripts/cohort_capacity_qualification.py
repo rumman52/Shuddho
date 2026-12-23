@@ -7,7 +7,9 @@ import math
 from datetime import datetime, timezone
 from pathlib import Path
 
-from scripts.cohort_release_gate import load_rollout
+from scripts.cohort_release_gate import load_rollout_with_sha
+from scripts.ruke_pilot_eval import _read_json_and_sha256
+from scripts.staging_release_evidence import StagingReleaseEvidenceError, write_private_json
 
 REPORT_KEYS = {
     "schema_version",
@@ -86,16 +88,22 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def load_json(path: Path, label: str) -> dict:
+def load_json_with_sha(path: Path, label: str) -> tuple[dict, str]:
+    # Bind the parsed value and its digest to the same bounded regular-file
+    # snapshot, using the shared strict qualification evidence reader.
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value, digest = _read_json_and_sha256(path)
     except (OSError, ValueError) as error:
         raise CapacityQualificationError(
             f"Could not read {label}: {type(error).__name__}"
         ) from None
     if not isinstance(value, dict):
         raise CapacityQualificationError(f"{label} must contain a JSON object.")
-    return value
+    return value, digest
+
+
+def load_json(path: Path, label: str) -> dict:
+    return load_json_with_sha(path, label)[0]
 
 
 def non_negative_number(value, label: str) -> float:
@@ -117,8 +125,8 @@ def ratio(value, label: str) -> float:
     return number
 
 
-def load_plan(path: Path) -> dict:
-    value = load_json(path, "capacity plan")
+def load_plan_with_sha(path: Path) -> tuple[dict, str]:
+    value, digest = load_json_with_sha(path, "capacity plan")
     if set(value) != PLAN_KEYS:
         raise CapacityQualificationError("Capacity plan must contain the exact documented top-level keys.")
     if not isinstance(value["release_id"], str) or not value["release_id"].strip():
@@ -164,11 +172,15 @@ def load_plan(path: Path) -> dict:
     ):
         non_negative_number(live[key], f"live_provider.{key}")
     ratio(live["max_provider_failure_rate"], "live_provider.max_provider_failure_rate")
-    return value
+    return value, digest
 
 
-def load_report(path: Path, kind: str, release_id: str) -> dict:
-    value = load_json(path, f"{kind} capacity report")
+def load_plan(path: Path) -> dict:
+    return load_plan_with_sha(path)[0]
+
+
+def load_report_with_sha(path: Path, kind: str, release_id: str) -> tuple[dict, str]:
+    value, digest = load_json_with_sha(path, f"{kind} capacity report")
     if set(value) != REPORT_KEYS:
         raise CapacityQualificationError(f"{kind} capacity report has an unexpected schema.")
     if value["schema_version"] != 1:
@@ -204,7 +216,11 @@ def load_report(path: Path, kind: str, release_id: str) -> dict:
         raise CapacityQualificationError(
             f"{kind} provider_failed cannot exceed provider_samples."
         )
-    return value
+    return value, digest
+
+
+def load_report(path: Path, kind: str, release_id: str) -> dict:
+    return load_report_with_sha(path, kind, release_id)[0]
 
 
 def success_rate(report: dict) -> float:
@@ -484,14 +500,13 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
-        capacity_plan = load_plan(args.plan)
-        rollout = load_rollout(args.rollout)
+        capacity_plan, plan_sha256 = load_plan_with_sha(args.plan)
+        rollout, rollout_sha256 = load_rollout_with_sha(args.rollout)
         if rollout.get("release_id") != capacity_plan["release_id"]:
             raise CapacityQualificationError(
                 "Rollout manifest release_id does not match the capacity plan."
             )
-        rollout_sha256 = sha256_file(args.rollout)
-        progression = load_json(args.progression, "canary progression")
+        progression, progression_sha256 = load_json_with_sha(args.progression, "canary progression")
         progression_rollout = progression.get("rollout_manifest_sha256")
         if (
             progression_rollout is not None
@@ -500,9 +515,13 @@ def main() -> None:
             raise CapacityQualificationError(
                 "Progression evidence does not bind the current rollout manifest."
             )
-        simulated = load_report(args.simulated_report, "simulated", capacity_plan["release_id"])
-        live = load_report(args.live_report, "live_provider", capacity_plan["release_id"])
-        status = load_json(args.operator_status, "operator status")
+        simulated, simulated_sha256 = load_report_with_sha(
+            args.simulated_report, "simulated", capacity_plan["release_id"],
+        )
+        live, live_sha256 = load_report_with_sha(
+            args.live_report, "live_provider", capacity_plan["release_id"],
+        )
+        status, status_sha256 = load_json_with_sha(args.operator_status, "operator status")
         result = qualify(
             capacity_plan=capacity_plan,
             progression=progression,
@@ -512,14 +531,14 @@ def main() -> None:
         )
         result["rollout_manifest_sha256"] = rollout_sha256
         result["artifact_sha256"] = {
-            "capacity_plan": sha256_file(args.plan),
+            "capacity_plan": plan_sha256,
             "rollout_manifest": rollout_sha256,
-            "progression": sha256_file(args.progression),
-            "simulated_report": sha256_file(args.simulated_report),
-            "live_report": sha256_file(args.live_report),
-            "operator_status": sha256_file(args.operator_status),
+            "progression": progression_sha256,
+            "simulated_report": simulated_sha256,
+            "live_report": live_sha256,
+            "operator_status": status_sha256,
         }
-        args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        write_private_json(args.output, result)
         print(json.dumps({
             "written": str(args.output),
             "decision": result["decision"],
@@ -527,7 +546,7 @@ def main() -> None:
         }, indent=2))
         if result["decision"] != "ELIGIBLE_FOR_CAPACITY_REVIEW":
             raise SystemExit("Capacity qualification failed.")
-    except (CapacityQualificationError, OSError, ValueError) as error:
+    except (CapacityQualificationError, StagingReleaseEvidenceError, OSError, ValueError) as error:
         print(json.dumps({"status": "failed", "error": str(error)}, indent=2))
         raise SystemExit(1) from None
 
