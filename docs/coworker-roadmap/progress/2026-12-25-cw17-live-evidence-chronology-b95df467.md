@@ -1,0 +1,7 @@
+# CW-17 canonical live-evaluation chronology
+
+- Rukh-05 B.3 requires genuine dated model and curated quality reports. The standalone canonical cohort gate previously accepted measurements with generation dates in the future and could raise an uncaught UTC-conversion overflow instead of a NO-GO. The final owner signoff chronology is a separate condition; these canonical validators must be safe on their own.
+- Base `b95df4677e349a395b3c528f7785767cf2094d21`, branch `work/rukh05-live-evidence-chronology`. The base advanced cleanly from `38d6bed4ba93f9ae77d4e2cf0dce61af727ae9e6` before the broader verification run.
+- Reuse the shared live-evaluation validator to parse an aware generation instant, reject dates that cannot be represented in UTC or lie in the future, and translate those failures through the existing model and quality evidence errors. Valid equivalent timezone offsets retain the same UTC instant. No thresholds, raw evaluation evidence, provider policies or release activation semantics weakened.
+- TDD: eight expected RED cases before code (future instants, offset equivalents and UTC under/overflow), two historical-offset positive cases retained; 10 focused passed. All synthetic; no provider calls, deployment, production or staging changes.
+- Repository verification: 1,879 tests passed with zero failures/errors/skips across the frozen selected 16-module suite; all 16 mandatory module checks passed. No hosted or release-qualified result.
