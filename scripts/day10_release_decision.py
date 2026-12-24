@@ -43,7 +43,7 @@ DIGEST = re.compile(r"^[0-9a-f]{64}$")
 # A PR/job/another repository link is not a reference to the exact CI run.
 # Allow the same repository's case-insensitive name and explicit run attempts.
 CI_RUN_URL = re.compile(
-    r"https://github\.com/(?i:rumman52/shuddho)/actions/runs/[1-9][0-9]*"
+    r"https://github\.com/(?i:rumman52/shuddho)/actions/runs/([1-9][0-9]*)"
     r"(?:/attempts/[1-9][0-9]*)?/?"
 )
 CELLS = {(workflow, language) for workflow in ("research_brief", "project_report_email") for language in ("bn", "en")}
@@ -931,11 +931,77 @@ def final_runtime_matches_frozen_day9(
         return False
 
 
+def reviewed_editor_readback_ok(
+    first: object, final: object, api: object, rollout: dict,
+    release: str, revision: str, rollout_hash: str,
+) -> bool:
+    """Bind the final editor deployment and correlated proxy to the candidate.
+
+    The manifest and runtime projection are from existing read-only endpoints.
+    The separate deployment/image references are independently reviewed
+    metadata, not inferred from a public source revision or health response.
+    """
+    if not all(isinstance(row, dict) for row in (first, final, api)):
+        return False
+    editor = final.get("editor_readback")
+    fields = {
+        "release_id", "source_revision", "rollout_manifest_sha256", "status",
+        "verified_at", "evidence_ref", "schema_version", "frontend_origin",
+        "backend_path", "deployment_reference", "backend_deployment_reference",
+        "api_build_digest", "manifest", "proxy_runtime",
+    }
+    if (not proof_ok(editor, release, revision, rollout_hash)
+            or set(editor) != fields
+            or type(editor["schema_version"]) is not int or editor["schema_version"] != 1
+            or editor["frontend_origin"] != "https://rukhai.vercel.app"
+            or editor["backend_path"] != "/backend"
+            or not nonempty_text(editor["deployment_reference"])
+            or not nonempty_text(editor["backend_deployment_reference"])
+            or not editor["evidence_ref"].startswith("sha256:")
+            or not DIGEST.fullmatch(editor["evidence_ref"][7:])
+            or editor["evidence_ref"] == final.get("evidence_ref")
+            or not isinstance(editor["api_build_digest"], str)
+            or not BUILD_DIGEST.fullmatch(editor["api_build_digest"])
+            or editor["api_build_digest"] != api.get("build_digest")):
+        return False
+    original_at = timestamp(first.get("generated_at"))
+    observed_at = timestamp(editor["verified_at"])
+    final_at = timestamp(final.get("verified_at"))
+    if None in (original_at, observed_at, final_at) or not original_at < observed_at <= final_at:
+        return False
+    manifest = editor["manifest"]
+    capabilities = rollout.get("capabilities")
+    providers = rollout.get("action_providers", [])
+    if (not isinstance(manifest, dict) or set(manifest) != {
+            "schema_version", "app", "source_revision", "coworker_enabled", "microsoft_actions_enabled"}
+            or type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1
+            or manifest["app"] != "shuddho-web-editor"
+            or manifest["source_revision"] != revision
+            or not isinstance(capabilities, dict) or type(capabilities.get("coworker")) is not bool
+            or manifest["coworker_enabled"] is not capabilities["coworker"]
+            or not isinstance(providers, list)
+            or manifest["microsoft_actions_enabled"] is not ("microsoft" in providers)):
+        return False
+    # Compare the exact existing v2 runtime projection, not the external
+    # deployment image digest. Canonical JSON requires typed equality.
+    runtime_keys = (
+        "schema_version", "source_revision", "environment", "capabilities",
+        "canonical_only_capabilities", "reviewed_skills", "action_providers", "cohort",
+    )
+    try:
+        return canonical_sha256(editor["proxy_runtime"]) == canonical_sha256({
+            key: api[key] for key in runtime_keys
+        })
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def separate_pilot_authorization_ok(
     approval: object, rollback: object, ci: object, golden: object,
     release: str, revision: str, digest: str, cohort_limit: object, *,
     rollout: dict, final_readbacks: object,
     cancellation: object, paused_schedule: object, owner_isolation: object,
+    schema: object, worker: object, model: object, quality: object,
     capacity: object = None, sli_evidence: object = None,
 ) -> bool:
     """Check two distinct, dated *claimed* owner decisions, never signer authenticity.
@@ -972,13 +1038,19 @@ def separate_pilot_authorization_ok(
         return False
 
     # Both owner decisions must follow CI, the final golden/readback, and
-    # every required operated proof. Compare UTC instants, not text.
+    # every required operated proof, including the exact schema and worker
+    # receipts. The two live eval collectors emit generated_at (not a
+    # reviewer-created verified_at). Compare original UTC instants, not text.
     release_proofs = (ci, golden, rollback, final_readbacks,
-                      cancellation, paused_schedule, owner_isolation)
+                      cancellation, paused_schedule, owner_isolation, schema, worker)
     timestamps = [
         timestamp(row.get("verified_at")) if isinstance(row, dict) else None
         for row in release_proofs
     ]
+    timestamps.extend(
+        timestamp(row.get("generated_at")) if isinstance(row, dict) else None
+        for row in (model, quality)
+    )
     outer_stamp = timestamp(approval.get("verified_at"))
     if outer_stamp is None or any(stamp is None for stamp in timestamps):
         return False
@@ -1293,10 +1365,22 @@ def reviewed_sli_ok(
     if not isinstance(routes, dict) or not routes or not isinstance(deadlines, dict) or set(routes) != set(deadlines):
         return False
     def complete(row, gap_key="missing_collection_intervals"):
-        return (isinstance(row, dict) and row.get("counts_reconciled") is True
-                and row.get("coverage_complete") is True
-                and type(row.get("unknown")) is int and row["unknown"] == 0
-                and type(row.get(gap_key)) is int and row[gap_key] == 0)
+        if (not isinstance(row, dict) or row.get("counts_reconciled") is not True
+                or row.get("coverage_complete") is not True
+                or type(row.get("unknown")) is not int or row["unknown"] != 0
+                or type(row.get(gap_key)) is not int or row[gap_key] != 0):
+            return False
+        # Coverage may be complete for an empty or entirely excluded window,
+        # but it has no measurable SLI. Require actual eligible observations
+        # and the same numerator/denominator used by the source report.
+        if (any(type(row.get(key)) is not int or row[key] < 0
+                for key in ("eligible_good", "eligible_bad", "eligible"))
+                or row["eligible"] == 0
+                or row["eligible"] != row["eligible_good"] + row["eligible_bad"]
+                or type(row.get("ratio")) not in (int, float)):
+            return False
+        from scripts.core_agent_observability import ratio
+        return row["ratio"] == ratio(row["eligible_good"], row["eligible"])
     return (all(complete(row) for row in routes.values())
             and complete(availability.get("pooled"), "route_missing_interval_count_sum")
             and complete(report.get("admitted_run_completion"))
@@ -1367,6 +1451,11 @@ def native_release_governance_ok(ci: object, revision: str) -> bool:
     if not isinstance(controls, list) or len(controls) != len(expected):
         return False
     seen_kinds, seen_heads, seen_refs = set(), set(), set()
+    # An Actions run retains its original commit across retry attempts and
+    # canonical URL aliases. A claimed run cannot certify contradictory heads.
+    ci_url = ci.get("workflow_run_url")
+    main_run = CI_RUN_URL.fullmatch(ci_url) if isinstance(ci_url, str) else None
+    run_heads = {main_run.group(1): revision} if main_run else {}
     for row in controls:
         if not isinstance(row, dict) or set(row) != fields:
             return False
@@ -1395,6 +1484,9 @@ def native_release_governance_ok(ci: object, revision: str) -> bool:
                 or row["current_head_reviewed"] != (kind != "review_blocked")
                 or row["conversations_resolved"] != (kind != "thread_blocked")
                 or row["merge_state"] != ("eligible" if kind == "eligible" else "blocked")):
+            return False
+        run_id = CI_RUN_URL.fullmatch(row["workflow_run_url"]).group(1)
+        if run_heads.setdefault(run_id, head) != head:
             return False
         seen_kinds.add(kind)
         seen_heads.add((row["pr_number"], head))
@@ -1488,6 +1580,10 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         first_run, final_readbacks, api, worker, schema, model, artifacts.get("quality"),
         capabilities, release, revision, rollout_hash,
     ))
+    editor_qualified = reviewed_editor_readback_ok(
+        first_run, final_readbacks, api, rollout, release, revision, rollout_hash,
+    )
+    need("final_editor_matches_frozen_candidate", editor_qualified)
     need("preserved_day9_first_run", first_run_matches_holdout(
         first_run, artifacts.get("holdout"), release, revision, rollout_hash,
     ))
@@ -1543,6 +1639,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         cancellation=artifacts.get("cancellation"),
         paused_schedule=artifacts.get("paused_schedule"),
         owner_isolation=artifacts.get("owner_isolation"),
+        schema=schema, worker=worker, model=model, quality=artifacts.get("quality"),
         capacity=capacity if capacity_qualified else None,
         sli_evidence=sli if sli_qualified else None,
     )
@@ -1557,6 +1654,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         "reviewed_skills_sha256": canonical_sha256(reviewed_skills) if skill_readback_ok else None,
         "scorecard": {
             "native_governance_sha256": canonical_sha256(ci["native_governance"]) if native_governance_qualified else None,
+            "editor_readback_sha256": canonical_sha256(final_readbacks["editor_readback"]) if editor_qualified else None,
             "sli_observations": sli["report"] if sli_qualified else None,
             "pre_pilot_capacity": ({
                 "decision": capacity["decision"], "generated_at": capacity["generated_at"],

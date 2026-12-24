@@ -695,21 +695,161 @@ def qualify_frozen_pilot(
 
 
 
+def derive_report(value: dict, *, now: datetime | None = None) -> dict:
+    """Reduce private, original load measurements to the existing report schema.
+
+    This does not operate load, authenticate source receipts, or qualify a
+    candidate. Missing measurements stay unknown; never infer a successful
+    submission, completion, provider response, or zero cost.
+    """
+    if (not isinstance(value, dict)
+            or set(value) != {"schema_version", "release_id", "kind", "window_start", "window_end", "tasks"}
+            or type(value["schema_version"]) is not int or value["schema_version"] != 1
+            or not isinstance(value["release_id"], str) or not value["release_id"].strip()
+            or value["kind"] not in ("simulated", "live_provider")
+            or not isinstance(value["tasks"], list) or not value["tasks"]):
+        raise CapacityQualificationError("Unexpected original capacity measurement schema.")
+
+    def stamp(raw, label):
+        if not isinstance(raw, str):
+            raise CapacityQualificationError(f"{label} must be a timezone-aware timestamp.")
+        return parse_time(raw, label)
+
+    def digest(raw):
+        return isinstance(raw, str) and len(raw) == 64 and all(c in "0123456789abcdef" for c in raw)
+
+    def integer(raw):
+        return type(raw) is int and raw >= 0
+
+    def elapsed_ms(left, right):
+        return (right - left).total_seconds() * 1000
+
+    def percentile(samples, percent):
+        if not samples or any(value is None for value in samples):
+            return None
+        ordered = sorted(samples)
+        return ordered[(len(ordered) * percent + 99) // 100 - 1]
+
+    start, end = stamp(value["window_start"], "window_start"), stamp(value["window_end"], "window_end")
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    duration = int((end - start).total_seconds())
+    if not start < end <= now or duration < 1:
+        raise CapacityQualificationError("Capacity measurement window must be ordered, at least one second, and not future-dated.")
+    task_keys = {"task_sha256", "account_sha256", "offered_at", "submit_finished_at", "terminal_at",
+                 "outcome", "max_queue_age_ms", "provider_attempts"}
+    attempt_keys = {"attempt_sha256", "state", "latency_ms", "charged_tokens"}
+    seen_tasks, accounts, seen_attempts = set(), set(), set()
+    outcomes = dict.fromkeys(("completed", "failed", "rejected", "cancelled", "pending", "unknown"), 0)
+    terminal_states = {"completed", "failed", "rejected", "cancelled"}
+    edges, submit_times, completion_times, queue_ages, provider_times = [], [], [], [], []
+    provider_failed = total_tokens = 0
+
+    for row in value["tasks"]:
+        if (not isinstance(row, dict) or set(row) != task_keys
+                or not digest(row["task_sha256"]) or row["task_sha256"] in seen_tasks
+                or not digest(row["account_sha256"]) or not isinstance(row["outcome"], str)
+                or row["outcome"] not in outcomes or not isinstance(row["provider_attempts"], list)):
+            raise CapacityQualificationError("Invalid or duplicate original task measurement.")
+        seen_tasks.add(row["task_sha256"])
+        accounts.add(row["account_sha256"])
+        outcome = row["outcome"]
+        offered = stamp(row["offered_at"], "offered_at")
+        submitted = stamp(row["submit_finished_at"], "submit_finished_at") if row["submit_finished_at"] is not None else None
+        terminal = stamp(row["terminal_at"], "terminal_at") if row["terminal_at"] is not None else None
+        if (not start <= offered < end
+                or (submitted is not None and not offered <= submitted <= end)
+                or (outcome in terminal_states) != (terminal is not None)
+                or (terminal is not None and (submitted is None or not offered < terminal <= end or submitted > terminal))
+                or (outcome == "pending" and submitted is None)):
+            raise CapacityQualificationError("Task measurement has invalid window or chronology.")
+        if outcome == "rejected" and (terminal != submitted or row["max_queue_age_ms"] is not None or row["provider_attempts"]):
+            raise CapacityQualificationError("Rejected submission cannot have admitted-work or provider evidence.")
+        effective_end = terminal or end
+        edges.extend(((offered, 1), (effective_end, -1)))
+        outcomes[outcome] += 1
+        submit_times.append(elapsed_ms(offered, submitted) if submitted is not None else None)
+        if outcome == "completed":
+            completion_times.append(elapsed_ms(offered, terminal))
+        age = row["max_queue_age_ms"]
+        if outcome != "rejected":
+            if age is not None and (not integer(age) or age > elapsed_ms(offered, effective_end)):
+                raise CapacityQualificationError("Queue age must be a nonnegative measured value within the attempt.")
+            queue_ages.append(age)
+
+        if value["kind"] == "simulated" and row["provider_attempts"]:
+            raise CapacityQualificationError("Simulated load must not claim live-provider measurements.")
+        for attempt in row["provider_attempts"]:
+            if (not isinstance(attempt, dict) or set(attempt) != attempt_keys
+                    or not digest(attempt["attempt_sha256"]) or attempt["attempt_sha256"] in seen_attempts
+                    or attempt["state"] not in ("completed", "failed", "unknown", "reserved")
+                    or not integer(attempt["charged_tokens"])):
+                raise CapacityQualificationError("Invalid or duplicate provider attempt measurement.")
+            seen_attempts.add(attempt["attempt_sha256"])
+            latency = attempt["latency_ms"]
+            if latency is not None and (not integer(latency) or latency > elapsed_ms(offered, effective_end)
+                                         or attempt["state"] == "reserved"):
+                raise CapacityQualificationError("Provider latency must be a measured duration within the attempt.")
+            total_tokens += attempt["charged_tokens"]
+            if attempt["state"] != "reserved":
+                provider_times.append(latency)
+                provider_failed += attempt["state"] in ("failed", "unknown")
+
+    # Half-open offered-work intervals. End events sort before start events
+    # at equal times, so back-to-back attempts do not invent concurrency.
+    active = peak = 0
+    for _, delta in sorted(edges):
+        active += delta
+        peak = max(peak, active)
+    report = {
+        "schema_version": 1, "release_id": value["release_id"], "kind": value["kind"],
+        # Use the observation end rather than reducer execution time; an old
+        # measurement cannot become fresh just by regenerating its report.
+        "generated_at": end.isoformat(), "duration_seconds": duration,
+        "accounts": len(accounts), "offered_concurrency": peak, "submitted": len(seen_tasks),
+        "completed": outcomes["completed"], "failed": outcomes["failed"], "rejected": outcomes["rejected"],
+        "submit_p95_ms": percentile(submit_times, 95), "submit_p99_ms": percentile(submit_times, 99),
+        "completion_p95_ms": percentile(completion_times, 95), "completion_p99_ms": percentile(completion_times, 99),
+        "max_queue_age_seconds": (max(queue_ages) / 1000
+                                  if queue_ages and all(age is not None for age in queue_ages) else None),
+        "provider_samples": len(provider_times), "provider_failed": provider_failed,
+        "provider_p95_latency_ms": percentile(provider_times, 95), "total_tokens": total_tokens,
+    }
+    validate_report_consistency(report, value["kind"])
+    return report
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Qualify measured Shuddho Coworker capacity before pilot admission or after the final cohort stage."
     )
-    parser.add_argument("--plan", type=Path, required=True)
-    parser.add_argument("--rollout", type=Path, required=True)
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--rollout", type=Path)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--progression", type=Path)
     mode.add_argument("--pilot-binding", type=Path)
+    mode.add_argument("--measurements", type=Path, help="derive a report from private original load measurements")
     parser.add_argument("--pilot-manifest", type=Path)
-    parser.add_argument("--simulated-report", type=Path, required=True)
-    parser.add_argument("--live-report", type=Path, required=True)
-    parser.add_argument("--operator-status", type=Path, required=True)
+    parser.add_argument("--simulated-report", type=Path)
+    parser.add_argument("--live-report", type=Path)
+    parser.add_argument("--operator-status", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    qualification_inputs = (args.plan, args.rollout, args.simulated_report, args.live_report, args.operator_status)
+    if args.measurements is not None:
+        if any(qualification_inputs) or args.pilot_manifest is not None:
+            parser.error("--measurements requires only --output, not qualification inputs")
+        try:
+            measurements, source_sha = load_json_with_sha(args.measurements, "original load measurements")
+            report = derive_report(measurements)
+            write_private_json(args.output, report)
+            print(json.dumps({"status": "REPORT_ONLY", "measurement_sha256": source_sha,
+                              "report_sha256": sha256_file(args.output)}, indent=2))
+        except (CapacityQualificationError, StagingReleaseEvidenceError, OSError, ValueError, OverflowError) as error:
+            print(json.dumps({"status": "failed", "error": str(error)}, indent=2))
+            raise SystemExit(1) from None
+        return
+    if not all(qualification_inputs):
+        parser.error("qualification requires --plan, --rollout, --simulated-report, --live-report and --operator-status")
     if (args.pilot_binding is None) != (args.pilot_manifest is None):
         parser.error("--pilot-binding and --pilot-manifest must be supplied together")
 
