@@ -406,6 +406,13 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
         identity[f"{role}_readback_sha256"] = digest
     first.update(candidate_revision=REV, candidate_model="model-r", generated_at=RESTORED,
                  candidate_identity=identity, candidate_readbacks=readbacks)
+    artifacts["golden"].update(
+        attempt_started_at=(day10.timestamp(RESTORED) + timedelta(seconds=10)).isoformat(),
+        attempt_finished_at=(day10.timestamp(RESTORED) + timedelta(seconds=20)).isoformat(),
+        manifest_sha256=first["manifest_sha256"],
+        candidate_identity_sha256=day10.canonical_sha256(identity),
+        provider_id=identity["provider_id"],
+    )
     artifacts["final_runtime_readbacks"] = {
         **proof(), "evidence_ref": "sha256:" + "8" * 64,
         "readbacks": deepcopy(readbacks),
@@ -2561,3 +2568,58 @@ def test_day10_owner_signoffs_must_follow_sli_review(monkeypatch):
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "STAGING_ONLY"
     assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]
+
+
+@pytest.mark.parametrize("mutation", [
+    "missing-start", "missing-finish", "stale-execution", "same-time-as-report",
+    "reverse-time", "zero-duration", "verification-before-finish",
+    "future-finish", "naive-time", "missing-manifest", "wrong-manifest",
+    "missing-runtime", "wrong-runtime", "wrong-provider",
+])
+def test_final_golden_requires_original_execution_and_frozen_identity(monkeypatch, mutation):
+    rollout, artifacts = evidence()
+    golden = artifacts["golden"]
+    first = artifacts["day9_first_run"]
+    at = day10.timestamp(first["generated_at"])
+    if mutation == "missing-start":
+        golden.pop("attempt_started_at")
+    elif mutation == "missing-finish":
+        golden.pop("attempt_finished_at")
+    elif mutation == "stale-execution":
+        golden["attempt_started_at"] = (at - timedelta(seconds=1)).isoformat()
+        golden["attempt_finished_at"] = at.isoformat()
+    elif mutation == "same-time-as-report":
+        golden["attempt_started_at"] = at.astimezone(timezone(timedelta(hours=6))).isoformat()
+    elif mutation == "reverse-time":
+        golden["attempt_finished_at"] = (at + timedelta(seconds=5)).isoformat()
+    elif mutation == "zero-duration":
+        golden["attempt_finished_at"] = golden["attempt_started_at"]
+    elif mutation == "verification-before-finish":
+        golden["verified_at"] = (at + timedelta(seconds=15)).isoformat()
+    elif mutation == "future-finish":
+        golden["attempt_finished_at"] = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    elif mutation == "naive-time":
+        golden["attempt_started_at"] = (at + timedelta(seconds=10)).replace(tzinfo=None).isoformat()
+    elif mutation == "missing-manifest":
+        golden.pop("manifest_sha256")
+    elif mutation == "wrong-manifest":
+        golden["manifest_sha256"] = "a" * 64
+    elif mutation == "missing-runtime":
+        golden.pop("candidate_identity_sha256")
+    elif mutation == "wrong-runtime":
+        golden["candidate_identity_sha256"] = "c" * 64
+    elif mutation == "wrong-provider":
+        golden["provider_id"] = "different-provider"
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "separate_final_rerun" in result["blockers"]
+
+
+def test_final_golden_execution_cutoff_compares_instants_across_timezones(monkeypatch):
+    rollout, artifacts = evidence()
+    golden = artifacts["golden"]
+    for key in ("attempt_started_at", "attempt_finished_at", "verified_at"):
+        golden[key] = day10.timestamp(golden[key]).astimezone(timezone(timedelta(hours=6))).isoformat()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert result["pilot_activated"] is False
