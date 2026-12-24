@@ -1224,7 +1224,7 @@ def recompute_sli_evidence(
 ) -> tuple[dict | None, str | None]:
     """Reproduce the existing report from original, digest-bound private inputs."""
     paths = (args.sli_report, args.sli_input, args.sli_definition,
-             args.sli_source_receipt, args.sli_candidate_manifest)
+             args.sli_source_receipt, args.sli_candidate_manifest, args.sli_ingress_source)
     if not any(path is not None for path in paths):
         return None, None
     if not all(path is not None for path in paths):
@@ -1237,12 +1237,14 @@ def recompute_sli_evidence(
         definition, definition_digest = read_json_with_sha(args.sli_definition)
         receipt, receipt_digest = read_json_with_sha(args.sli_source_receipt)
         candidate, candidate_digest = read_json_with_sha(args.sli_candidate_manifest)
+        ingress, ingress_digest = read_json_with_sha(args.sli_ingress_source)
         report = summarize_sli_evidence(counts)
         report["provenance"] = bind_sli_provenance(
             counts, rollout=rollout, definition=definition, receipt=receipt,
             rollout_sha256=rollout_digest, definition_sha256=definition_digest,
             source_receipt_sha256=receipt_digest, candidate_manifest=candidate,
             candidate_manifest_sha256=candidate_digest,
+            request_observations=ingress, request_observations_sha256=ingress_digest,
         )
         report["input_sha256"] = input_digest
         if canonical_sha256(report) != canonical_sha256(original):
@@ -1270,6 +1272,8 @@ def reviewed_sli_ok(
     if (not isinstance(provenance, dict) or provenance.get("status") != "MATCHED_REVIEWED_RECEIPTS"
             or provenance.get("candidate_identity_status") != "MATCHED_FROZEN_CANDIDATE"
             or provenance.get("release_id") != release
+            or not isinstance(provenance.get("request_observations_sha256"), str)
+            or not DIGEST.fullmatch(provenance["request_observations_sha256"])
             or provenance.get("rollout_manifest_sha256") != rollout_hash
             or provenance.get("definition_sha256") != report["definition_sha256"]
             or provenance.get("source_receipt_sha256") != report["source_evidence_sha256"]
@@ -1555,6 +1559,8 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         "scorecard": {
             "native_governance_sha256": canonical_sha256(ci["native_governance"]) if native_governance_qualified else None,
             "sli_observations": sli["report"] if sli_qualified else None,
+            "sli_request_observations_sha256": (
+                sli["report"]["provenance"]["request_observations_sha256"] if sli_qualified else None),
             "pre_pilot_capacity": ({
                 "decision": capacity["decision"], "generated_at": capacity["generated_at"],
                 "required_test_concurrency": capacity["required_test_concurrency"],
@@ -1593,7 +1599,8 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("pilot_capacity", "capacity_plan", "capacity_manifest", "capacity_binding",
                  "capacity_simulated_report", "capacity_live_report", "capacity_operator_status"):
         parser.add_argument("--" + name.replace("_", "-"), type=Path)
-    for name in ("sli_report", "sli_input", "sli_definition", "sli_source_receipt", "sli_candidate_manifest"):
+    for name in ("sli_report", "sli_input", "sli_definition", "sli_source_receipt", "sli_candidate_manifest",
+                 "sli_ingress_source"):
         parser.add_argument("--" + name.replace("_", "-"), type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)

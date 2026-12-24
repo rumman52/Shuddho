@@ -2308,7 +2308,7 @@ def test_day8_private_report_retains_unknown_rerun_measurements_without_raw_valu
     assert row["cost_microusd"] == rerun["cost_microusd"]
 
 
-def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None, with_candidate=False):
+def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None, with_candidate=False, with_ingress=False):
     """Synthetic sanitized aggregates and reviewer receipts only."""
     value = _scheduled_inventory_fixture() if with_candidate else _sli_fixture()
     if change == "legacy-schedule":
@@ -2380,6 +2380,19 @@ def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None, with_candidate=Fals
     elif change == "owner":
         definition["rollback_owner_ref"] = ""
     value["definition_sha256"] = write("definition", definition)
+    if with_ingress:
+        from scripts.core_agent_observability import reconcile_request_observations
+        ingress, _ = _ingress_measurements()
+        ingress.update(
+            release_id=rollout["release_id"], revision=value["revision"],
+            rollout_manifest_sha256=rollout_hash, definition_sha256=value["definition_sha256"],
+            window_start=value["window_start"], window_end=value["window_end"],
+            observed_through=value["window_end"],
+        )
+        reduced = reconcile_request_observations(ingress, definition, definition_sha256=value["definition_sha256"])
+        value["request_availability"] = reduced["request_availability"]
+        paths["ingress-source"] = tmp_path / "ingress-source.json"
+        ingress_hash = write("ingress-source", ingress)
     aggregate = {k: v for k, v in value.items() if k != "source_evidence_sha256"}
     aggregate_hash = hashlib.sha256(json.dumps(
         aggregate, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
@@ -2398,6 +2411,8 @@ def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None, with_candidate=Fals
         "verified_at": "2026-10-01T00:01:00Z",
         "independently_verified": True,
     }
+    if with_ingress:
+        receipt["request_observations_sha256"] = ingress_hash
     if with_candidate:
         receipt.update(schema_version=2, candidate_manifest_sha256=candidate_hash)
         if change == "candidate-receipt":
@@ -2419,6 +2434,38 @@ def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None, with_candidate=Fals
         args.extend(["--sli-" + key, str(path)])
     monkeypatch.setattr("sys.argv", args)
     return paths
+
+
+@pytest.mark.parametrize("variant", ["valid", "raw-bytes", "aggregate-mismatch", "late-cutoff", "wrong-window"])
+def test_sli_export_reconciles_original_ingress_with_reviewed_counts(tmp_path, monkeypatch, variant):
+    paths = _bound_sli_inputs(tmp_path, monkeypatch, with_candidate=True, with_ingress=True)
+    source = paths["ingress-source"]
+    if variant == "raw-bytes":
+        source.write_text(json.dumps(json.loads(source.read_text()), indent=2))
+    elif variant != "valid":
+        ingress = json.loads(source.read_text())
+        if variant == "aggregate-mismatch":
+            ingress["observed"][0]["outcome"] = "failed"
+        elif variant == "late-cutoff":
+            ingress["observed_through"] = "2026-10-01T00:02:00Z"
+        else:
+            ingress["window_end"] = "2026-09-30T00:00:00Z"
+        source.write_text(json.dumps(ingress))
+        receipt = json.loads(paths["source-receipt"].read_text())
+        receipt["request_observations_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+        paths["source-receipt"].write_text(json.dumps(receipt))
+        counts = json.loads(paths["input"].read_text())
+        counts["source_evidence_sha256"] = hashlib.sha256(paths["source-receipt"].read_bytes()).hexdigest()
+        paths["input"].write_text(json.dumps(counts))
+    if variant == "valid":
+        assert main() == 0
+        result = json.loads(paths["report"].read_text())
+        assert result["provenance"]["request_observations_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+        assert "expected" not in result["provenance"]
+    else:
+        with pytest.raises(SystemExit):
+            main()
+        assert not paths["report"].exists()
 
 
 def test_sli_matches_independently_reviewed_route_scope_and_receipts(tmp_path, monkeypatch):

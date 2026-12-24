@@ -96,6 +96,9 @@ def _require_release_decision_snapshot(
                                      "final_runtime_readbacks_artifact_sha256",
                                      "sli_report_artifact_sha256"))):
         raise PilotVerificationFailure("Day 10 measured release scorecard is absent or invalid.")
+    ingress_digest = scorecard.get("sli_request_observations_sha256")
+    if not isinstance(ingress_digest, str) or not DIGEST.fullmatch(ingress_digest):
+        raise PilotVerificationFailure("Day 10 original ingress scorecard is absent or invalid.")
     return rollout, digest, claim, skill_digest, decision_digest
 
 
