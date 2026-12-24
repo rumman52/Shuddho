@@ -21,7 +21,7 @@ if __package__ in {None, ""}:
 from scripts.cohort_release_gate import evaluate_release  # noqa: E402
 from scripts.release_contract import pilot_canonical_only_capabilities_disabled  # noqa: E402
 from scripts.ruke_pilot_eval import (  # noqa: E402
-    BUILD_DIGEST, OPERATED, REQUIRED_DAY9_CI, RUBRIC, canonical_sha256, operated_trace_ok,
+    BUILD_DIGEST, OPERATED, REQUIRED_DAY9_CI, RUBRIC, canonical_sha256, operated_trace_ok, operated_candidate_readback_ok,
     comparison_evidence_recorded, attempt_within_time_limit,
     validate_candidate_readbacks,
     _read_json_and_sha256 as read_bounded_json_with_sha,
@@ -404,7 +404,7 @@ def operated_proof_ok(kind: str, value: object, release: str, revision: str, dig
 def recovery_ok(
     value: object, release: str, revision: str, digest: str, *,
     manifest_sha256: str | None = None, run_started_at: str | None = None,
-    report_generated_at: str | None = None,
+    report_generated_at: str | None = None, candidate_manifest: dict | None = None,
 ) -> bool:
     """Verify precisely the recovery receipt shape emitted by the Day 9 evaluator.
 
@@ -459,7 +459,9 @@ def recovery_ok(
                 or (frozen_start is not None
                     and timestamp(row["observed_at"]) < frozen_start)
                 or (report_at is not None and timestamp(row["verified_at"]) > report_at)
-                or not operated_trace_ok(row, boundaries)):
+                or not operated_trace_ok(row, boundaries)
+                or (candidate_manifest is not None
+                    and not operated_candidate_readback_ok(row, candidate_manifest))):
             return False
         refs.add(evidence_ref)
     return not remaining
@@ -527,8 +529,8 @@ def separate_final_rerun_ok(
     return golden["run_id"] != batch_id and golden["run_id"] not in run_ids
 
 
-def _comparison_roles_ok(comparison: dict, holdout: dict) -> bool:
-    """Recheck comparator identities against the original D custody role claims."""
+def _comparison_roles_ok(comparison: dict, holdout: dict, report_at: datetime) -> bool:
+    """Recheck comparator identities and original report chronology."""
     custody = holdout.get("custody_receipt")
     if not isinstance(custody, dict):
         return False
@@ -549,12 +551,14 @@ def _comparison_roles_ok(comparison: dict, holdout: dict) -> bool:
             return False
         for vote in judgments:
             identity = reviewer_identity(vote.get("reviewer_id")) if isinstance(vote, dict) else None
-            if identity is None or identity in excluded:
+            reviewed_at = timestamp(vote.get("reviewed_at")) if isinstance(vote, dict) else None
+            if identity is None or identity in excluded or reviewed_at is None or reviewed_at > report_at:
                 return False
         adjudication = case.get("adjudication")
         if adjudication is not None:
             identity = reviewer_identity(adjudication.get("adjudicator_id")) if isinstance(adjudication, dict) else None
-            if identity is None or identity in excluded:
+            adjudicated_at = timestamp(adjudication.get("adjudicated_at")) if isinstance(adjudication, dict) else None
+            if identity is None or identity in excluded or adjudicated_at is None or adjudicated_at > report_at:
                 return False
     return True
 
@@ -604,7 +608,8 @@ def day9_original_evidence_gate_ok(first_run: object, holdout: object) -> bool:
         if not isinstance(case_receipts, list) or len(case_receipts) != 40:
             return False
         packet_prepared_at = timestamp(comparison.get("packet_prepared_at"))
-        if packet_prepared_at is None:
+        report_at = timestamp(first_run.get("generated_at"))
+        if packet_prepared_at is None or report_at is None or packet_prepared_at > report_at:
             return False
         for receipt_row in case_receipts:
             attempt_finished_at = timestamp(receipt_row.get("attempt_finished_at")) if isinstance(receipt_row, dict) else None
@@ -638,7 +643,7 @@ def day9_original_evidence_gate_ok(first_run: object, holdout: object) -> bool:
         and (
             not isinstance(comparison, dict)
             or comparison.get("complete") is not True
-            or _comparison_roles_ok(comparison, holdout)
+            or _comparison_roles_ok(comparison, holdout, report_at)
         )
     )
 
@@ -1610,6 +1615,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
             manifest_sha256=first_run.get("manifest_sha256", ""),
             run_started_at=first_run["run_started_at"],
             report_generated_at=first_run.get("generated_at", ""),
+            candidate_manifest=first_run,
         )
     )
     need("twenty_operated_recovery_scenarios", recovery_qualified)

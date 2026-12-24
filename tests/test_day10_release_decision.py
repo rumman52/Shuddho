@@ -431,6 +431,8 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
             "proxy_runtime": deepcopy({k: v for k, v in api.items() if k != "build_digest"}),
         },
     }
+    for scenario in recovery["scenarios"]:
+        scenario["candidate_readbacks"] = deepcopy(readbacks)
     # Day 9 embeds the same original recovery object in its first-run report
     # and exports a separate Day 10 recovery file.
     artifacts["day9_first_run"]["day10_recovery"] = deepcopy(recovery)
@@ -452,6 +454,37 @@ def decision(monkeypatch, rollout=None, artifacts=None):
         rollout, artifacts = evidence()
     monkeypatch.setattr(day10, "evaluate_release", lambda *a, **k: {"decision": "GO_CONTROLLED_COHORT"})
     return day10.decide(rollout, HASH, revision=REV, artifacts=artifacts)
+
+
+@pytest.mark.parametrize("mutation", [
+    "missing", "worker-build", "api-provider", "schema", "capability-alias",
+    "registry", "invalid-digest",
+])
+def test_final_recovery_requires_each_original_candidate_readback(monkeypatch, mutation):
+    rollout, artifacts = evidence()
+    row = artifacts["recovery"]["scenarios"][10]
+    reads = row["candidate_readbacks"]
+    if mutation == "missing":
+        row.pop("candidate_readbacks")
+    elif mutation == "worker-build":
+        reads["worker"]["build_digest"] = "sha256:" + "9" * 64
+    elif mutation == "api-provider":
+        reads["api"]["provider_id"] = "gemma"
+    elif mutation == "schema":
+        reads["schema"]["migration_revision"] = "0070"
+    elif mutation == "capability-alias":
+        reads["worker"]["runtime_capabilities"]["coworker"] = 1
+    elif mutation == "registry":
+        reads["api"]["reviewed_skills_sha256"] = "9" * 64
+    else:
+        reads["worker"]["readback_sha256"] = "9" * 64
+    # Make the two editable receipt copies agree; frozen identity still rules.
+    artifacts["day9_first_run"]["day10_recovery"] = deepcopy(artifacts["recovery"])
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "twenty_operated_recovery_scenarios" in result["blockers"]
+    assert result["scorecard"]["recovery_passed"] is None
+    assert result["pilot_activated"] is False
 
 
 @pytest.mark.parametrize("variant", [
@@ -1878,8 +1911,9 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     frozen = {"corpus_sha256": "b" * 64, "source_set_sha256": "c" * 64,
               "time_limit_seconds": 60, "candidate_product_version": "synthetic",
               "release_id": RELEASE, "rollout_manifest_sha256": HASH}
+    competitor_start = (datetime.fromisoformat(STARTED) - timedelta(seconds=90)).isoformat()
     competitor = {"product": "synthetic", "product_version": "test", "model": "test",
-                  "run_started_at": STARTED, "source_set_sha256": "c" * 64,
+                  "run_started_at": competitor_start, "source_set_sha256": "c" * 64,
                   "time_limit_seconds": 60, "release_id": RELEASE,
                   "rollout_manifest_sha256": HASH, "manifest_sha256": first["manifest_sha256"]}
     key = b"m" * 32
@@ -1893,8 +1927,8 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     competitor_outputs = [
         {"case_id": case["case_id"], "output": {"answer": "competitor-" + case["case_id"]},
          "manifest_sha256": first["manifest_sha256"],
-         "attempt_status": "succeeded", "attempt_started_at": STARTED,
-         "attempt_finished_at": (datetime.fromisoformat(STARTED) + timedelta(seconds=60)).isoformat()}
+         "attempt_status": "succeeded", "attempt_started_at": competitor_start,
+         "attempt_finished_at": (datetime.fromisoformat(competitor_start) + timedelta(seconds=60)).isoformat()}
         for case in cases
     ]
     def output_digest(value):
@@ -1911,7 +1945,7 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
         competitor_outputs_sha256=competitor_file_sha256,
     )
     if "packet_prepared_at" in packet_receipt:
-        packet_receipt["packet_prepared_at"] = NOW
+        packet_receipt["packet_prepared_at"] = STARTED
     packet_sha256 = packet_receipt["packet_sha256"]
     packet_receipt_sha256 = hashlib.sha256((
         json.dumps(packet_receipt, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
@@ -1930,7 +1964,7 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
             for reviewer in ("D1", "D2"):
                 votes.append({"case_id": cid, "position": order, "reviewer_id": reviewer,
                               "preference": preference, "evidence_note": "Synthetic comparative rationale",
-                              "reviewed_at": datetime.now(timezone.utc).isoformat(),
+                              "reviewed_at": STOPPED,
                               "rubric": {side: {"scores": dict.fromkeys(RUBRIC, 2),
                                                 "source_supported": True} for side in ("A", "B")},
                               "packet_sha256": packet_sha256,
@@ -2017,7 +2051,7 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
         "packet_sha256": contested["packet_sha256"],
         "response_a_sha256": contested["response_a_sha256"],
         "response_b_sha256": contested["response_b_sha256"],
-        "adjudicated_at": datetime.now(timezone.utc).isoformat(),
+        "adjudicated_at": RESTORED,
     }
     first["comparison"] = compare(
         cases, frozen, competitor, contested_votes, [adjudication], blinding_key=key,
@@ -2029,6 +2063,19 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     )
     assert decision(monkeypatch, rollout, artifacts)["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     original_contested_comparison = deepcopy(first["comparison"])
+    # Both an original blinded vote and a contested-case resolution must
+    # exist when the immutable first-run report is generated.
+    late_review = deepcopy(original_comparison)
+    late_review["case_results"][0]["judgments"][0]["reviewed_at"] = NOW
+    late_adjudication = deepcopy(original_contested_comparison)
+    late_adjudication["case_results"][0]["adjudication"]["adjudicated_at"] = NOW
+    late_results = []
+    for late in (late_review, late_adjudication):
+        first["comparison"] = late
+        late_results.append(decision(monkeypatch, rollout, artifacts)["blockers"])
+    first["comparison"] = original_contested_comparison
+    assert all("day9_original_evidence_gate" in blockers for blockers in late_results), late_results
+
     early_adjudication = deepcopy(original_contested_comparison)
     early_adjudication["case_results"][0]["adjudication"]["adjudicated_at"] = max(
         vote["reviewed_at"] for vote in early_adjudication["case_results"][0]["judgments"]
