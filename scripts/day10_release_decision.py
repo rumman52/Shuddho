@@ -1231,6 +1231,7 @@ def pilot_capacity_ok(
     if (not isinstance(hashes, dict) or set(hashes) != {
             "capacity_plan", "rollout_manifest", "candidate_manifest", "simulated_report",
             "live_report", "operator_status", "pilot_binding",
+            "simulated_measurements", "live_measurements",
         }
             or any(not isinstance(h, str) or not DIGEST.fullmatch(h) for h in hashes.values())
             or hashes["rollout_manifest"] != rollout_hash
@@ -1254,12 +1255,13 @@ def recompute_pilot_capacity(
     """
     paths = (args.pilot_capacity, args.capacity_plan, args.capacity_manifest,
              args.capacity_binding, args.capacity_simulated_report,
-             args.capacity_live_report, args.capacity_operator_status)
+             args.capacity_live_report, args.capacity_operator_status,
+             args.capacity_simulated_measurements, args.capacity_live_measurements)
     if not all(path is not None for path in paths):
         return None, None
     from scripts.cohort_capacity_qualification import (
         CapacityQualificationError, load_json_with_sha, load_plan_with_sha,
-        load_report_with_sha, qualify_frozen_pilot, require_fresh,
+        load_report_with_sha, qualify_frozen_pilot, reconcile_measurements, require_fresh,
     )
     original, report_digest = read_json_with_sha(args.pilot_capacity)
     assessed_at = timestamp(original.get("generated_at"))
@@ -1281,6 +1283,10 @@ def recompute_pilot_capacity(
             "capacity_plan": plan_digest, "rollout_manifest": rollout_digest,
             "candidate_manifest": manifest_digest, "simulated_report": sim_digest,
             "live_report": live_digest, "operator_status": status_digest,
+            "simulated_measurements": reconcile_measurements(
+                args.capacity_simulated_measurements, simulated, now=assessed_at),
+            "live_measurements": reconcile_measurements(
+                args.capacity_live_measurements, live, now=assessed_at),
         }
         result = qualify_frozen_pilot(
             capacity_plan=plan, rollout=rollout, manifest=manifest, binding=binding,
@@ -1664,6 +1670,10 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
                 "required_test_concurrency": capacity["required_test_concurrency"],
                 "summary": capacity["summary"],
             } if capacity_qualified else None),
+            "capacity_simulated_measurements_sha256": (
+                capacity["artifact_sha256"]["simulated_measurements"] if capacity_qualified else None),
+            "capacity_live_measurements_sha256": (
+                capacity["artifact_sha256"]["live_measurements"] if capacity_qualified else None),
             "day8_selected_profile": day8["selected_profile"] if day8_qualified else None,
             "day8_freeze_sha256": day8["freeze_sha256"] if day8_qualified else None,
             "day9_first_run_scores": first_run.get("scores") if isinstance(first_run, dict) else None,
@@ -1695,7 +1705,8 @@ def main(argv: list[str] | None = None) -> int:
                  "staging", "quality", "model", "artifact_quality", "approval"):
         parser.add_argument("--" + name.replace("_", "-"), type=Path)
     for name in ("pilot_capacity", "capacity_plan", "capacity_manifest", "capacity_binding",
-                 "capacity_simulated_report", "capacity_live_report", "capacity_operator_status"):
+                 "capacity_simulated_report", "capacity_live_report", "capacity_operator_status",
+                 "capacity_simulated_measurements", "capacity_live_measurements"):
         parser.add_argument("--" + name.replace("_", "-"), type=Path)
     for name in ("sli_report", "sli_input", "sli_definition", "sli_source_receipt", "sli_candidate_manifest"):
         parser.add_argument("--" + name.replace("_", "-"), type=Path)
