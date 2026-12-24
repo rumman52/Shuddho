@@ -540,3 +540,31 @@ def test_documented_direct_offline_command_remains_provider_free(tmp_path, scrip
     result = json.loads(output.read_text(encoding="utf-8"))
     assert result["mode"] == "offline"
     assert result["gate_decision"] == "PASS"
+
+
+@pytest.mark.parametrize("kind", ["quality", "model"])
+@pytest.mark.parametrize("stamp", [
+    "2999-01-01T00:00:00Z",
+    "2999-01-01T06:00:00+06:00",
+    "0001-01-01T00:00:00+14:00",
+    "9999-12-31T23:59:59-14:00",
+])
+def test_canonical_release_rejects_impossible_live_evaluation_generation_time(kind, stamp):
+    value = quality_evidence() if kind == "quality" else model_evidence(mode="live-runtime-v3")
+    value["generated_at"] = stamp
+    validator = validate_quality_report if kind == "quality" else validate_model_report
+    error = QualityEvidenceError if kind == "quality" else ModelEvidenceError
+    with pytest.raises(error):
+        validator(value)
+    result = evaluate_release(evidence(), rollout(), **{kind + "_evidence": value},
+                              rollout_sha256="b" * 64)
+    assert result["decision"] == "NO-GO"
+    assert kind in result["staging"]["missing"]
+
+
+@pytest.mark.parametrize("kind", ["quality", "model"])
+def test_live_evaluation_accepts_equivalent_historical_timezone_offset(kind):
+    value = quality_evidence() if kind == "quality" else model_evidence(mode="live-runtime-v3")
+    value["generated_at"] = "2026-09-24T18:00:00+06:00"
+    validator = validate_quality_report if kind == "quality" else validate_model_report
+    assert validator(value).isoformat() == "2026-09-24T12:00:00+00:00"
