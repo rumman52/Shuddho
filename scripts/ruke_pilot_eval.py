@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -638,6 +638,8 @@ def candidate_ledger(cases: list[dict], outputs: list[dict], *,
                 raise EvidenceError("candidate run IDs must be present and unique: " + cid)
             run_ids.add(run_id)
         if attempt_status == "succeeded":
+            if manifest is not None and not attempt_within_time_limit(row, manifest.get("time_limit_seconds")):
+                raise EvidenceError("successful candidate attempt exceeded the frozen time limit: " + cid)
             if not isinstance(row.get("output"), dict):
                 raise EvidenceError("candidate output must be a draft object")
             try:
@@ -939,6 +941,18 @@ def timestamp_order_ok(observed_at: object, verified_at: object) -> bool:
     observed = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
     verified = datetime.fromisoformat(verified_at.replace("Z", "+00:00"))
     return verified.astimezone(timezone.utc) >= observed.astimezone(timezone.utc)
+
+def attempt_within_time_limit(row: dict, limit: object) -> bool:
+    """Compare exact UTC wall-clock duration, never a rounded telemetry estimate."""
+    if type(limit) is not int or not 1 <= limit <= 3600:
+        return False
+    start, finish = row.get("attempt_started_at"), row.get("attempt_finished_at")
+    if not timestamp_order_ok(start, finish):
+        return False
+    begin = datetime.fromisoformat(start.replace("Z", "+00:00")).astimezone(timezone.utc)
+    end = datetime.fromisoformat(finish.replace("Z", "+00:00")).astimezone(timezone.utc)
+    return end - begin <= timedelta(seconds=limit)
+
 
 def timestamp_strictly_after(earlier: object, later: object) -> bool:
     if not timestamp_order_ok(earlier, later):
@@ -1257,6 +1271,9 @@ def prepare_blind(cases: list[dict], manifest: dict, candidate: list[dict], comp
     for cid, row in candidate_rows.items():
         if row.get("manifest_sha256") != manifest_sha256:
             raise EvidenceError("candidate output is not bound to frozen manifest digest: " + cid)
+        if (row.get("attempt_status", "succeeded") != "succeeded"
+                or not attempt_within_time_limit(row, manifest.get("time_limit_seconds"))):
+            raise EvidenceError("blind candidate attempt must be successful within the frozen time limit: " + cid)
         output = row.get("output")
         if not isinstance(output, dict):
             raise EvidenceError("blind comparison requires an actual candidate response object: " + cid)

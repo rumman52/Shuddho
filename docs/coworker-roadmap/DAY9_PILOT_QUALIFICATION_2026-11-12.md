@@ -246,3 +246,22 @@ The report uses an exclusive create (`O_EXCL`), never clobbering a previous resu
 ## Day 9 status on source commit
 
 Implementation and local regressions can be reviewed in the Day 9 PR. **No independent held-out execution, real competitor contest, 20 live fault executions, staging restore, human adjudication or cohort activation is asserted here.** Capture each missing result as a blocker until D/C provide independently verified external evidence. Do not touch production flags or provider side effects as part of this source PR.
+
+### Candidate time budget is enforced from original attempt timestamps
+
+The Day 9 candidate ledger and blind-packet preparation now use the frozen
+`time_limit_seconds` as an exact inclusive ceiling on the UTC wall-clock
+duration from the original `attempt_started_at` to `attempt_finished_at`.
+A successful response even one microsecond beyond the ceiling is not a
+qualifying draft; a timezone offset cannot change the measured elapsed time.
+A missing/reversed start or finish, or a failure-status row carrying a draft,
+cannot enter the blind comparison. An authentic failed or timed-out attempt
+remains in the 40-case denominator even if shutdown/diagnostic handling ends
+after the ceiling. Do not relabel or overwrite a late response or fabricate a
+failure trace: preserve the original private evidence and report it as
+nonqualifying. Re-running a case cannot replace the first attempt.
+
+This is offline consistency checking, not proof that the observed timestamps
+are genuine. Independent D must authenticate the original time evidence.
+It does not establish the competitor's per-case observed time compliance or
+authenticate previous Day 10 report summaries; those remain distinct checks.
