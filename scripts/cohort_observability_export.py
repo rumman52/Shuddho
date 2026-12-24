@@ -92,12 +92,14 @@ def render_openmetrics(result: dict) -> str:
     add(sample("shuddho_coworker_cohort_model_failed_or_unknown", "Failed or unknown-outcome model/provider attempts in the current observation window.", provider["failed_or_unknown"]))
     add(sample("shuddho_coworker_cohort_model_failure_ratio", "Model/provider failed-or-unknown ratio in the current observation window.", provider["failure_rate"]))
     add(sample("shuddho_coworker_cohort_model_p95_latency_ms", "Observed p95 model/provider latency in milliseconds.", provider["p95_latency_ms"]))
-    add(sample("shuddho_coworker_cohort_model_window_tokens", "Conservatively accounted model tokens in the current observation window, including in-flight reservations.", provider["window_tokens"]))
+    add(sample("shuddho_coworker_cohort_model_window_tokens", "Conservative token allocation from the window start, including in-flight reservations and post-window writes.", provider["window_tokens"]))
     add(sample("shuddho_coworker_provider_active_leases", "Active shared provider-capacity leases across Coworker workers.", provider.get("active_leases")))
     add(sample("shuddho_coworker_provider_reserved_lease_tokens", "Tokens reserved by active shared provider-capacity leases.", provider.get("reserved_lease_tokens")))
     add(sample("shuddho_coworker_provider_oldest_lease_age_seconds", "Age in seconds of the oldest active provider-capacity lease.", provider.get("oldest_lease_age_seconds")))
     add(sample("shuddho_coworker_provider_daily_allocated_tokens", "Conservatively allocated provider tokens for the current UTC day across all workspaces.", provider.get("daily_allocated_tokens")))
-    add(sample("shuddho_coworker_cohort_model_reserved_attempts", "In-flight reserved model attempts in the current observation window.", provider["reserved_attempts"]))
+    add(sample("shuddho_coworker_cohort_model_reserved_attempts", "In-flight reserved model attempts from the window start, including post-window writes.", provider["reserved_attempts"]))
+    add(sample("shuddho_coworker_cohort_model_post_window_tokens", "Subset of conservative model token allocation from attempts at or after the observation end.", provider.get("post_window_tokens")))
+    add(sample("shuddho_coworker_cohort_model_post_window_reserved_attempts", "Subset of reserved attempts at or after the observation end.", provider.get("post_window_reserved_attempts")))
 
     dispatch = snapshot.get("dispatch", {})
     for kind, prefix in (("tasks", "task"), ("agents", "agent")):
