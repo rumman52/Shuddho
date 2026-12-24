@@ -22,7 +22,7 @@ from scripts.cohort_release_gate import evaluate_release  # noqa: E402
 from scripts.release_contract import pilot_canonical_only_capabilities_disabled  # noqa: E402
 from scripts.ruke_pilot_eval import (  # noqa: E402
     BUILD_DIGEST, OPERATED, REQUIRED_DAY9_CI, RUBRIC, canonical_sha256, operated_trace_ok,
-    comparison_evidence_recorded,
+    comparison_evidence_recorded, attempt_within_time_limit,
     validate_candidate_readbacks,
     _read_json_and_sha256 as read_bounded_json_with_sha,
     _read_evidence_bytes, strict_json_loads,
@@ -471,6 +471,13 @@ def golden_ok(value: object, release: str, revision: str, digest: str) -> bool:
             and isinstance(value.get("run_id"), str) and bool(value["run_id"].strip())
             and value["run_id"] == value["run_id"].strip()
             and len(value["run_id"]) <= 128
+            and ordered_times(value, "attempt_started_at", "attempt_finished_at", "verified_at",
+                              strict_after=frozenset({0}))
+            and isinstance(value.get("manifest_sha256"), str)
+            and DIGEST.fullmatch(value["manifest_sha256"]) is not None
+            and isinstance(value.get("candidate_identity_sha256"), str)
+            and DIGEST.fullmatch(value["candidate_identity_sha256"]) is not None
+            and nonempty_text(value.get("provider_id"))
             and type(value.get("turns")) is int and value["turns"] >= 2
             and value.get("cancellation_checked") is True
             and value.get("owner_isolation_checked") is True)
@@ -486,7 +493,22 @@ def separate_final_rerun_ok(
         return False
     report_at = timestamp(first_run.get("generated_at"))
     golden_at = timestamp(golden.get("verified_at"))
-    if report_at is None or golden_at is None or golden_at <= report_at:
+    # A receipt can be reviewed after Day 9 even if its execution would
+    # actually predate the original report. Require the source execution
+    # interval and exact frozen runtime claim, not just later verification.
+    started_at = timestamp(golden.get("attempt_started_at"))
+    identity = first_run.get("candidate_identity")
+    if (report_at is None or golden_at is None or golden_at <= report_at
+            or started_at is None or started_at <= report_at
+            or not isinstance(identity, dict)
+            or golden["manifest_sha256"] != first_run.get("manifest_sha256")
+            or golden["provider_id"] != identity.get("provider_id")
+            or golden.get("provider_model") != identity.get("model_id")):
+        return False
+    try:
+        if golden["candidate_identity_sha256"] != canonical_sha256(identity):
+            return False
+    except (TypeError, ValueError, OverflowError):
         return False
     batch_id = first_run.get("run_id")
     if (not isinstance(batch_id, str) or not batch_id.strip()
@@ -715,7 +737,16 @@ def first_run_matches_holdout(
     candidate_digest = first_run.get("candidate_outputs_sha256")
     identity = first_run.get("candidate_identity")
     skill_digest = identity.get("reviewed_skills_sha256") if isinstance(identity, dict) else None
-    if (not isinstance(skill_digest, str) or DIGEST.fullmatch(skill_digest) is None
+    limit = first_run.get("time_limit_seconds")
+    runtime_fields = ("provider_id", "model_id", "prompt_registry_sha256", "tool_registry_sha256",
+                      "context_budget_bytes", "reviewed_skills_sha256")
+    if (not isinstance(identity, dict)
+            or not all(nonempty_text(identity.get(key)) for key in ("provider_id", "model_id"))
+            or not all(isinstance(identity.get(key), str) and DIGEST.fullmatch(identity[key])
+                       for key in ("prompt_registry_sha256", "tool_registry_sha256"))
+            or type(identity.get("context_budget_bytes")) is not int or identity["context_budget_bytes"] < 1
+            or type(limit) is not int or not 1 <= limit <= 3600
+            or not isinstance(skill_digest, str) or DIGEST.fullmatch(skill_digest) is None
             or not isinstance(receipts, list) or len(receipts) != 40
             or not isinstance(candidate_digest, str) or not DIGEST.fullmatch(candidate_digest)):
         return False
@@ -728,12 +759,21 @@ def first_run_matches_holdout(
                 or receipt["case_id"] in receipts_by_id
                 or not bound(receipt, release, revision, rollout_hash)
                 or receipt.get("manifest_sha256") != manifest_sha
-                or receipt.get("reviewed_skills_sha256") != skill_digest
+                or any(type(receipt.get(field)) is not type(identity[field])
+                       or receipt[field] != identity[field] for field in runtime_fields)
+                or type(receipt.get("time_limit_seconds")) is not int
+                or receipt["time_limit_seconds"] != limit
                 or not first_attempt_identity_ok(receipt)
                 or receipt["run_id"] in run_ids):
             return False
         if (timestamp(receipt["attempt_started_at"]) < run_started_at
                 or timestamp(receipt["attempt_finished_at"]) > report_at):
+            return False
+        # The original evaluator enforces the successful-attempt ceiling.
+        # Recheck it when reading historical evidence, even if the score and
+        # holdout copies were changed consistently. A genuine failed/timeout
+        # row remains in the denominator even when cleanup ran beyond budget.
+        if receipt["attempt_status"] == "succeeded" and not attempt_within_time_limit(receipt, limit):
             return False
         receipts_by_id[receipt["case_id"]] = receipt
         run_ids.add(receipt["run_id"])
