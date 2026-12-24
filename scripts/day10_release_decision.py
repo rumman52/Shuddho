@@ -43,7 +43,7 @@ DIGEST = re.compile(r"^[0-9a-f]{64}$")
 # A PR/job/another repository link is not a reference to the exact CI run.
 # Allow the same repository's case-insensitive name and explicit run attempts.
 CI_RUN_URL = re.compile(
-    r"https://github\.com/(?i:rumman52/shuddho)/actions/runs/[1-9][0-9]*"
+    r"https://github\.com/(?i:rumman52/shuddho)/actions/runs/([1-9][0-9]*)"
     r"(?:/attempts/[1-9][0-9]*)?/?"
 )
 CELLS = {(workflow, language) for workflow in ("research_brief", "project_report_email") for language in ("bn", "en")}
@@ -1384,6 +1384,11 @@ def native_release_governance_ok(ci: object, revision: str) -> bool:
     if not isinstance(controls, list) or len(controls) != len(expected):
         return False
     seen_kinds, seen_heads, seen_refs = set(), set(), set()
+    # An Actions run retains its original commit across retry attempts and
+    # canonical URL aliases. A claimed run cannot certify contradictory heads.
+    ci_url = ci.get("workflow_run_url")
+    main_run = CI_RUN_URL.fullmatch(ci_url) if isinstance(ci_url, str) else None
+    run_heads = {main_run.group(1): revision} if main_run else {}
     for row in controls:
         if not isinstance(row, dict) or set(row) != fields:
             return False
@@ -1412,6 +1417,9 @@ def native_release_governance_ok(ci: object, revision: str) -> bool:
                 or row["current_head_reviewed"] != (kind != "review_blocked")
                 or row["conversations_resolved"] != (kind != "thread_blocked")
                 or row["merge_state"] != ("eligible" if kind == "eligible" else "blocked")):
+            return False
+        run_id = CI_RUN_URL.fullmatch(row["workflow_run_url"]).group(1)
+        if run_heads.setdefault(run_id, head) != head:
             return False
         seen_kinds.add(kind)
         seen_heads.add((row["pr_number"], head))

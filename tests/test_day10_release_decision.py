@@ -2510,6 +2510,45 @@ def test_day10_native_release_controls_required(monkeypatch, variant):
     assert "strict_native_release_governance" in result["blockers"]
 
 
+@pytest.mark.parametrize("variant", ["same-url", "attempt-url", "case-alias", "outer-ci", "outer-ci-attempt"])
+def test_native_governance_rejects_one_ci_run_claimed_for_different_heads(monkeypatch, variant):
+    rollout, artifacts = evidence()
+    ci = artifacts["ci"]
+    controls = ci["native_governance"]["controls"]
+    first_url = controls[0]["workflow_run_url"]
+    assert controls[0]["head_sha"] != controls[1]["head_sha"]
+    if variant == "same-url":
+        controls[1]["workflow_run_url"] = first_url
+    elif variant == "attempt-url":
+        controls[1]["workflow_run_url"] = first_url + "/attempts/2/"
+    elif variant == "case-alias":
+        controls[1]["workflow_run_url"] = first_url.replace("rumman52/Shuddho", "RUMMAN52/shuddho")
+    elif variant == "outer-ci":
+        controls[0]["workflow_run_url"] = ci["workflow_run_url"]
+    else:
+        controls[0]["workflow_run_url"] = ci["workflow_run_url"] + "/attempts/3"
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "strict_native_release_governance" in result["blockers"]
+    assert result["pilot_activated"] is False
+
+
+def test_native_governance_keeps_consistent_run_identity_across_attempt_urls(monkeypatch):
+    rollout, artifacts = evidence()
+    ci = artifacts["ci"]
+    controls = ci["native_governance"]["controls"]
+    # Separate PR review states may share an exact commit and its check run.
+    # Retry URLs must not create a second identity for that same run/head.
+    controls[2].update(
+        head_sha=controls[0]["head_sha"], checks_head_sha=controls[0]["head_sha"],
+        workflow_run_url=controls[0]["workflow_run_url"] + "/attempts/2/",
+    )
+    ci["workflow_run_url"] += "/attempts/3"
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert result["pilot_activated"] is False
+
+
 def test_day10_qualified_native_evidence_digest_is_preserved(monkeypatch):
     rollout, artifacts = evidence()
     result = decision(monkeypatch, rollout, artifacts)
