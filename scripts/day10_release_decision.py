@@ -22,7 +22,7 @@ from scripts.cohort_release_gate import evaluate_release  # noqa: E402
 from scripts.release_contract import pilot_canonical_only_capabilities_disabled  # noqa: E402
 from scripts.ruke_pilot_eval import (  # noqa: E402
     BUILD_DIGEST, OPERATED, REQUIRED_DAY9_CI, RUBRIC, canonical_sha256, operated_trace_ok,
-    comparison_evidence_recorded,
+    comparison_evidence_recorded, attempt_within_time_limit,
     validate_candidate_readbacks,
     _read_json_and_sha256 as read_bounded_json_with_sha,
     _read_evidence_bytes, strict_json_loads,
@@ -737,7 +737,16 @@ def first_run_matches_holdout(
     candidate_digest = first_run.get("candidate_outputs_sha256")
     identity = first_run.get("candidate_identity")
     skill_digest = identity.get("reviewed_skills_sha256") if isinstance(identity, dict) else None
-    if (not isinstance(skill_digest, str) or DIGEST.fullmatch(skill_digest) is None
+    limit = first_run.get("time_limit_seconds")
+    runtime_fields = ("provider_id", "model_id", "prompt_registry_sha256", "tool_registry_sha256",
+                      "context_budget_bytes", "reviewed_skills_sha256")
+    if (not isinstance(identity, dict)
+            or not all(nonempty_text(identity.get(key)) for key in ("provider_id", "model_id"))
+            or not all(isinstance(identity.get(key), str) and DIGEST.fullmatch(identity[key])
+                       for key in ("prompt_registry_sha256", "tool_registry_sha256"))
+            or type(identity.get("context_budget_bytes")) is not int or identity["context_budget_bytes"] < 1
+            or type(limit) is not int or not 1 <= limit <= 3600
+            or not isinstance(skill_digest, str) or DIGEST.fullmatch(skill_digest) is None
             or not isinstance(receipts, list) or len(receipts) != 40
             or not isinstance(candidate_digest, str) or not DIGEST.fullmatch(candidate_digest)):
         return False
@@ -750,12 +759,21 @@ def first_run_matches_holdout(
                 or receipt["case_id"] in receipts_by_id
                 or not bound(receipt, release, revision, rollout_hash)
                 or receipt.get("manifest_sha256") != manifest_sha
-                or receipt.get("reviewed_skills_sha256") != skill_digest
+                or any(type(receipt.get(field)) is not type(identity[field])
+                       or receipt[field] != identity[field] for field in runtime_fields)
+                or type(receipt.get("time_limit_seconds")) is not int
+                or receipt["time_limit_seconds"] != limit
                 or not first_attempt_identity_ok(receipt)
                 or receipt["run_id"] in run_ids):
             return False
         if (timestamp(receipt["attempt_started_at"]) < run_started_at
                 or timestamp(receipt["attempt_finished_at"]) > report_at):
+            return False
+        # The original evaluator enforces the successful-attempt ceiling.
+        # Recheck it when reading historical evidence, even if the score and
+        # holdout copies were changed consistently. A genuine failed/timeout
+        # row remains in the denominator even when cleanup ran beyond budget.
+        if receipt["attempt_status"] == "succeeded" and not attempt_within_time_limit(receipt, limit):
             return False
         receipts_by_id[receipt["case_id"]] = receipt
         run_ids.add(receipt["run_id"])
@@ -1280,10 +1298,22 @@ def reviewed_sli_ok(
     if not isinstance(routes, dict) or not routes or not isinstance(deadlines, dict) or set(routes) != set(deadlines):
         return False
     def complete(row, gap_key="missing_collection_intervals"):
-        return (isinstance(row, dict) and row.get("counts_reconciled") is True
-                and row.get("coverage_complete") is True
-                and type(row.get("unknown")) is int and row["unknown"] == 0
-                and type(row.get(gap_key)) is int and row[gap_key] == 0)
+        if (not isinstance(row, dict) or row.get("counts_reconciled") is not True
+                or row.get("coverage_complete") is not True
+                or type(row.get("unknown")) is not int or row["unknown"] != 0
+                or type(row.get(gap_key)) is not int or row[gap_key] != 0):
+            return False
+        # Coverage may be complete for an empty or entirely excluded window,
+        # but it has no measurable SLI. Require actual eligible observations
+        # and the same numerator/denominator used by the source report.
+        if (any(type(row.get(key)) is not int or row[key] < 0
+                for key in ("eligible_good", "eligible_bad", "eligible"))
+                or row["eligible"] == 0
+                or row["eligible"] != row["eligible_good"] + row["eligible_bad"]
+                or type(row.get("ratio")) not in (int, float)):
+            return False
+        from scripts.core_agent_observability import ratio
+        return row["ratio"] == ratio(row["eligible_good"], row["eligible"])
     return (all(complete(row) for row in routes.values())
             and complete(availability.get("pooled"), "route_missing_interval_count_sum")
             and complete(report.get("admitted_run_completion"))

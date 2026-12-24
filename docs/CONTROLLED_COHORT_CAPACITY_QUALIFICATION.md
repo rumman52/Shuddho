@@ -91,6 +91,60 @@ not proof of reserve capacity. Missing measurements remain subject to the
 existing threshold checks, and consistent aggregates still require independently
 authenticated load receipts.
 
+### Derive the report from original private load measurements
+
+The existing capacity CLI can reduce independently captured, sanitized source
+measurements without operating load or calling a provider:
+
+```bash
+uv run --frozen --extra coworker python -m scripts.cohort_capacity_qualification \
+  --measurements /secure/load/original-measurements.json \
+  --output /secure/load/derived-capacity-report.json
+```
+
+The input is one bounded JSON object with exactly `schema_version: 1`,
+`release_id`, `kind` (simulated or live_provider), timezone-aware
+`window_start`, `window_end`, and a nonempty `tasks` array. Each task has:
+
+- `task_sha256`, `account_sha256`: independently assigned opaque lowercase SHA-256
+  references. One original logical admission attempt per task key; do not expand
+  retries into extra successful task observations.
+- `offered_at`, `submit_finished_at`, `terminal_at`: original observation timestamps,
+  with offer inside [window start, end). Missing response/terminal times are
+  null, rather than invented. Completed/failed/cancelled/rejected outcomes
+  require ordered response and terminal times; rejected ends at response.
+- `outcome`: completed, failed, rejected, cancelled, pending or unknown.
+  Pending work has an observed response and no terminal result; unknown
+  work may lack a response. Neither is success.
+- `max_queue_age_ms`: original observed maximum queue-age measurement
+  for the task, or null if unobserved; rejected attempts have null.
+- `provider_attempts`: original provider measurements, one unique
+  `attempt_sha256`, `state` (completed, failed, unknown or reserved),
+  nonnegative integer `latency_ms` or null, and nonnegative integer
+  `charged_tokens` (including conservative reservations) per row. Unknown
+  outcomes count as provider failures; reserved-only rows retain their
+  charge without claiming a provider result. Simulated mode supplies an empty
+  provider list; rejected work cannot contain provider/queue evidence.
+
+The reducer computes distinct accounts, counts all original tasks (cancelled,
+pending and unknown remain in the submitted denominator), and derives actual
+peak offered-work concurrency from half-open offer-to-terminal intervals
+(or observed window end when right-censored). End events precede new starts
+at the same instant. It calculates nearest-rank submission p95/p99 from
+response times, completion p95/p99 from completed tasks only, max queue age,
+provider p95 and accounted token totals. Missing response/queue/provider
+latency evidence suppresses the corresponding measurement, rather than
+discarding missing rows. The original window end is the report's timestamp
+so regeneration cannot refresh old load evidence.
+
+The output has the unchanged report schema and omits source identifiers;
+the CLI prints SHA-256 for the input and output and writes a private,
+non-overwrite file. Keep the original private input and independently reviewed
+source/coverage/candidate receipts. This is a report producer, not a new
+qualification gate, a statement of data authenticity, or authority to run
+load. Feed the derived report into the same reviewed capacity workflow only
+after independent source and runtime verification.
+
 ## Reserve capacity
 
 The checked-in first review plan uses:
@@ -176,6 +230,14 @@ After qualification, capacity review should decide the next bounded stage from m
 
 Do not hard-code a 25 → 100 or 25 → 1000 expansion before those measurements exist.
 
+
+The file readers and in-memory qualification functions use the same plan
+and measurement validators. All entrypoints reject malformed or foreign
+release/kind reports, nonfinite/negative measurements, impossible terminal
+counts or provider counts, and thresholds substituted outside the approved
+plan. Genuine threshold failures still produce negative qualification reports;
+a malformed input is not evidence and cannot qualify. This does not
+authenticate the operator or permit any capacity activation.
 
 ## Dynamic post-scale requalification
 
