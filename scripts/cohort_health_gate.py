@@ -93,8 +93,14 @@ def load_thresholds(path: Path) -> dict:
         raise CohortHealthError(
             f"Could not read cohort health thresholds: {type(error).__name__}"
         ) from None
+    return validate_thresholds(value)
+
+
+def validate_thresholds(value: dict) -> dict:
+    """Validate reviewed in-memory thresholds with the same contract as the CLI."""
     if not isinstance(value, dict) or set(value) != THRESHOLD_KEYS:
         raise CohortHealthError("Health thresholds must contain the exact documented key set.")
+    value = dict(value)
     integer_keys = {
         "window_minutes", "max_active_work_age_seconds", "min_task_samples",
         "min_provider_samples", "max_model_p95_latency_ms", "max_window_tokens",

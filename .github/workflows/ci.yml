@@ -77,9 +77,17 @@ jobs:
       - name: Require runtime import and governance diagnostic contracts without skips
         if: needs.pr-base-ancestry.outputs.scope != 'docs' && needs.pr-base-ancestry.outputs.scope != 'frontend'
         run: |
-          uv run --frozen --group ci-runtime-imports pytest tests/test_staging_release_build_identity.py tests/test_ci_runtime_dependency_contract.py -q -rs --junitxml=/tmp/ci-runtime-imports.xml
+          uv run --frozen --group ci-runtime-imports pytest \
+            tests/test_staging_release_build_identity.py tests/test_ci_runtime_dependency_contract.py \
+            tests/test_main_protection_audit.py tests/test_v01_native_protection_audit.py tests/test_v01_merge_evidence.py tests/test_day1_ruleset_drift.py tests/test_v01_remaining_governance_auth_redirects.py \
+            -q -rs --junitxml=/tmp/ci-runtime-imports.xml
           uv run --frozen --group ci-runtime-imports python -m scripts.mandatory_test_gate /tmp/ci-runtime-imports.xml --required-module tests.test_staging_release_build_identity
           uv run --frozen --group ci-runtime-imports python -m scripts.mandatory_test_gate /tmp/ci-runtime-imports.xml --required-module tests.test_ci_runtime_dependency_contract
+          uv run --frozen --group ci-runtime-imports python -m scripts.mandatory_test_gate /tmp/ci-runtime-imports.xml --required-module tests.test_main_protection_audit
+          uv run --frozen --group ci-runtime-imports python -m scripts.mandatory_test_gate /tmp/ci-runtime-imports.xml --required-module tests.test_v01_native_protection_audit
+          uv run --frozen --group ci-runtime-imports python -m scripts.mandatory_test_gate /tmp/ci-runtime-imports.xml --required-module tests.test_v01_merge_evidence
+          uv run --frozen --group ci-runtime-imports python -m scripts.mandatory_test_gate /tmp/ci-runtime-imports.xml --required-module tests.test_day1_ruleset_drift
+          uv run --frozen --group ci-runtime-imports python -m scripts.mandatory_test_gate /tmp/ci-runtime-imports.xml --required-module tests.test_v01_remaining_governance_auth_redirects
       - name: Preserve runtime import qualification evidence
         if: always()
         uses: actions/upload-artifact@v4
