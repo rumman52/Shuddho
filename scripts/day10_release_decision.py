@@ -21,7 +21,7 @@ if __package__ in {None, ""}:
 from scripts.cohort_release_gate import evaluate_release  # noqa: E402
 from scripts.release_contract import pilot_canonical_only_capabilities_disabled  # noqa: E402
 from scripts.ruke_pilot_eval import (  # noqa: E402
-    BUILD_DIGEST, OPERATED, REQUIRED_DAY9_CI, RUBRIC, canonical_sha256, operated_trace_ok,
+    BUILD_DIGEST, OPERATED, REQUIRED_DAY9_CI, RUBRIC, canonical_sha256, operated_trace_ok, operated_candidate_readback_ok,
     comparison_evidence_recorded, attempt_within_time_limit,
     validate_candidate_readbacks,
     _read_json_and_sha256 as read_bounded_json_with_sha,
@@ -43,7 +43,7 @@ DIGEST = re.compile(r"^[0-9a-f]{64}$")
 # A PR/job/another repository link is not a reference to the exact CI run.
 # Allow the same repository's case-insensitive name and explicit run attempts.
 CI_RUN_URL = re.compile(
-    r"https://github\.com/(?i:rumman52/shuddho)/actions/runs/[1-9][0-9]*"
+    r"https://github\.com/(?i:rumman52/shuddho)/actions/runs/([1-9][0-9]*)"
     r"(?:/attempts/[1-9][0-9]*)?/?"
 )
 CELLS = {(workflow, language) for workflow in ("research_brief", "project_report_email") for language in ("bn", "en")}
@@ -404,7 +404,7 @@ def operated_proof_ok(kind: str, value: object, release: str, revision: str, dig
 def recovery_ok(
     value: object, release: str, revision: str, digest: str, *,
     manifest_sha256: str | None = None, run_started_at: str | None = None,
-    report_generated_at: str | None = None,
+    report_generated_at: str | None = None, candidate_manifest: dict | None = None,
 ) -> bool:
     """Verify precisely the recovery receipt shape emitted by the Day 9 evaluator.
 
@@ -459,7 +459,9 @@ def recovery_ok(
                 or (frozen_start is not None
                     and timestamp(row["observed_at"]) < frozen_start)
                 or (report_at is not None and timestamp(row["verified_at"]) > report_at)
-                or not operated_trace_ok(row, boundaries)):
+                or not operated_trace_ok(row, boundaries)
+                or (candidate_manifest is not None
+                    and not operated_candidate_readback_ok(row, candidate_manifest))):
             return False
         refs.add(evidence_ref)
     return not remaining
@@ -946,6 +948,71 @@ def qualification_evidence_sha256(artifacts: dict, release: str, revision: str, 
         return None
 
 
+def reviewed_editor_readback_ok(
+    first: object, final: object, api: object, rollout: dict,
+    release: str, revision: str, rollout_hash: str,
+) -> bool:
+    """Bind the final editor deployment and correlated proxy to the candidate.
+
+    The manifest and runtime projection are from existing read-only endpoints.
+    The separate deployment/image references are independently reviewed
+    metadata, not inferred from a public source revision or health response.
+    """
+    if not all(isinstance(row, dict) for row in (first, final, api)):
+        return False
+    editor = final.get("editor_readback")
+    fields = {
+        "release_id", "source_revision", "rollout_manifest_sha256", "status",
+        "verified_at", "evidence_ref", "schema_version", "frontend_origin",
+        "backend_path", "deployment_reference", "backend_deployment_reference",
+        "api_build_digest", "manifest", "proxy_runtime",
+    }
+    if (not proof_ok(editor, release, revision, rollout_hash)
+            or set(editor) != fields
+            or type(editor["schema_version"]) is not int or editor["schema_version"] != 1
+            or editor["frontend_origin"] != "https://rukhai.vercel.app"
+            or editor["backend_path"] != "/backend"
+            or not nonempty_text(editor["deployment_reference"])
+            or not nonempty_text(editor["backend_deployment_reference"])
+            or not editor["evidence_ref"].startswith("sha256:")
+            or not DIGEST.fullmatch(editor["evidence_ref"][7:])
+            or editor["evidence_ref"] == final.get("evidence_ref")
+            or not isinstance(editor["api_build_digest"], str)
+            or not BUILD_DIGEST.fullmatch(editor["api_build_digest"])
+            or editor["api_build_digest"] != api.get("build_digest")):
+        return False
+    original_at = timestamp(first.get("generated_at"))
+    observed_at = timestamp(editor["verified_at"])
+    final_at = timestamp(final.get("verified_at"))
+    if None in (original_at, observed_at, final_at) or not original_at < observed_at <= final_at:
+        return False
+    manifest = editor["manifest"]
+    capabilities = rollout.get("capabilities")
+    providers = rollout.get("action_providers", [])
+    if (not isinstance(manifest, dict) or set(manifest) != {
+            "schema_version", "app", "source_revision", "coworker_enabled", "microsoft_actions_enabled"}
+            or type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1
+            or manifest["app"] != "shuddho-web-editor"
+            or manifest["source_revision"] != revision
+            or not isinstance(capabilities, dict) or type(capabilities.get("coworker")) is not bool
+            or manifest["coworker_enabled"] is not capabilities["coworker"]
+            or not isinstance(providers, list)
+            or manifest["microsoft_actions_enabled"] is not ("microsoft" in providers)):
+        return False
+    # Compare the exact existing v2 runtime projection, not the external
+    # deployment image digest. Canonical JSON requires typed equality.
+    runtime_keys = (
+        "schema_version", "source_revision", "environment", "capabilities",
+        "canonical_only_capabilities", "reviewed_skills", "action_providers", "cohort",
+    )
+    try:
+        return canonical_sha256(editor["proxy_runtime"]) == canonical_sha256({
+            key: api[key] for key in runtime_keys
+        })
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def separate_pilot_authorization_ok(
     approval: object, rollback: object, ci: object, golden: object,
     release: str, revision: str, digest: str, cohort_limit: object, *,
@@ -1406,6 +1473,11 @@ def native_release_governance_ok(ci: object, revision: str) -> bool:
     if not isinstance(controls, list) or len(controls) != len(expected):
         return False
     seen_kinds, seen_heads, seen_refs = set(), set(), set()
+    # An Actions run retains its original commit across retry attempts and
+    # canonical URL aliases. A claimed run cannot certify contradictory heads.
+    ci_url = ci.get("workflow_run_url")
+    main_run = CI_RUN_URL.fullmatch(ci_url) if isinstance(ci_url, str) else None
+    run_heads = {main_run.group(1): revision} if main_run else {}
     for row in controls:
         if not isinstance(row, dict) or set(row) != fields:
             return False
@@ -1434,6 +1506,9 @@ def native_release_governance_ok(ci: object, revision: str) -> bool:
                 or row["current_head_reviewed"] != (kind != "review_blocked")
                 or row["conversations_resolved"] != (kind != "thread_blocked")
                 or row["merge_state"] != ("eligible" if kind == "eligible" else "blocked")):
+            return False
+        run_id = CI_RUN_URL.fullmatch(row["workflow_run_url"]).group(1)
+        if run_heads.setdefault(run_id, head) != head:
             return False
         seen_kinds.add(kind)
         seen_heads.add((row["pr_number"], head))
@@ -1527,6 +1602,10 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         first_run, final_readbacks, api, worker, schema, model, artifacts.get("quality"),
         capabilities, release, revision, rollout_hash,
     ))
+    editor_qualified = reviewed_editor_readback_ok(
+        first_run, final_readbacks, api, rollout, release, revision, rollout_hash,
+    )
+    need("final_editor_matches_frozen_candidate", editor_qualified)
     need("preserved_day9_first_run", first_run_matches_holdout(
         first_run, artifacts.get("holdout"), release, revision, rollout_hash,
     ))
@@ -1549,6 +1628,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
             manifest_sha256=first_run.get("manifest_sha256", ""),
             run_started_at=first_run["run_started_at"],
             report_generated_at=first_run.get("generated_at", ""),
+            candidate_manifest=first_run,
         )
     )
     need("twenty_operated_recovery_scenarios", recovery_qualified)
@@ -1599,6 +1679,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         "scorecard": {
             "qualification_evidence_sha256": approval_evidence_digest,
             "native_governance_sha256": canonical_sha256(ci["native_governance"]) if native_governance_qualified else None,
+            "editor_readback_sha256": canonical_sha256(final_readbacks["editor_readback"]) if editor_qualified else None,
             "sli_observations": sli["report"] if sli_qualified else None,
             "pre_pilot_capacity": ({
                 "decision": capacity["decision"], "generated_at": capacity["generated_at"],

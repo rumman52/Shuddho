@@ -60,6 +60,7 @@ def ready_files(tmp_path: Path, monkeypatch):
             "final_runtime_readbacks_artifact_sha256": "4" * 64,
             "sli_report_artifact_sha256": "5" * 64,
             "qualification_evidence_sha256": "a" * 64,
+            "editor_readback_sha256": "6" * 64,
         },
         "decision": "READY_FOR_OWNER_CONTROLLED_PILOT",
         "canonical_decision": "GO_CONTROLLED_COHORT",
@@ -717,6 +718,8 @@ def test_pilot_live_evidence_is_strict_bounded_and_streamed(target, variant):
     ("final_runtime_readbacks_artifact_sha256", None),
     ("qualification_evidence_sha256", None),
     ("qualification_evidence_sha256", "invalid"),
+    ("editor_readback_sha256", None),
+    ("editor_readback_sha256", "short"),
 ])
 def test_pilot_requires_current_measured_release_scorecard(tmp_path, monkeypatch, field, value):
     rollout, decision_path, decision = ready_files(tmp_path, monkeypatch)

@@ -1856,6 +1856,42 @@ def test_blind_reviews_cannot_predate_original_attempt_finish():
         )
 
 
+@pytest.mark.parametrize("mutation", ["missing", "worker-build", "schema", "provider", "scope"])
+def test_day9_recovery_requires_per_case_runtime_readbacks(mutation):
+    frozen = manifest()
+    rows = operations()
+    for row in rows:
+        row["candidate_readbacks"] = deepcopy(candidate_readbacks(frozen))
+    if mutation == "missing":
+        rows[10].pop("candidate_readbacks")
+    elif mutation == "worker-build":
+        rows[10]["candidate_readbacks"]["worker"]["build_digest"] = "sha256:" + "9" * 64
+    elif mutation == "schema":
+        rows[10]["candidate_readbacks"]["schema"]["migration_revision"] = "0070"
+    elif mutation == "provider":
+        rows[10]["candidate_readbacks"]["api"]["provider_id"] = "other"
+    else:
+        rows[10]["candidate_readbacks"]["worker"]["runtime_capabilities"]["coworker"] = 1
+    result = verify_operations(rows, frozen["candidate_revision"], candidate_manifest=frozen)
+    assert result["passed"] == 19
+    assert result["failed_rows"] == [11]
+    assert result["fault_gate_pass"] is False
+    assert len(result["day10_recovery"]["scenarios"]) == 20
+    assert result["day10_recovery"]["scenarios"][10]["candidate_readbacks"] is None
+
+
+def test_day9_recovery_retains_validated_original_case_readbacks():
+    frozen = manifest()
+    rows = operations()
+    for row in rows:
+        row["candidate_readbacks"] = deepcopy(candidate_readbacks(frozen))
+    result = verify_operations(rows, frozen["candidate_revision"], candidate_manifest=frozen)
+    assert result["passed"] == 20
+    assert result["fault_gate_pass"] is True
+    assert all(receipt["candidate_readbacks"] == rows[i]["candidate_readbacks"]
+               for i, receipt in enumerate(result["day10_recovery"]["scenarios"]))
+
+
 def test_operated_recovery_cannot_predate_frozen_candidate_run():
     rows = operations()
     # The operation claims matching source/manifest but occurred before
