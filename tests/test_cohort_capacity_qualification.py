@@ -103,6 +103,64 @@ def test_capacity_gate_qualifies_measured_reserve():
     assert value["generated_at"] == "2026-09-22T08:45:00+00:00"
 
 
+@pytest.mark.parametrize("field,value", [
+    ("release_id", "different-release"), ("kind", "live_provider"),
+    ("schema_version", True), ("submitted", 0), ("completed", 201),
+    ("failed", -1), ("rejected", -1), ("duration_seconds", 0),
+    ("submit_p95_ms", -1), ("total_tokens", -1), ("provider_failed", 1),
+])
+def test_in_memory_capacity_requires_same_report_validation_as_file_reader(tmp_path, field, value):
+    import json
+    from scripts.cohort_capacity_qualification import load_report
+
+    simulated = report("simulated")
+    simulated[field] = value
+    p = tmp_path / "bad-report.json"
+    p.write_text(json.dumps(simulated))
+    with pytest.raises(CapacityQualificationError):
+        load_report(p, "simulated", plan()["release_id"])
+    with pytest.raises(CapacityQualificationError):
+        evaluate_report(simulated, plan()["simulated"], kind="simulated", plan=plan())
+    with pytest.raises(CapacityQualificationError):
+        qualify(capacity_plan=plan(), progression=progression(), simulated=simulated,
+                live=report("live_provider"), operator_status=status(),
+                now=datetime(2026, 9, 22, 8, 45, tzinfo=timezone.utc))
+
+
+def test_in_memory_capacity_rejects_malformed_approved_plan():
+    approved = plan()
+    approved["simulated"]["max_rejection_rate"] = 1.1
+    with pytest.raises(CapacityQualificationError):
+        qualify(capacity_plan=approved, progression=progression(), simulated=report("simulated"),
+                live=report("live_provider"), operator_status=status(),
+                now=datetime(2026, 9, 22, 8, 45, tzinfo=timezone.utc))
+
+
+def test_in_memory_capacity_cannot_substitute_unreviewed_thresholds():
+    approved = plan()
+    changed = dict(approved["simulated"], min_success_rate=0.0)
+    simulated = report("simulated")
+    simulated.update(completed=190, failed=10)
+    with pytest.raises(CapacityQualificationError, match="reviewed plan"):
+        evaluate_report(simulated, changed, kind="simulated", plan=approved)
+
+
+def test_frozen_pilot_rejects_foreign_in_memory_load_report(tmp_path, monkeypatch):
+    import json
+    from scripts.cohort_capacity_qualification import qualify_frozen_pilot
+    _, paths, _ = _pilot_cli_inputs(tmp_path, monkeypatch)
+    read = lambda key: json.loads(paths[key].read_text())
+    simulated = read("simulated-report")
+    simulated["release_id"] = "unrelated-release"
+    binding = read("pilot-binding")
+    with pytest.raises(CapacityQualificationError, match="release_id"):
+        qualify_frozen_pilot(capacity_plan=read("plan"), rollout=read("rollout"),
+                             manifest=read("pilot-manifest"), binding=binding,
+                             simulated=simulated, live=read("live-report"),
+                             operator_status=read("operator-status"),
+                             artifact_sha256=binding["artifact_sha256"])
+
+
 def test_capacity_gate_requires_final_stage_to_be_fully_earned():
     value = progression()
     value["reasons"] = ["insufficient_provider_samples"]
