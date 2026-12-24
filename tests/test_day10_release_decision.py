@@ -49,7 +49,7 @@ def _synthetic_canonical_suite(kind):
             row.update(skill_id=case["skill_id"], task_type=case["expected_task_type"],
                        facts_total=len(case["required_terms"]), facts_matched=len(case["required_terms"]))
         rows.append(row)
-    return {**proof(), "provider_model": "model-r", "mode": "live-runtime-v3" if kind == "model" else "live",
+    return {**proof(), "generated_at": NOW, "provider_model": "model-r", "mode": "live-runtime-v3" if kind == "model" else "live",
             "fixture_sha256": hashlib.sha256(raw).hexdigest(), "cases": len(rows),
             "evaluated_cases": len(rows), "results": rows}
 
@@ -2713,3 +2713,40 @@ def test_final_golden_execution_cutoff_compares_instants_across_timezones(monkey
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     assert result["pilot_activated"] is False
+
+
+@pytest.mark.parametrize("late_artifact,field", [
+    ("schema", "verified_at"), ("worker", "verified_at"),
+    ("model", "generated_at"), ("quality", "generated_at"),
+])
+@pytest.mark.parametrize("signer", ["founder_decision", "owner_c_decision"])
+def test_final_signoff_must_follow_runtime_and_live_suite_evidence(monkeypatch, late_artifact, field, signer):
+    rollout, artifacts = evidence()
+    earlier = (datetime.fromisoformat(NOW) - timedelta(seconds=1)).isoformat()
+    for key in ("ci", "golden", "final_runtime_readbacks", "schema", "worker", *day10.PROOFS):
+        artifacts[key]["verified_at"] = earlier
+    for key in ("model", "quality"):
+        artifacts[key]["generated_at"] = earlier
+    artifacts[late_artifact][field] = NOW
+    artifacts["approval"][signer]["verified_at"] = earlier
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "STAGING_ONLY"
+    assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]
+    assert result["pilot_authorization_claim"] is None
+    assert result["pilot_activated"] is False
+    artifacts["approval"][signer]["verified_at"] = NOW
+    assert decision(monkeypatch, rollout, artifacts)["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+
+
+@pytest.mark.parametrize("kind", ["model", "quality"])
+@pytest.mark.parametrize("stamp", [None, "bad-date", "2026-11-12T00:00:00", "2999-01-01T00:00:00Z"])
+def test_final_signoff_requires_valid_original_live_suite_generation_time(monkeypatch, kind, stamp):
+    rollout, artifacts = evidence()
+    if stamp is None:
+        artifacts[kind].pop("generated_at")
+    else:
+        artifacts[kind]["generated_at"] = stamp
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "STAGING_ONLY"
+    assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]
+    assert result["pilot_authorization_claim"] is None
