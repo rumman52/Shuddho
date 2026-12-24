@@ -58,6 +58,7 @@ def ready_files(tmp_path: Path, monkeypatch):
             "day8_development_artifact_sha256": "2" * 64,
             "day9_first_run_artifact_sha256": "3" * 64,
             "final_runtime_readbacks_artifact_sha256": "4" * 64,
+            "sli_report_artifact_sha256": "5" * 64,
         },
         "decision": "READY_FOR_OWNER_CONTROLLED_PILOT",
         "canonical_decision": "GO_CONTROLLED_COHORT",
@@ -784,3 +785,12 @@ def test_admission_cli_binds_live_registry_to_day10(tmp_path, monkeypatch, varia
         assert result == 1
         assert report["status"] == "failed"
         assert probes == []
+
+
+@pytest.mark.parametrize("value", [None, "not-a-digest", True])
+def test_pilot_rejects_legacy_or_invalid_reviewed_sli_digest(tmp_path, monkeypatch, value):
+    rollout, decision_path, decision = ready_files(tmp_path, monkeypatch)
+    decision["scorecard"]["sli_report_artifact_sha256"] = value
+    decision_path.write_text(json.dumps(decision), encoding="utf-8")
+    with pytest.raises(pilot.PilotVerificationFailure, match="scorecard"):
+        pilot.require_release_decision(rollout, decision_path, REV)
