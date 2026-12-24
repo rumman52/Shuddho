@@ -2308,7 +2308,7 @@ def test_day8_private_report_retains_unknown_rerun_measurements_without_raw_valu
     assert row["cost_microusd"] == rerun["cost_microusd"]
 
 
-def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None, with_candidate=False, with_ingress=False):
+def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None, with_candidate=False, with_ingress=False, with_admitted=False):
     """Synthetic sanitized aggregates and reviewer receipts only."""
     value = _scheduled_inventory_fixture() if with_candidate else _sli_fixture()
     if change == "legacy-schedule":
@@ -2393,6 +2393,24 @@ def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None, with_candidate=Fals
         value["request_availability"] = reduced["request_availability"]
         paths["ingress-source"] = tmp_path / "ingress-source.json"
         ingress_hash = write("ingress-source", ingress)
+    if with_admitted:
+        from test_cohort_observability_export import _admitted_measurements
+        from scripts.cohort_observability_export import reconcile_admitted_observations
+        admitted, _, policy = _admitted_measurements()
+        identity_fields = {"release_id": rollout["release_id"], "revision": value["revision"],
+                           "rollout_manifest_sha256": rollout_hash,
+                           "definition_sha256": value["definition_sha256"]}
+        policy.update(identity_fields)
+        paths["admitted-policy"] = tmp_path / "admitted-policy.json"
+        policy_hash = write("admitted-policy", policy)
+        admitted.update(identity_fields, policy_sha256=policy_hash,
+                        window_start=value["window_start"], window_end=value["window_end"],
+                        observed_through=value["window_end"])
+        reduced = reconcile_admitted_observations(
+            admitted, definition, policy, definition_sha256=value["definition_sha256"], policy_sha256=policy_hash)
+        value["admitted_run_completion"] = reduced["admitted_run_completion"]
+        paths["admitted-source"] = tmp_path / "admitted-source.json"
+        admitted_hash = write("admitted-source", admitted)
     aggregate = {k: v for k, v in value.items() if k != "source_evidence_sha256"}
     aggregate_hash = hashlib.sha256(json.dumps(
         aggregate, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
@@ -2413,6 +2431,8 @@ def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None, with_candidate=Fals
     }
     if with_ingress:
         receipt["request_observations_sha256"] = ingress_hash
+    if with_admitted:
+        receipt.update(admitted_observations_sha256=admitted_hash, admitted_policy_sha256=policy_hash)
     if with_candidate:
         receipt.update(schema_version=2, candidate_manifest_sha256=candidate_hash)
         if change == "candidate-receipt":
@@ -2462,6 +2482,44 @@ def test_sli_export_reconciles_original_ingress_with_reviewed_counts(tmp_path, m
         result = json.loads(paths["report"].read_text())
         assert result["provenance"]["request_observations_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
         assert "expected" not in result["provenance"]
+    else:
+        with pytest.raises(SystemExit):
+            main()
+        assert not paths["report"].exists()
+
+
+@pytest.mark.parametrize("variant", ["valid", "source-bytes", "policy-bytes", "aggregate-mismatch", "late-review", "wrong-deadline"])
+def test_sli_export_requires_original_admissions_and_policy(tmp_path, monkeypatch, variant):
+    paths = _bound_sli_inputs(tmp_path, monkeypatch, with_candidate=True, with_ingress=True, with_admitted=True)
+    source, policy = paths["admitted-source"], paths["admitted-policy"]
+    if variant in ("source-bytes", "policy-bytes"):
+        path = source if variant == "source-bytes" else policy
+        path.write_text(json.dumps(json.loads(path.read_text()), indent=2))
+    elif variant != "valid":
+        admitted = json.loads(source.read_text())
+        if variant == "aggregate-mismatch":
+            admitted["observed"][0].update(review="rejected")
+        elif variant == "late-review":
+            admitted["observed"][0]["reviewed_at"] = "2026-10-01T00:02:00Z"
+        else:
+            rules = json.loads(policy.read_text())
+            rules["workflows"]["a" * 64]["deadline_ms"] += 1000
+            policy.write_text(json.dumps(rules))
+            admitted["policy_sha256"] = hashlib.sha256(policy.read_bytes()).hexdigest()
+        source.write_text(json.dumps(admitted))
+        receipt = json.loads(paths["source-receipt"].read_text())
+        receipt.update(admitted_observations_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+                       admitted_policy_sha256=hashlib.sha256(policy.read_bytes()).hexdigest())
+        paths["source-receipt"].write_text(json.dumps(receipt))
+        counts = json.loads(paths["input"].read_text())
+        counts["source_evidence_sha256"] = hashlib.sha256(paths["source-receipt"].read_bytes()).hexdigest()
+        paths["input"].write_text(json.dumps(counts))
+    if variant == "valid":
+        assert main() == 0
+        provenance = json.loads(paths["report"].read_text())["provenance"]
+        assert provenance["admitted_observations_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+        assert provenance["admitted_policy_sha256"] == hashlib.sha256(policy.read_bytes()).hexdigest()
+        assert "workflows" not in provenance
     else:
         with pytest.raises(SystemExit):
             main()
