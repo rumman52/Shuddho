@@ -4,7 +4,7 @@ import argparse
 import json
 import os
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from scripts.cohort_health_gate import collect_snapshot, evaluate, load_thresholds
@@ -92,12 +92,14 @@ def render_openmetrics(result: dict) -> str:
     add(sample("shuddho_coworker_cohort_model_failed_or_unknown", "Failed or unknown-outcome model/provider attempts in the current observation window.", provider["failed_or_unknown"]))
     add(sample("shuddho_coworker_cohort_model_failure_ratio", "Model/provider failed-or-unknown ratio in the current observation window.", provider["failure_rate"]))
     add(sample("shuddho_coworker_cohort_model_p95_latency_ms", "Observed p95 model/provider latency in milliseconds.", provider["p95_latency_ms"]))
-    add(sample("shuddho_coworker_cohort_model_window_tokens", "Conservatively accounted model tokens in the current observation window, including in-flight reservations.", provider["window_tokens"]))
+    add(sample("shuddho_coworker_cohort_model_window_tokens", "Conservative token allocation from the window start, including in-flight reservations and post-window writes.", provider["window_tokens"]))
     add(sample("shuddho_coworker_provider_active_leases", "Active shared provider-capacity leases across Coworker workers.", provider.get("active_leases")))
     add(sample("shuddho_coworker_provider_reserved_lease_tokens", "Tokens reserved by active shared provider-capacity leases.", provider.get("reserved_lease_tokens")))
     add(sample("shuddho_coworker_provider_oldest_lease_age_seconds", "Age in seconds of the oldest active provider-capacity lease.", provider.get("oldest_lease_age_seconds")))
     add(sample("shuddho_coworker_provider_daily_allocated_tokens", "Conservatively allocated provider tokens for the current UTC day across all workspaces.", provider.get("daily_allocated_tokens")))
-    add(sample("shuddho_coworker_cohort_model_reserved_attempts", "In-flight reserved model attempts in the current observation window.", provider["reserved_attempts"]))
+    add(sample("shuddho_coworker_cohort_model_reserved_attempts", "In-flight reserved model attempts from the window start, including post-window writes.", provider["reserved_attempts"]))
+    add(sample("shuddho_coworker_cohort_model_post_window_tokens", "Subset of conservative model token allocation from attempts at or after the observation end.", provider.get("post_window_tokens")))
+    add(sample("shuddho_coworker_cohort_model_post_window_reserved_attempts", "Subset of reserved attempts at or after the observation end.", provider.get("post_window_reserved_attempts")))
 
     dispatch = snapshot.get("dispatch", {})
     for kind, prefix in (("tasks", "task"), ("agents", "agent")):
@@ -225,15 +227,182 @@ def atomic_write(path: Path, content: str) -> None:
         raise
 
 
+def reconcile_admitted_observations(value: dict, definition: dict, policy: dict, *,
+                                    definition_sha256: str, policy_sha256: str) -> dict:
+    """Derive report-only admitted completion counts from private source receipts."""
+    from scripts.core_agent_observability import SLI_WORK_EXCLUSIONS
+
+    def digest(raw):
+        return isinstance(raw, str) and len(raw) == 64 and all(c in "0123456789abcdef" for c in raw)
+
+    def stamp(raw):
+        if not isinstance(raw, str):
+            raise ValueError("Admission evidence timestamps must be timezone-aware")
+        at = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if at.tzinfo is None:
+            raise ValueError("Admission evidence timestamps must be timezone-aware")
+        return at.astimezone(timezone.utc)
+
+    identity = {"release_id", "revision", "rollout_manifest_sha256"}
+    required = identity | {"schema_version", "definition_sha256", "policy_sha256", "window_start",
+                           "window_end", "observed_through", "coverage", "expected", "observed"}
+    if (not isinstance(value, dict) or set(value) != required
+            or type(value["schema_version"]) is not int or value["schema_version"] != 1
+            or not isinstance(value["release_id"], str) or not value["release_id"].strip()
+            or not isinstance(value["revision"], str) or len(value["revision"]) != 40
+            or not all(c in "0123456789abcdef" for c in value["revision"])
+            or not digest(value["rollout_manifest_sha256"])
+            or not digest(definition_sha256) or value["definition_sha256"] != definition_sha256
+            or not digest(policy_sha256) or value["policy_sha256"] != policy_sha256
+            or not isinstance(definition, dict) or not isinstance(policy, dict)
+            or set(policy) != identity | {"schema_version", "definition_sha256", "approved_at", "workflows"}
+            or type(policy["schema_version"]) is not int or policy["schema_version"] != 1
+            or any(artifact.get(key) != value[key] for artifact in (definition, policy) for key in identity)
+            or policy["definition_sha256"] != definition_sha256):
+        raise ValueError("Admission evidence must bind the reviewed release, definition and workflow policy")
+    start, end, through = (stamp(value[key]) for key in ("window_start", "window_end", "observed_through"))
+    now = datetime.now(timezone.utc)
+    if not stamp(definition.get("approved_at")) <= stamp(policy["approved_at"]) <= start < end <= through <= now:
+        raise ValueError("Admission workflow policy must precede the window and observations must cover its end")
+    workflows = policy["workflows"]
+    useful = {"completed", "needs_input", "blocked", "cancelled"}
+    if not isinstance(workflows, dict) or not workflows:
+        raise ValueError("Admission evidence requires a reviewed workflow deadline policy")
+    for key, row in workflows.items():
+        if (not digest(key) or not isinstance(row, dict) or set(row) != {"deadline_ms", "accepted_states"}
+                or type(row["deadline_ms"]) is not int or row["deadline_ms"] < 1
+                or not isinstance(row["accepted_states"], list) or not row["accepted_states"]
+                or any(not isinstance(state, str) or state not in useful for state in row["accepted_states"])
+                or len(set(row["accepted_states"])) != len(row["accepted_states"])):
+            raise ValueError("Invalid reviewed workflow deadline or accepted-state policy")
+    coverage = value["coverage"]
+    if (not isinstance(coverage, dict) or set(coverage) != {"missing_collection_intervals", "incidents"}
+            or any(type(n) is not int or n < 0 for n in coverage.values())
+            or not isinstance(value["expected"], list) or not isinstance(value["observed"], list)):
+        raise ValueError("Admission source requires coverage counts and original record lists")
+    expected = {}
+    exclusions = SLI_WORK_EXCLUSIONS["admitted_run_completion"]
+    for row in value["expected"]:
+        if (not isinstance(row, dict)
+                or set(row) != {"admission_sha256", "entry_at", "deadline_at", "workflow_sha256",
+                                "admission_state", "exclusion", "evidence_sha256"}
+                or not digest(row["admission_sha256"]) or row["admission_sha256"] in expected
+                or row["admission_state"] not in ("admitted", "not_admitted", "unknown")
+                or not digest(row["evidence_sha256"])):
+            raise ValueError("Invalid or duplicate original admission evidence")
+        at = stamp(row["entry_at"])
+        if not start <= at < end:
+            raise ValueError("Admission inventory entry must lie inside its measured window")
+        state = row["admission_state"]
+        exclusion = row["exclusion"]
+        deadline = None
+        allowed = ()
+        if state == "admitted":
+            workflow = row["workflow_sha256"]
+            if (not digest(workflow) or workflow not in workflows
+                    or exclusion is not None and (not isinstance(exclusion, str)
+                        or exclusion not in exclusions or exclusion == "not_admitted")):
+                raise ValueError("Admitted run requires an approved workflow and exclusion policy")
+            rule = workflows[workflow]
+            deadline = stamp(row["deadline_at"])
+            if deadline != at + timedelta(milliseconds=rule["deadline_ms"]):
+                raise ValueError("Durable admission deadline does not match the reviewed workflow policy")
+            allowed = rule["accepted_states"]
+        elif (row["workflow_sha256"] is not None or row["deadline_at"] is not None
+                or exclusion != ("not_admitted" if state == "not_admitted" else None)):
+            raise ValueError("Unknown or non-admitted records cannot claim a durable deadline or other exclusion")
+        expected[row["admission_sha256"]] = (row, at, deadline, allowed)
+
+    observed = {}
+    for row in value["observed"]:
+        if (not isinstance(row, dict)
+                or set(row) != {"admission_sha256", "state", "observed_at", "review", "reviewed_at",
+                                "review_evidence_sha256", "evidence_sha256"}
+                or not digest(row["admission_sha256"]) or row["admission_sha256"] not in expected
+                or row["admission_sha256"] in observed or not digest(row["evidence_sha256"])
+                or row["state"] not in ("completed", "failed", "cancelled", "needs_input", "blocked", "unknown")
+                or row["review"] not in ("accepted", "rejected", "unreviewed")):
+            raise ValueError("Invalid, duplicate or unrelated terminal observation")
+        entry, at, _, allowed = expected[row["admission_sha256"]]
+        terminal_at = stamp(row["observed_at"])
+        if entry["admission_state"] != "admitted" or not at <= terminal_at <= through:
+            raise ValueError("Terminal observation must match a durable admission and valid chronology")
+        if row["review"] == "unreviewed":
+            if row["review_evidence_sha256"] is not None or row["reviewed_at"] is not None:
+                raise ValueError("Unreviewed observation cannot claim a review receipt")
+        elif not digest(row["review_evidence_sha256"]) or not terminal_at <= stamp(row["reviewed_at"]) <= now:
+            raise ValueError("Terminal acceptance or rejection requires original dated review evidence")
+        if row["review"] == "accepted" and row["state"] not in allowed:
+            raise ValueError("Accepted terminal state is not allowed by the frozen workflow policy")
+        observed[row["admission_sha256"]] = (row, terminal_at)
+
+    counts = {**coverage, "eligible_good": 0, "eligible_bad": 0, "unknown": 0,
+              "excluded": {}, "total_observed": len(expected)}
+    missing = 0
+    for key, (row, _, deadline, allowed) in expected.items():
+        event = observed.get(key)
+        if row["admission_state"] == "admitted" and event is None:
+            missing += 1
+        exclusion = row["exclusion"]
+        if exclusion is not None:
+            counts["excluded"][exclusion] = counts["excluded"].get(exclusion, 0) + 1
+            continue
+        if row["admission_state"] == "unknown":
+            bucket = "unknown"
+        elif event is None:
+            bucket = "unknown" if coverage["missing_collection_intervals"] or through < deadline else "eligible_bad"
+        elif event[0]["state"] == "unknown":
+            bucket = "unknown"
+        elif (event[1] > deadline or event[0]["state"] not in allowed or event[0]["review"] == "rejected"):
+            bucket = "eligible_bad"
+        elif event[0]["review"] == "accepted":
+            bucket = "eligible_good"
+        else:
+            bucket = "unknown"
+        counts[bucket] += 1
+
+    return {
+        "schema_version": 1, "qualification": "REPORT_ONLY",
+        **{key: value[key] for key in (*sorted(identity), "definition_sha256", "policy_sha256")},
+        "window_start": start.isoformat(), "window_end": end.isoformat(), "observed_through": through.isoformat(),
+        "admitted_run_completion": counts, "missing_admitted_observations": missing,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Export sanitized controlled-cohort health metrics and operator status."
     )
-    parser.add_argument("--rollout", type=Path, required=True)
-    parser.add_argument("--thresholds", type=Path, required=True)
-    parser.add_argument("--prom-output", type=Path, required=True)
-    parser.add_argument("--status-output", type=Path, required=True)
+    parser.add_argument("--rollout", type=Path)
+    parser.add_argument("--thresholds", type=Path)
+    parser.add_argument("--prom-output", type=Path)
+    parser.add_argument("--status-output", type=Path)
+    parser.add_argument("--admission-observations", type=Path)
+    parser.add_argument("--admission-definition", type=Path)
+    parser.add_argument("--admission-policy", type=Path)
+    parser.add_argument("--admission-counts", type=Path)
     args = parser.parse_args()
+    source_paths = (args.admission_observations, args.admission_definition, args.admission_policy, args.admission_counts)
+    health_paths = (args.rollout, args.thresholds, args.prom_output, args.status_output)
+    if any(source_paths):
+        if not all(source_paths) or any(health_paths):
+            parser.error("Admission count mode requires observations, definition, policy and output only")
+        from scripts.ruke_pilot_eval import _read_json_and_sha256
+        from scripts.staging_release_evidence import StagingReleaseEvidenceError, write_private_json
+        try:
+            value, input_sha = _read_json_and_sha256(args.admission_observations)
+            definition, definition_sha = _read_json_and_sha256(args.admission_definition)
+            policy, policy_sha = _read_json_and_sha256(args.admission_policy)
+            report = reconcile_admitted_observations(value, definition, policy,
+                                                       definition_sha256=definition_sha, policy_sha256=policy_sha)
+            report["input_sha256"] = input_sha
+            write_private_json(args.admission_counts, report)
+        except (ValueError, OSError, OverflowError, StagingReleaseEvidenceError):
+            parser.error("Invalid admission evidence or existing count output; preserve original private receipt")
+        print(json.dumps({"qualification": "REPORT_ONLY", "admission_counts": str(args.admission_counts)}))
+        return
+    if not all(health_paths):
+        parser.error("Health export requires --rollout, --thresholds, --prom-output and --status-output")
 
     settings = Settings.from_env()
     rollout = load_rollout(args.rollout)

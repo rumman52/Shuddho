@@ -151,6 +151,7 @@ def collect_snapshot(settings: Settings, *, window_minutes: int, now: datetime |
             terminal_tasks = list(db.scalars(select(Task).where(
                 Task.owner_id.in_(owners),
                 Task.updated_at >= cutoff,
+                Task.updated_at < now,
                 Task.state.in_(TASK_TERMINAL),
             )).all())
             measured_tasks = [item for item in terminal_tasks if item.state != "cancelled"]
@@ -168,18 +169,28 @@ def collect_snapshot(settings: Settings, *, window_minutes: int, now: datetime |
                 ModelAttempt.owner_id.in_(owners),
                 ModelAttempt.created_at >= cutoff,
             )).all())
-            attempts = [item for item in all_attempts if item.state in MODEL_MEASURED]
+            attempts = [
+                item for item in all_attempts
+                if aware(item.created_at) < now and item.state in MODEL_MEASURED
+            ]
+            post_window_attempts = [item for item in all_attempts if aware(item.created_at) >= now]
             provider_failed = sum(item.state in {"failed", "unknown"} for item in attempts)
             latencies = [int(item.latency_ms) for item in attempts if item.latency_ms is not None]
             # charged_tokens starts as the conservative reservation and is replaced
             # by actual usage only after a known provider result. Include reserved
             # attempts so in-flight spend cannot disappear from the stop gate.
+            # Concurrent rows at/after the observation end are not outcome
+            # samples, but their allocated tokens still exert budget pressure.
+            # Report that subset separately; do not subtract it from the gate.
             tokens = sum(int(item.charged_tokens) for item in all_attempts)
             reserved_attempts = sum(item.state == "reserved" for item in all_attempts)
+            post_window_tokens = sum(int(item.charged_tokens) for item in post_window_attempts)
+            post_window_reserved_attempts = sum(item.state == "reserved" for item in post_window_attempts)
 
             agent_runs = list(db.scalars(select(AgentRun).where(
                 AgentRun.owner_id.in_(owners),
                 AgentRun.updated_at >= cutoff,
+                AgentRun.updated_at < now,
                 AgentRun.state.in_(AGENT_TERMINAL),
             )).all())
             # Keep the existing failed/completed denominator; terminal
@@ -250,6 +261,8 @@ def collect_snapshot(settings: Settings, *, window_minutes: int, now: datetime |
                 "p95_latency_ms": percentile95(latencies),
                 "window_tokens": tokens,
                 "reserved_attempts": reserved_attempts,
+                "post_window_tokens": post_window_tokens,
+                "post_window_reserved_attempts": post_window_reserved_attempts,
                 "active_leases": provider_capacity["active_calls"],
                 "reserved_lease_tokens": provider_capacity["reserved_tokens"],
                 "oldest_lease_age_seconds": provider_capacity["oldest_lease_age_seconds"],

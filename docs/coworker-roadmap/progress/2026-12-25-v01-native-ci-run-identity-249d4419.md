@@ -1,0 +1,8 @@
+# V-01 native governance CI run identity
+
+- Objective: Rukh-05 Pass A.3–4 and Day 10 require original exact-head check observations. The native policy gate previously accepted one GitHub Actions run URL for contradictory commit SHAs, including a control reusing the outer main CI run. A rerun retains the original GitHub commit (see [GitHub Actions rerun documentation](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)).
+- Base: `249d44198bd2bd8882f8780cc79d8a17bd0e47c9`; branch `work/rukh05-native-ci-run-identity`.
+- Reuse the current exact-repository URL validator. Bind the canonical run ID (independent of attempt suffix, trailing slash or repository casing) to one claimed commit across all native controls and the outer CI receipt. Reject inconsistent mappings while preserving valid same-commit observations and prior distinct PR/head and evidence-ref requirements.
+- Five false-ready controls reproduced before implementation; five now pass. A positive control retains same-head identity across retry URLs and distinct PR review states. Existing release policy, tests, check requirements and review authority unchanged.
+- Scope: offline consistency check of synthetic receipts. No prohibited merge test, new ruleset, hosted mutation, or production activation. Real independent authenticated native controls and actual staging evidence remain outstanding.
+- Repository verification: 1,649 passed in the selected frozen qualification suite, zero failures, errors or skips; all 12 mandatory module checks passed. No live governance or staging qualification claim.
