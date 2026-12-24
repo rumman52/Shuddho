@@ -21,7 +21,7 @@ if __package__ in {None, ""}:
 from scripts.cohort_release_gate import evaluate_release  # noqa: E402
 from scripts.release_contract import pilot_canonical_only_capabilities_disabled  # noqa: E402
 from scripts.ruke_pilot_eval import (  # noqa: E402
-    BUILD_DIGEST, OPERATED, REQUIRED_DAY9_CI, RUBRIC, canonical_sha256, operated_trace_ok,
+    BUILD_DIGEST, OPERATED, REQUIRED_DAY9_CI, RUBRIC, canonical_sha256, operated_trace_ok, operated_candidate_readback_ok,
     comparison_evidence_recorded, attempt_within_time_limit,
     validate_candidate_readbacks,
     _read_json_and_sha256 as read_bounded_json_with_sha,
@@ -404,7 +404,7 @@ def operated_proof_ok(kind: str, value: object, release: str, revision: str, dig
 def recovery_ok(
     value: object, release: str, revision: str, digest: str, *,
     manifest_sha256: str | None = None, run_started_at: str | None = None,
-    report_generated_at: str | None = None,
+    report_generated_at: str | None = None, candidate_manifest: dict | None = None,
 ) -> bool:
     """Verify precisely the recovery receipt shape emitted by the Day 9 evaluator.
 
@@ -459,7 +459,9 @@ def recovery_ok(
                 or (frozen_start is not None
                     and timestamp(row["observed_at"]) < frozen_start)
                 or (report_at is not None and timestamp(row["verified_at"]) > report_at)
-                or not operated_trace_ok(row, boundaries)):
+                or not operated_trace_ok(row, boundaries)
+                or (candidate_manifest is not None
+                    and not operated_candidate_readback_ok(row, candidate_manifest))):
             return False
         refs.add(evidence_ref)
     return not remaining
@@ -1604,6 +1606,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
             manifest_sha256=first_run.get("manifest_sha256", ""),
             run_started_at=first_run["run_started_at"],
             report_generated_at=first_run.get("generated_at", ""),
+            candidate_manifest=first_run,
         )
     )
     need("twenty_operated_recovery_scenarios", recovery_qualified)
