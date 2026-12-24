@@ -5,6 +5,7 @@ import json
 import math
 import os
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from pathlib import Path
 
 from sqlalchemy import and_, func, or_, select
@@ -93,8 +94,14 @@ def load_thresholds(path: Path) -> dict:
         raise CohortHealthError(
             f"Could not read cohort health thresholds: {type(error).__name__}"
         ) from None
+    return validate_thresholds(value)
+
+
+def validate_thresholds(value: dict) -> dict:
+    """Validate reviewed in-memory thresholds with the same contract as the CLI."""
     if not isinstance(value, dict) or set(value) != THRESHOLD_KEYS:
         raise CohortHealthError("Health thresholds must contain the exact documented key set.")
+    value = dict(value)
     integer_keys = {
         "window_minutes", "max_active_work_age_seconds", "min_task_samples",
         "min_provider_samples", "max_model_p95_latency_ms", "max_window_tokens",
@@ -290,6 +297,27 @@ def evaluate(snapshot: dict, rollout: dict, thresholds: dict) -> dict:
             "reason": reason,
         })
 
+    def check_failure_rate(section: str, counter: str, minimum_key: str,
+                           limit_key: str, reason: str) -> None:
+        row = snapshot[section]
+        samples = row["samples"]
+        if samples < thresholds[minimum_key] or samples == 0:
+            return
+        metric = f"{section}.failure_rate"
+        limit = thresholds[limit_key]
+        failed = row.get(counter)
+        reported = row.get("failure_rate")
+        # Reported rates are rounded for presentation, never for the STOP
+        # decision. Require the original measured counts and consistent display.
+        if (type(samples) is not int or type(failed) is not int
+                or not 0 <= failed <= samples
+                or type(reported) not in (int, float)
+                or reported != rate(failed, samples)):
+            breach(metric, None, limit, "Failure-rate evidence is inconsistent or incomplete.")
+            return
+        if Fraction(failed, samples) > Fraction(str(limit)):
+            breach(metric, failed / samples, limit, reason)
+
     if snapshot["cohort_members_configured"] > int(cohort.get("max_users", 0) or 0):
         breach(
             "cohort_members_configured",
@@ -301,13 +329,12 @@ def evaluate(snapshot: dict, rollout: dict, thresholds: dict) -> dict:
     if active_age > thresholds["max_active_work_age_seconds"]:
         breach("active.oldest_work_age_seconds", active_age, thresholds["max_active_work_age_seconds"], "Active work is older than the rollout limit.")
 
-    tasks = snapshot["tasks"]
-    if tasks["samples"] >= thresholds["min_task_samples"] and tasks["failure_rate"] is not None and tasks["failure_rate"] > thresholds["max_task_failure_rate"]:
-        breach("tasks.failure_rate", tasks["failure_rate"], thresholds["max_task_failure_rate"], "Task failure rate exceeded the rollout limit.")
+    check_failure_rate("tasks", "failed", "min_task_samples",
+                       "max_task_failure_rate", "Task failure rate exceeded the rollout limit.")
 
     provider = snapshot["provider"]
-    if provider["samples"] >= thresholds["min_provider_samples"] and provider["failure_rate"] is not None and provider["failure_rate"] > thresholds["max_provider_failure_rate"]:
-        breach("provider.failure_rate", provider["failure_rate"], thresholds["max_provider_failure_rate"], "Model/provider failure rate exceeded the rollout limit.")
+    check_failure_rate("provider", "failed_or_unknown", "min_provider_samples",
+                       "max_provider_failure_rate", "Model/provider failure rate exceeded the rollout limit.")
     if provider["p95_latency_ms"] is not None and provider["samples"] >= thresholds["min_provider_samples"] and provider["p95_latency_ms"] > thresholds["max_model_p95_latency_ms"]:
         breach("provider.p95_latency_ms", provider["p95_latency_ms"], thresholds["max_model_p95_latency_ms"], "Model p95 latency exceeded the rollout limit.")
     if provider["window_tokens"] > thresholds["max_window_tokens"]:
@@ -318,14 +345,12 @@ def evaluate(snapshot: dict, rollout: dict, thresholds: dict) -> dict:
         breach("storage.total_bytes", storage, thresholds["max_total_storage_bytes"], "Cohort storage exceeded the rollout limit.")
 
     if capabilities.get("agent_runtime") is True:
-        agents = snapshot["agents"]
-        if agents["samples"] >= thresholds["min_agent_samples"] and agents["failure_rate"] is not None and agents["failure_rate"] > thresholds["max_agent_failure_rate"]:
-            breach("agents.failure_rate", agents["failure_rate"], thresholds["max_agent_failure_rate"], "Agent failure rate exceeded the rollout limit.")
+        check_failure_rate("agents", "failed", "min_agent_samples",
+                           "max_agent_failure_rate", "Agent failure rate exceeded the rollout limit.")
 
     if capabilities.get("research") is True:
-        research = snapshot["research"]
-        if research["samples"] >= thresholds["min_research_samples"] and research["failure_rate"] is not None and research["failure_rate"] > thresholds["max_research_failure_rate"]:
-            breach("research.failure_rate", research["failure_rate"], thresholds["max_research_failure_rate"], "Research task failure rate exceeded the rollout limit.")
+        check_failure_rate("research", "failed", "min_research_samples",
+                           "max_research_failure_rate", "Research task failure rate exceeded the rollout limit.")
 
     if capabilities.get("actions") is True:
         actions = snapshot["actions"]
@@ -338,8 +363,8 @@ def evaluate(snapshot: dict, rollout: dict, thresholds: dict) -> dict:
         elif unresolved > thresholds["max_action_outcome_unknown"] and actions["outcome_unknown"] <= thresholds["max_action_outcome_unknown"]:
             breach("actions.unresolved_outcome_unknown", unresolved, thresholds["max_action_outcome_unknown"],
                    "Unresolved provider outcomes persist outside the observation window.")
-        if actions["samples"] >= thresholds["min_action_samples"] and actions["failure_rate"] is not None and actions["failure_rate"] > thresholds["max_action_failure_rate"]:
-            breach("actions.failure_rate", actions["failure_rate"], thresholds["max_action_failure_rate"], "Consequential action failure rate exceeded the rollout limit.")
+        check_failure_rate("actions", "failed_or_unknown", "min_action_samples",
+                           "max_action_failure_rate", "Consequential action failure rate exceeded the rollout limit.")
 
     rollback = rollout.get("rollback", {}) if isinstance(rollout, dict) else {}
     return {
