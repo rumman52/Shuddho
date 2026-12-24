@@ -916,6 +916,7 @@ def separate_pilot_authorization_ok(
     release: str, revision: str, digest: str, cohort_limit: object, *,
     rollout: dict, final_readbacks: object,
     cancellation: object, paused_schedule: object, owner_isolation: object,
+    schema: object, worker: object, model: object, quality: object,
     capacity: object = None, sli_evidence: object = None,
 ) -> bool:
     """Check two distinct, dated *claimed* owner decisions, never signer authenticity.
@@ -952,13 +953,19 @@ def separate_pilot_authorization_ok(
         return False
 
     # Both owner decisions must follow CI, the final golden/readback, and
-    # every required operated proof. Compare UTC instants, not text.
+    # every required operated proof, including the exact schema and worker
+    # receipts. The two live eval collectors emit generated_at (not a
+    # reviewer-created verified_at). Compare original UTC instants, not text.
     release_proofs = (ci, golden, rollback, final_readbacks,
-                      cancellation, paused_schedule, owner_isolation)
+                      cancellation, paused_schedule, owner_isolation, schema, worker)
     timestamps = [
         timestamp(row.get("verified_at")) if isinstance(row, dict) else None
         for row in release_proofs
     ]
+    timestamps.extend(
+        timestamp(row.get("generated_at")) if isinstance(row, dict) else None
+        for row in (model, quality)
+    )
     outer_stamp = timestamp(approval.get("verified_at"))
     if outer_stamp is None or any(stamp is None for stamp in timestamps):
         return False
@@ -1522,6 +1529,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         cancellation=artifacts.get("cancellation"),
         paused_schedule=artifacts.get("paused_schedule"),
         owner_isolation=artifacts.get("owner_isolation"),
+        schema=schema, worker=worker, model=model, quality=artifacts.get("quality"),
         capacity=capacity if capacity_qualified else None,
         sli_evidence=sli if sli_qualified else None,
     )
