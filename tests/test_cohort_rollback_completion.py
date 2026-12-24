@@ -165,3 +165,90 @@ def test_build_evidence_binds_rollout_and_post_status(monkeypatch, tmp_path):
     assert value["applied_switch"] == "SHUDDHO_COWORKER_ENABLED=false"
     assert value["artifact_sha256"]["rollout_manifest"] == rollback.sha256_file(rollout_path)
     assert value["artifact_sha256"]["operator_status"] == rollback.sha256_file(status_path)
+
+
+def _snapshot_inputs(tmp_path, monkeypatch):
+    import hashlib
+    from datetime import timedelta
+
+    now = datetime.now(timezone.utc)
+    rollout_path = tmp_path / "rollout.json"
+    rollout_path.write_text(json.dumps(rollout()))
+    status_path = tmp_path / "operator-status.json"
+    status_path.write_text(json.dumps({
+        "release_id": "coworker-cohort-001", "decision": "CONTINUE_COHORT", "breaches": [],
+        "generated_at": (now - timedelta(minutes=1)).isoformat(), "cohort_members_configured": 5,
+    }))
+    monkeypatch.setenv("SHUDDHO_COWORKER_ENABLED", "false")
+    monkeypatch.setattr(rollback, "cohort_counts", lambda *_: {"active_tasks": 0})
+    args = dict(settings=SimpleNamespace(), rollout=rollout(), rollout_path=rollout_path,
+                post_status_path=status_path, mode="global", deployment_reference="synthetic-rollback",
+                deployed_at=(now - timedelta(minutes=2)).isoformat())
+    hashes = {"rollout_manifest": hashlib.sha256(rollout_path.read_bytes()).hexdigest(),
+              "operator_status": hashlib.sha256(status_path.read_bytes()).hexdigest()}
+    return args, hashes
+
+
+def test_rollback_snapshot_digests_describe_the_bytes_actually_validated(tmp_path, monkeypatch):
+    args, hashes = _snapshot_inputs(tmp_path, monkeypatch)
+    validate = rollback.validate_post_status
+
+    def validated_then_replaced(*a, **k):
+        result = validate(*a, **k)
+        args["rollout_path"].write_text('{"release_id":"different"}')
+        args["post_status_path"].write_text('{"release_id":"different"}')
+        return result
+
+    monkeypatch.setattr(rollback, "validate_post_status", validated_then_replaced)
+    result = rollback.build_evidence(**args)
+    assert result["artifact_sha256"] == hashes
+
+
+@pytest.mark.parametrize("variant", ["duplicate-status", "duplicate-rollout", "wrong-rollout", "future-status"])
+def test_rollback_evidence_rejects_unbound_or_impossible_snapshot(tmp_path, monkeypatch, variant):
+    from datetime import timedelta
+
+    args, _ = _snapshot_inputs(tmp_path, monkeypatch)
+    if variant == "duplicate-status":
+        p = args["post_status_path"]
+        p.write_text('{"release_id":"different",' + p.read_text().lstrip()[1:])
+    elif variant == "duplicate-rollout":
+        p = args["rollout_path"]
+        p.write_text('{"release_id":"different",' + p.read_text().lstrip()[1:])
+    elif variant == "wrong-rollout":
+        args["rollout_path"].write_text(json.dumps({**rollout(), "release_id": "other"}))
+    else:
+        p = args["post_status_path"]
+        value = json.loads(p.read_text())
+        value["generated_at"] = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        p.write_text(json.dumps(value))
+    with pytest.raises(rollback.RollbackCompletionError):
+        rollback.build_evidence(**args)
+
+
+@pytest.mark.parametrize("variant", ["existing", "input-alias", "new"])
+def test_rollback_cli_preserves_original_private_evidence(tmp_path, monkeypatch, variant):
+    import stat
+    import sys
+
+    args, _ = _snapshot_inputs(tmp_path, monkeypatch)
+    output = args["post_status_path"] if variant == "input-alias" else tmp_path / "rollback.json"
+    if variant == "existing":
+        output.write_text("preserved receipt")
+    original = output.read_bytes() if output.exists() else None
+    monkeypatch.setattr(rollback.Settings, "from_env", lambda: SimpleNamespace())
+    monkeypatch.setattr(rollback, "build_evidence", lambda **_: {
+        "status": "rollback_completed", "mode": "global", "deployment_reference": "synthetic",
+    })
+    monkeypatch.setattr(sys, "argv", ["rollback", "--rollout", str(args["rollout_path"]),
+                                     "--post-status", str(args["post_status_path"]),
+                                     "--deployment-reference", "synthetic", "--deployed-at", args["deployed_at"],
+                                     "--output", str(output)])
+    if variant == "new":
+        rollback.main()
+        assert stat.S_IMODE(output.stat().st_mode) == 0o600
+    else:
+        with pytest.raises(SystemExit) as exc:
+            rollback.main()
+        assert exc.value.code == 1
+        assert output.read_bytes() == original

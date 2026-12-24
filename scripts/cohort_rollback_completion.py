@@ -10,6 +10,8 @@ from pathlib import Path
 from sqlalchemy import func, select
 
 from scripts.cohort_release_gate import load_rollout
+from scripts.ruke_pilot_eval import _read_json_and_sha256, canonical_sha256
+from scripts.staging_release_evidence import StagingReleaseEvidenceError, write_private_json
 from services.coworker.config import Settings, enabled as coworker_enabled
 from services.coworker.database import session_factory
 from services.coworker.models import (
@@ -49,13 +51,15 @@ class RollbackCompletionError(RuntimeError):
 
 
 def parse_time(value: str, label: str) -> datetime:
+    if not isinstance(value, str):
+        raise RollbackCompletionError(f"{label} must be an ISO-8601 timestamp.")
     try:
         result = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        if result.tzinfo is None:
+            raise RollbackCompletionError(f"{label} must include a timezone.")
+        return result.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         raise RollbackCompletionError(f"{label} must be an ISO-8601 timestamp.") from None
-    if result.tzinfo is None:
-        raise RollbackCompletionError(f"{label} must include a timezone.")
-    return result.astimezone(timezone.utc)
 
 
 def sha256_file(path: Path) -> str:
@@ -66,16 +70,21 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def load_json(path: Path, label: str) -> dict:
+def load_json_with_sha(path: Path, label: str) -> tuple[dict, str]:
+    """Read and hash the same bounded, strict source snapshot."""
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value, digest = _read_json_and_sha256(path)
     except (OSError, ValueError) as error:
         raise RollbackCompletionError(
             f"Could not read {label}: {type(error).__name__}"
         ) from None
     if not isinstance(value, dict):
         raise RollbackCompletionError(f"{label} must contain a JSON object.")
-    return value
+    return value, digest
+
+
+def load_json(path: Path, label: str) -> dict:
+    return load_json_with_sha(path, label)[0]
 
 
 def env_disabled(name: str) -> bool:
@@ -246,6 +255,8 @@ def validate_post_status(
         raise RollbackCompletionError(
             "Post-rollback operator status predates the rollback deployment."
         )
+    if generated > datetime.now(timezone.utc):
+        raise RollbackCompletionError("Post-rollback operator status is future-dated.")
     members = status.get("cohort_members_configured")
     if not isinstance(members, int) or isinstance(members, bool) or members < 1:
         raise RollbackCompletionError(
@@ -267,6 +278,10 @@ def build_evidence(
     deployment_reference: str,
     deployed_at: str,
 ) -> dict:
+    snapshot, rollout_digest = load_json_with_sha(rollout_path, "rollout manifest")
+    if canonical_sha256(snapshot) != canonical_sha256(rollout):
+        raise RollbackCompletionError("Rollout manifest differs from the reviewed snapshot.")
+    rollout = snapshot
     release_id = rollout.get("release_id")
     if not isinstance(release_id, str) or not release_id.strip():
         raise RollbackCompletionError("Rollout manifest release_id is required.")
@@ -275,14 +290,14 @@ def build_evidence(
             "deployment_reference must be non-empty and at most 500 characters."
         )
     deployment_time = parse_time(deployed_at, "deployed_at")
-    applied_switch = require_switch_state(mode, rollout)
-    counts = cohort_counts(settings, mode)
-    status = load_json(post_status_path, "post-rollback operator status")
+    status, status_digest = load_json_with_sha(post_status_path, "post-rollback operator status")
     status_summary = validate_post_status(
         status,
         release_id=release_id,
         deployed_at=deployment_time,
     )
+    applied_switch = require_switch_state(mode, rollout)
+    counts = cohort_counts(settings, mode)
     return {
         "schema_version": 1,
         "release_id": release_id,
@@ -295,8 +310,8 @@ def build_evidence(
         "drain": counts,
         "post_rollback_health": status_summary,
         "artifact_sha256": {
-            "rollout_manifest": sha256_file(rollout_path),
-            "operator_status": sha256_file(post_status_path),
+            "rollout_manifest": rollout_digest,
+            "operator_status": status_digest,
         },
     }
 
@@ -325,14 +340,14 @@ def main() -> None:
             deployment_reference=args.deployment_reference,
             deployed_at=args.deployed_at,
         )
-        args.output.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+        write_private_json(args.output, evidence)
         print(json.dumps({
             "written": str(args.output),
             "status": evidence["status"],
             "mode": evidence["mode"],
             "deployment_reference": evidence["deployment_reference"],
         }, indent=2))
-    except (RollbackCompletionError, OSError, ValueError) as error:
+    except (RollbackCompletionError, StagingReleaseEvidenceError, OSError, ValueError) as error:
         print(json.dumps({"status": "failed", "error": str(error)}, indent=2))
         raise SystemExit(1) from None
 
