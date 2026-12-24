@@ -49,7 +49,7 @@ def _synthetic_canonical_suite(kind):
             row.update(skill_id=case["skill_id"], task_type=case["expected_task_type"],
                        facts_total=len(case["required_terms"]), facts_matched=len(case["required_terms"]))
         rows.append(row)
-    return {**proof(), "provider_model": "model-r", "mode": "live-runtime-v3" if kind == "model" else "live",
+    return {**proof(), "generated_at": NOW, "provider_model": "model-r", "mode": "live-runtime-v3" if kind == "model" else "live",
             "fixture_sha256": hashlib.sha256(raw).hexdigest(), "cases": len(rows),
             "evaluated_cases": len(rows), "results": rows}
 
@@ -418,6 +418,18 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
     artifacts["final_runtime_readbacks"] = {
         **proof(), "evidence_ref": "sha256:" + "8" * 64,
         "readbacks": deepcopy(readbacks),
+        "editor_readback": {
+            **proof(), "verified_at": (day10.timestamp(RESTORED) + timedelta(seconds=30)).isoformat(),
+            "evidence_ref": "sha256:" + "9" * 64,
+            "schema_version": 1, "frontend_origin": "https://rukhai.vercel.app",
+            "backend_path": "/backend", "deployment_reference": "synthetic:editor-deployment",
+            "backend_deployment_reference": "synthetic:correlated-backend",
+            "api_build_digest": api["build_digest"],
+            "manifest": {"schema_version": 1, "app": "shuddho-web-editor",
+                         "source_revision": REV, "coworker_enabled": True,
+                         "microsoft_actions_enabled": False},
+            "proxy_runtime": deepcopy({k: v for k, v in api.items() if k != "build_digest"}),
+        },
     }
     # Day 9 embeds the same original recovery object in its first-run report
     # and exports a separate Day 10 recovery file.
@@ -440,6 +452,71 @@ def decision(monkeypatch, rollout=None, artifacts=None):
         rollout, artifacts = evidence()
     monkeypatch.setattr(day10, "evaluate_release", lambda *a, **k: {"decision": "GO_CONTROLLED_COHORT"})
     return day10.decide(rollout, HASH, revision=REV, artifacts=artifacts)
+
+
+@pytest.mark.parametrize("variant", [
+    "missing", "stale-editor", "wrong-app", "unknown-field", "coworker-off",
+    "microsoft-unapproved", "wrong-origin", "wrong-path", "proxy-revision",
+    "proxy-environment", "proxy-flag", "proxy-provider", "proxy-registry",
+    "wrong-image", "missing-deployment", "wrong-release", "no-receipt",
+    "early-observation", "late-observation",
+])
+def test_editor_readback_is_required_and_bound_to_final_candidate(monkeypatch, variant):
+    rollout, artifacts = evidence()
+    final = artifacts["final_runtime_readbacks"]
+    editor = final["editor_readback"]
+    if variant == "missing":
+        del final["editor_readback"]
+    elif variant == "stale-editor":
+        editor["manifest"]["source_revision"] = "b" * 40
+    elif variant == "wrong-app":
+        editor["manifest"]["app"] = "other"
+    elif variant == "unknown-field":
+        editor["manifest"]["extra"] = True
+    elif variant == "coworker-off":
+        editor["manifest"]["coworker_enabled"] = False
+    elif variant == "microsoft-unapproved":
+        editor["manifest"]["microsoft_actions_enabled"] = True
+    elif variant == "wrong-origin":
+        editor["frontend_origin"] = "https://other.example.test"
+    elif variant == "wrong-path":
+        editor["backend_path"] = "/"
+    elif variant == "proxy-revision":
+        editor["proxy_runtime"]["source_revision"] = "b" * 40
+    elif variant == "proxy-environment":
+        editor["proxy_runtime"]["environment"] = "staging"
+    elif variant == "proxy-flag":
+        editor["proxy_runtime"]["capabilities"]["coworker"] = 1
+    elif variant == "proxy-provider":
+        editor["proxy_runtime"]["action_providers"] = ["microsoft"]
+    elif variant == "proxy-registry":
+        editor["proxy_runtime"]["reviewed_skills"] = {}
+    elif variant == "wrong-image":
+        editor["api_build_digest"] = "sha256:" + "3" * 64
+    elif variant == "missing-deployment":
+        editor["backend_deployment_reference"] = ""
+    elif variant == "wrong-release":
+        editor["release_id"] = "other"
+    elif variant == "no-receipt":
+        editor["evidence_ref"] = "not-a-digest"
+    elif variant == "early-observation":
+        editor["verified_at"] = STARTED
+    else:
+        editor["verified_at"] = (day10.timestamp(NOW) + timedelta(seconds=1)).isoformat()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "final_editor_matches_frozen_candidate" in result["blockers"]
+    assert result["scorecard"]["editor_readback_sha256"] is None
+    assert result["pilot_activated"] is False
+
+
+def test_editor_readback_digest_retained_for_current_pilot_decision(monkeypatch):
+    rollout, artifacts = evidence()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert result["scorecard"]["editor_readback_sha256"] == day10.canonical_sha256(
+        artifacts["final_runtime_readbacks"]["editor_readback"])
+    assert result["pilot_activated"] is False
 
 
 def test_not_a_production_activation_even_when_qualified(monkeypatch):
@@ -2555,6 +2632,45 @@ def test_day10_native_release_controls_required(monkeypatch, variant):
     assert "strict_native_release_governance" in result["blockers"]
 
 
+@pytest.mark.parametrize("variant", ["same-url", "attempt-url", "case-alias", "outer-ci", "outer-ci-attempt"])
+def test_native_governance_rejects_one_ci_run_claimed_for_different_heads(monkeypatch, variant):
+    rollout, artifacts = evidence()
+    ci = artifacts["ci"]
+    controls = ci["native_governance"]["controls"]
+    first_url = controls[0]["workflow_run_url"]
+    assert controls[0]["head_sha"] != controls[1]["head_sha"]
+    if variant == "same-url":
+        controls[1]["workflow_run_url"] = first_url
+    elif variant == "attempt-url":
+        controls[1]["workflow_run_url"] = first_url + "/attempts/2/"
+    elif variant == "case-alias":
+        controls[1]["workflow_run_url"] = first_url.replace("rumman52/Shuddho", "RUMMAN52/shuddho")
+    elif variant == "outer-ci":
+        controls[0]["workflow_run_url"] = ci["workflow_run_url"]
+    else:
+        controls[0]["workflow_run_url"] = ci["workflow_run_url"] + "/attempts/3"
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "strict_native_release_governance" in result["blockers"]
+    assert result["pilot_activated"] is False
+
+
+def test_native_governance_keeps_consistent_run_identity_across_attempt_urls(monkeypatch):
+    rollout, artifacts = evidence()
+    ci = artifacts["ci"]
+    controls = ci["native_governance"]["controls"]
+    # Separate PR review states may share an exact commit and its check run.
+    # Retry URLs must not create a second identity for that same run/head.
+    controls[2].update(
+        head_sha=controls[0]["head_sha"], checks_head_sha=controls[0]["head_sha"],
+        workflow_run_url=controls[0]["workflow_run_url"] + "/attempts/2/",
+    )
+    ci["workflow_run_url"] += "/attempts/3"
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert result["pilot_activated"] is False
+
+
 def test_day10_qualified_native_evidence_digest_is_preserved(monkeypatch):
     rollout, artifacts = evidence()
     result = decision(monkeypatch, rollout, artifacts)
@@ -2604,6 +2720,52 @@ def _synthetic_sli(first):
     }
     report["input_sha256"] = "1" * 64
     return {"report": report, "verified_at": "2026-09-02T00:01:00Z"}
+
+
+@pytest.mark.parametrize("metric", ["writing_review", "coworker_read_admission",
+                                     "admitted_run_completion", "scheduled_timeliness"])
+def test_day10_sli_rejects_zero_eligible_denominator_even_when_counts_reconcile(monkeypatch, metric):
+    from test_core_agent_observability import _sli_fixture
+    from scripts.core_agent_observability import summarize_sli_evidence
+
+    rollout, artifacts = evidence()
+    evidence_sli = _synthetic_sli(artifacts["day9_first_run"])
+    counts = _sli_fixture()
+    counts.update(revision=REV, rollout_manifest_sha256=HASH, window_end="2026-09-02T00:00:00Z")
+    is_route = metric in counts["request_availability"]
+    row = counts["request_availability"][metric] if is_route else counts[metric]
+    row.update(eligible_good=0, eligible_bad=0, total_observed=sum(row["excluded"].values()))
+    report = summarize_sli_evidence(counts)
+    measured = report["request_availability"]["by_route"][metric] if is_route else report[metric]
+    assert measured["counts_reconciled"] is True and measured["coverage_complete"] is True
+    assert measured["eligible"] == 0 and measured["ratio"] is None
+    report.update(provenance=evidence_sli["report"]["provenance"], input_sha256="1" * 64)
+    artifacts["sli_evidence"] = {"report": report, "verified_at": evidence_sli["verified_at"]}
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "reviewed_candidate_sli_evidence" in result["blockers"]
+
+
+@pytest.mark.parametrize("mutation", ["missing-ratio", "wrong-ratio", "wrong-denominator",
+                                      "boolean-count", "negative-count"])
+def test_day10_sli_review_requires_consistent_measured_ratio(monkeypatch, mutation):
+    rollout, artifacts = evidence()
+    evidence_sli = _synthetic_sli(artifacts["day9_first_run"])
+    row = evidence_sli["report"]["admitted_run_completion"]
+    if mutation == "missing-ratio":
+        row["ratio"] = None
+    elif mutation == "wrong-ratio":
+        row["ratio"] = 1
+    elif mutation == "wrong-denominator":
+        row["eligible"] += 1
+    elif mutation == "boolean-count":
+        row["eligible_bad"] = True
+    elif mutation == "negative-count":
+        row["eligible_good"] = -1
+    artifacts["sli_evidence"] = evidence_sli
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "reviewed_candidate_sli_evidence" in result["blockers"]
 
 
 def test_day10_sli_keeps_short_window_target_unmeasured(monkeypatch):
@@ -2712,3 +2874,40 @@ def test_final_golden_execution_cutoff_compares_instants_across_timezones(monkey
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     assert result["pilot_activated"] is False
+
+
+@pytest.mark.parametrize("late_artifact,field", [
+    ("schema", "verified_at"), ("worker", "verified_at"),
+    ("model", "generated_at"), ("quality", "generated_at"),
+])
+@pytest.mark.parametrize("signer", ["founder_decision", "owner_c_decision"])
+def test_final_signoff_must_follow_runtime_and_live_suite_evidence(monkeypatch, late_artifact, field, signer):
+    rollout, artifacts = evidence()
+    earlier = (datetime.fromisoformat(NOW) - timedelta(seconds=1)).isoformat()
+    for key in ("ci", "golden", "final_runtime_readbacks", "schema", "worker", *day10.PROOFS):
+        artifacts[key]["verified_at"] = earlier
+    for key in ("model", "quality"):
+        artifacts[key]["generated_at"] = earlier
+    artifacts[late_artifact][field] = NOW
+    artifacts["approval"][signer]["verified_at"] = earlier
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "STAGING_ONLY"
+    assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]
+    assert result["pilot_authorization_claim"] is None
+    assert result["pilot_activated"] is False
+    artifacts["approval"][signer]["verified_at"] = NOW
+    assert decision(monkeypatch, rollout, artifacts)["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+
+
+@pytest.mark.parametrize("kind", ["model", "quality"])
+@pytest.mark.parametrize("stamp", [None, "bad-date", "2026-11-12T00:00:00", "2999-01-01T00:00:00Z"])
+def test_final_signoff_requires_valid_original_live_suite_generation_time(monkeypatch, kind, stamp):
+    rollout, artifacts = evidence()
+    if stamp is None:
+        artifacts[kind].pop("generated_at")
+    else:
+        artifacts[kind]["generated_at"] = stamp
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "STAGING_ONLY"
+    assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]
+    assert result["pilot_authorization_claim"] is None

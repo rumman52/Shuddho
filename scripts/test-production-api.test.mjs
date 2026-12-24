@@ -11,9 +11,13 @@ const preload = path.join(dir, "mock-fetch.mjs");
 writeFileSync(preload, [
   'globalThis.fetch = async (url, options = {}) => {',
   ' const method = options.method ?? "GET";',
-  ' console.log("SMOKE_REQUEST " + JSON.stringify({url:String(url),method,redirect:options.redirect,body:options.body ?? null}));',
+  ' console.log("SMOKE_REQUEST " + JSON.stringify({url:String(url),method,redirect:options.redirect,cache:options.cache ?? null,body:options.body ?? null}));',
   ' const path = new URL(url).pathname; const via = path.startsWith("/backend/"); const route = via ? path.slice(8) : path;',
   ' if (process.env.MOCK_THROW_SECRET === "1") throw new Error("api-key=DO_NOT_ECHO_IN_DIAGNOSTIC");',
+  ' if (route === "/shuddho-rollout-manifest.json") {',
+  '  const manifest = {schema_version:1,app:"shuddho-web-editor",source_revision:"a".repeat(40),coworker_enabled:true,microsoft_actions_enabled:false,...JSON.parse(process.env.MOCK_EDITOR_MANIFEST ?? "{}")};',
+  '  return new Response(JSON.stringify(manifest),{status:Number(process.env.MOCK_EDITOR_STATUS ?? "200"),headers:{"content-type":process.env.MOCK_EDITOR_TYPE ?? "application/json"}});',
+  ' }',
   ' const status = process.env.MOCK_FAIL_VERSION === "1" && route === "/version" ? 503 : process.env.MOCK_REDIRECT === "1" && route === "/health" ? 302 : 200;',
   ' const data = route === "/health" ? {ok:process.env.MOCK_BAD_HEALTH !== "1",service:"shuddho-api",status:"ok",degraded_reasons:[],secret:"DO_NOT_ECHO_API_PAYLOAD",...JSON.parse(process.env.MOCK_HEALTH_OVERRIDES ?? "{}")} : route === "/version" ? {commit:process.env.MOCK_BAD_SHA === "1" ? "unknown" : via && process.env.MOCK_PROXY_MISMATCH === "1" ? "b".repeat(40) : "a".repeat(40)} : route === "/api/llm/debug" ? {provider:process.env.MOCK_WRONG_PROVIDER === "1" ? "gemma" : "deepseek",model:"deepseek-flash",configured:process.env.MOCK_MISSING_KEY !== "1",enabled:true,api_key_present:process.env.MOCK_MISSING_KEY !== "1"} : {diagnostics:{llm:{attempted:false}},suggestions:[],...(JSON.parse(options.body ?? "{}").options?.includeLLM ? {llm_requested:true,llm_attempted:true,llm_used:process.env.MOCK_PROVIDER_FAILURE !== "1",llm_status:process.env.MOCK_PROVIDER_FAILURE === "1" ? "missing_key" : "completed",llm_provider:process.env.MOCK_WRONG_PROVIDER === "1" ? "gemma" : "deepseek",llm_model:"deepseek-flash"} : {})};',
   ' return new Response(JSON.stringify(data),{status,headers:{"content-type":"application/json"}});',
@@ -130,9 +134,40 @@ test("frontend smoke checks the canonical /backend route against the direct sour
     ["GET","https://shuddho-api.onrender.com/version"],
     ["GET","https://rukhai.vercel.app/backend/health"],
     ["GET","https://rukhai.vercel.app/backend/version"],
+    ["GET","https://rukhai.vercel.app/shuddho-rollout-manifest.json"],
   ]);
-  assert.equal(JSON.parse(p.stdout.trim().split("\n").at(-1)).frontend_proxy_verified,true);
+  const summary = JSON.parse(p.stdout.trim().split("\n").at(-1));
+  assert.equal(summary.frontend_proxy_verified,true);
+  assert.equal(summary.frontend_manifest_verified,true);
+  assert.equal(summary.frontend_source_revision,"a".repeat(40));
+  assert.equal(summary.frontend_coworker_enabled,true);
+  assert.equal(summary.frontend_microsoft_actions_enabled,false);
+  assert.equal(summary.release_qualified,false);
+  assert.equal(p.records.at(-1).cache,"no-store");
+  assert.ok(p.records.every(x=>x.redirect==="manual"));
 });
+for (const [label, env] of [
+  ["stale build", {MOCK_EDITOR_MANIFEST:JSON.stringify({source_revision:"b".repeat(40)})}],
+  ["unknown build", {MOCK_EDITOR_MANIFEST:JSON.stringify({source_revision:"unknown"})}],
+  ["short build", {MOCK_EDITOR_MANIFEST:JSON.stringify({source_revision:"a".repeat(7)})}],
+  ["wrong application", {MOCK_EDITOR_MANIFEST:JSON.stringify({app:"other"})}],
+  ["wrong schema", {MOCK_EDITOR_MANIFEST:JSON.stringify({schema_version:2})}],
+  ["nonboolean flag", {MOCK_EDITOR_MANIFEST:JSON.stringify({coworker_enabled:"true"})}],
+  ["unexpected fields", {MOCK_EDITOR_MANIFEST:JSON.stringify({secret:"DO_NOT_ECHO_EDITOR_PAYLOAD"})}],
+  ["missing manifest", {MOCK_EDITOR_STATUS:"404"}],
+  ["redirect", {MOCK_EDITOR_STATUS:"302"}],
+  ["HTML fallback", {MOCK_EDITOR_TYPE:"text/html"}],
+]) {
+  test(`frontend smoke fails closed on ${label} before any POST`, () => {
+    const p = run(["--via-frontend","--allow-synthetic-analysis"],env);
+    assert.notEqual(p.status,0,p.stdout);
+    assert.equal(p.records.filter(x=>x.method==="POST").length,0);
+    assert.ok(p.records.some(x=>x.url==="https://rukhai.vercel.app/shuddho-rollout-manifest.json"));
+    assert.ok(!p.stdout.includes("DO_NOT_ECHO_EDITOR_PAYLOAD"));
+    assert.ok(!p.stderr.includes("DO_NOT_ECHO_EDITOR_PAYLOAD"));
+  });
+}
+
 test("frontend proxy mismatch blocks synthetic inference before POST", () => {
   const p = run(["--via-frontend","--allow-synthetic-analysis"],{MOCK_PROXY_MISMATCH:"1"});
   assert.notEqual(p.status,0);
