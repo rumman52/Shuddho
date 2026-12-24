@@ -140,6 +140,11 @@ uv run --extra coworker python scripts/day10_release_decision.py \
   --capacity-simulated-report /secure/pilot/simulated-report.json \
   --capacity-live-report /secure/pilot/live-provider-report.json \
   --capacity-operator-status /secure/pilot/post-load-staging-health.json \
+  --sli-report /secure/qualification/observed-sli-summary.json \
+  --sli-input /secure/qualification/observed-sli-counts.json \
+  --sli-definition /secure/qualification/reviewed-sli-definition.json \
+  --sli-source-receipt /secure/qualification/independent-source-receipt.json \
+  --sli-candidate-manifest /secure/qualification/sli-candidate-runtime.json \
   --staging /secure/release/staging-evidence.json \
   --model /secure/release/live-planner-eval.json \
   --quality /secure/release/live-curated-quality-eval.json \
@@ -279,3 +284,24 @@ observations block the pilot even when CI succeeds. The CLI cannot authenticate
 the operator or prove GitHub enforced the policy; actual administrator-reviewed
 evidence remains independently required. No native merge, rule modification,
 staging, or pilot activation is performed.
+
+
+### Required reviewed SLI observations
+
+Supply all five original SLI files produced using the schema-version 2
+candidate-bound procedure in [COWORKER_SLO.md](COWORKER_SLO.md), alongside the
+same rollout. Day 10 recomputes the report from bounded original reads, compares
+its canonical content, retains the raw report digest, and matches the runtime
+identity digest to the original Day 9 candidate. Missing or partial inputs,
+changed report contents, unreconciled counts, unknown observations, missing
+collection intervals, or a different runtime identity block pilot readiness.
+Owner approvals must follow independent verification of the observations.
+The downstream pilot access verifier requires the report artifact digest.
+
+Keep all three denominators and incident/exclusion counts separate. A shorter
+window, or a complete window with no eligible observations, cannot establish
+99.9% availability. The SLI result remains REPORT_ONLY, not activation,
+and the 30-day target is not an additional pre-pilot duration requirement.
+Original private reports remain authoritative for incomplete measurements.
+Do not fabricate reviewed references or authenticate reviewers through this
+offline tool; no telemetry is enabled by these commands.
