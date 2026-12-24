@@ -43,8 +43,8 @@ It measures:
 - model tokens charged in the window;
 - Agent run failure rate;
 - Research task failure rate when Research is enabled;
-- consequential-action failure/unknown rate when actions are enabled;
-- count of `outcome_unknown` actions;
+- consequential-action failure/unknown rate when actions are enabled, based on terminal completion in the observation window (legacy rows without a completion timestamp retain creation-time classification);
+- windowed `outcome_unknown` count and separate all-time count of currently unresolved `outcome_unknown` actions for the configured cohort, irrespective of their creation/completion dates;
 - total Coworker storage bytes held by cohort accounts.
 
 ## Default first-cohort stop thresholds
@@ -60,7 +60,8 @@ Notable defaults:
 - more than 250k model tokens in a 15-minute window → STOP;
 - Agent failure rate >20% after at least 3 terminal runs → STOP;
 - Research failure rate >20% after at least 3 Research tasks when enabled → STOP;
-- any consequential action with `outcome_unknown` → STOP;
+- any consequential action with `outcome_unknown` → STOP when actions are enabled; unresolved outcomes do not age out when the observation window advances;
+- absent/unverified all-time uncertainty count → STOP when actions are enabled; obtain fresh collection rather than inferring zero from a legacy report;
 - consequential-action failure/unknown rate >10% when actions are enabled → STOP;
 - configured backend cohort larger than the approved rollout manifest → STOP.
 

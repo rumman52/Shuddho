@@ -113,3 +113,32 @@ availability target remain separate and observed-only. No SLI or capacity
 result substitutes for safety, recovery, governance or the final pilot
 authorization. Missing intervals and unknown or zero denominators never
 become a 100% availability measurement.
+
+### Match the complete frozen runtime identity
+
+Release revision and rollout alone do not establish that API/worker images,
+schema and model remained fixed. For the candidate-specific handoff, also pass
+`--sli-candidate-manifest /secure/qualification/sli-candidate-runtime.json`.
+This is a sanitized schema-version 2 runtime envelope, with exactly
+`schema_version`, `release_id`, `candidate_revision`, `candidate_model`,
+`rollout_manifest_sha256` and `candidate_identity`. Copy the independently
+reviewed runtime identity from the frozen candidate without any heldout inputs,
+answers, reviewer identities or custody material. The existing Day 9 runtime
+validator checks the API/worker source and image digests, exact schema,
+provider/model, registries, context budget, all 43 capability flags, canonical-only
+disabled flag and readback digests. The rollout capability booleans must match.
+
+Use integer schema version 2 for both the reviewed definition and the independent
+source receipt, adding `candidate_manifest_sha256` to each (SHA-256 of the
+actual sanitized runtime-envelope bytes). The existing aggregate and definition
+hashes and review chronology remain mandatory. A changed/missing envelope,
+mismatched identity/flags or omitted binding prevents the bound report.
+
+Version 1 definition/receipt pairs remain readable, with
+`candidate_identity_status: UNVERIFIED`; they must not be used to claim the
+complete frozen runtime was observed. Version 2 records
+`MATCHED_FROZEN_CANDIDATE`, the exact envelope SHA and canonical runtime identity
+SHA for comparison against the independently owned Day 10 release.
+This is structural matching only, not independent attestation of the runtime,
+not a measured 99.9% claim, and not pilot approval. If candidate identity changes
+during the window, preserve separate aggregates and obtain new reviewed evidence.

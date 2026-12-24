@@ -51,6 +51,14 @@ def ready_files(tmp_path: Path, monkeypatch):
     rollout_path.write_text(json.dumps(rollout), encoding="utf-8")
     digest = hashlib.sha256(rollout_path.read_bytes()).hexdigest()
     decision = {
+        "schema_version": 1,
+        "scorecard": {
+            "day8_selected_profile": "baseline",
+            "day8_freeze_sha256": "1" * 64,
+            "day8_development_artifact_sha256": "2" * 64,
+            "day9_first_run_artifact_sha256": "3" * 64,
+            "final_runtime_readbacks_artifact_sha256": "4" * 64,
+        },
         "decision": "READY_FOR_OWNER_CONTROLLED_PILOT",
         "canonical_decision": "GO_CONTROLLED_COHORT",
         "pilot_activated": False,
@@ -695,6 +703,34 @@ def test_pilot_live_evidence_is_strict_bounded_and_streamed(target, variant):
         assert selected.consumed < len(raw)
 
 
+@pytest.mark.parametrize("field,value", [
+    ("day8_selected_profile", None),
+    ("day8_selected_profile", "unreviewed_profile"),
+    ("day8_selected_profile", []),
+    ("day8_freeze_sha256", None),
+    ("day8_freeze_sha256", "short"),
+    ("day8_development_artifact_sha256", None),
+    ("day8_development_artifact_sha256", True),
+    ("day9_first_run_artifact_sha256", None),
+    ("final_runtime_readbacks_artifact_sha256", None),
+])
+def test_pilot_requires_current_measured_release_scorecard(tmp_path, monkeypatch, field, value):
+    rollout, decision_path, decision = ready_files(tmp_path, monkeypatch)
+    decision["scorecard"][field] = value
+    decision_path.write_text(json.dumps(decision), encoding="utf-8")
+    with pytest.raises(pilot.PilotVerificationFailure, match="scorecard"):
+        pilot.require_release_decision(rollout, decision_path, REV)
+
+
+@pytest.mark.parametrize("scorecard", [None, {}, [], "legacy"])
+def test_pilot_rejects_legacy_ready_decision_without_scorecard(tmp_path, monkeypatch, scorecard):
+    rollout, decision_path, decision = ready_files(tmp_path, monkeypatch)
+    decision["scorecard"] = scorecard
+    decision_path.write_text(json.dumps(decision), encoding="utf-8")
+    with pytest.raises(pilot.PilotVerificationFailure, match="scorecard"):
+        pilot.require_release_decision(rollout, decision_path, REV)
+
+
 def test_pilot_requires_final_reviewed_skill_digest_in_decision(tmp_path, monkeypatch):
     rollout, decision_path, decision = ready_files(tmp_path, monkeypatch)
     decision.pop("reviewed_skills_sha256")
@@ -742,6 +778,7 @@ def test_admission_cli_binds_live_registry_to_day10(tmp_path, monkeypatch, varia
         assert result == 0
         assert report["status"] == "passed"
         assert report["reviewed_skills_sha256"] == SKILL_DIGEST
+        assert report["day10_decision_sha256"] == hashlib.sha256(decision_path.read_bytes()).hexdigest()
         assert probes == [True]
     else:
         assert result == 1

@@ -162,6 +162,7 @@ def render_openmetrics(result: dict) -> str:
     add(sample("shuddho_coworker_cohort_action_samples", "Measured consequential actions in the current observation window.", actions["samples"]))
     add(sample("shuddho_coworker_cohort_actions_failed_or_unknown", "Failed or unknown-outcome consequential actions in the current observation window.", actions["failed_or_unknown"]))
     add(sample("shuddho_coworker_cohort_actions_outcome_unknown", "Consequential actions with uncertain provider outcome in the current observation window.", actions["outcome_unknown"]))
+    add(sample("shuddho_coworker_cohort_actions_unresolved_outcome_unknown", "All currently unresolved consequential provider outcomes for cohort accounts, independent of observation window.", actions.get("unresolved_outcome_unknown")))
     add(sample("shuddho_coworker_cohort_action_failure_ratio", "Consequential action failed-or-unknown ratio in the current observation window.", actions["failure_rate"]))
 
     add(sample("shuddho_coworker_cohort_storage_bytes", "Total Coworker storage bytes held by configured cohort accounts.", snapshot["storage"]["total_bytes"]))
