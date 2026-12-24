@@ -417,6 +417,18 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
     artifacts["final_runtime_readbacks"] = {
         **proof(), "evidence_ref": "sha256:" + "8" * 64,
         "readbacks": deepcopy(readbacks),
+        "editor_readback": {
+            **proof(), "verified_at": (day10.timestamp(RESTORED) + timedelta(seconds=30)).isoformat(),
+            "evidence_ref": "sha256:" + "9" * 64,
+            "schema_version": 1, "frontend_origin": "https://rukhai.vercel.app",
+            "backend_path": "/backend", "deployment_reference": "synthetic:editor-deployment",
+            "backend_deployment_reference": "synthetic:correlated-backend",
+            "api_build_digest": api["build_digest"],
+            "manifest": {"schema_version": 1, "app": "shuddho-web-editor",
+                         "source_revision": REV, "coworker_enabled": True,
+                         "microsoft_actions_enabled": False},
+            "proxy_runtime": deepcopy({k: v for k, v in api.items() if k != "build_digest"}),
+        },
     }
     # Day 9 embeds the same original recovery object in its first-run report
     # and exports a separate Day 10 recovery file.
@@ -439,6 +451,71 @@ def decision(monkeypatch, rollout=None, artifacts=None):
         rollout, artifacts = evidence()
     monkeypatch.setattr(day10, "evaluate_release", lambda *a, **k: {"decision": "GO_CONTROLLED_COHORT"})
     return day10.decide(rollout, HASH, revision=REV, artifacts=artifacts)
+
+
+@pytest.mark.parametrize("variant", [
+    "missing", "stale-editor", "wrong-app", "unknown-field", "coworker-off",
+    "microsoft-unapproved", "wrong-origin", "wrong-path", "proxy-revision",
+    "proxy-environment", "proxy-flag", "proxy-provider", "proxy-registry",
+    "wrong-image", "missing-deployment", "wrong-release", "no-receipt",
+    "early-observation", "late-observation",
+])
+def test_editor_readback_is_required_and_bound_to_final_candidate(monkeypatch, variant):
+    rollout, artifacts = evidence()
+    final = artifacts["final_runtime_readbacks"]
+    editor = final["editor_readback"]
+    if variant == "missing":
+        del final["editor_readback"]
+    elif variant == "stale-editor":
+        editor["manifest"]["source_revision"] = "b" * 40
+    elif variant == "wrong-app":
+        editor["manifest"]["app"] = "other"
+    elif variant == "unknown-field":
+        editor["manifest"]["extra"] = True
+    elif variant == "coworker-off":
+        editor["manifest"]["coworker_enabled"] = False
+    elif variant == "microsoft-unapproved":
+        editor["manifest"]["microsoft_actions_enabled"] = True
+    elif variant == "wrong-origin":
+        editor["frontend_origin"] = "https://other.example.test"
+    elif variant == "wrong-path":
+        editor["backend_path"] = "/"
+    elif variant == "proxy-revision":
+        editor["proxy_runtime"]["source_revision"] = "b" * 40
+    elif variant == "proxy-environment":
+        editor["proxy_runtime"]["environment"] = "staging"
+    elif variant == "proxy-flag":
+        editor["proxy_runtime"]["capabilities"]["coworker"] = 1
+    elif variant == "proxy-provider":
+        editor["proxy_runtime"]["action_providers"] = ["microsoft"]
+    elif variant == "proxy-registry":
+        editor["proxy_runtime"]["reviewed_skills"] = {}
+    elif variant == "wrong-image":
+        editor["api_build_digest"] = "sha256:" + "3" * 64
+    elif variant == "missing-deployment":
+        editor["backend_deployment_reference"] = ""
+    elif variant == "wrong-release":
+        editor["release_id"] = "other"
+    elif variant == "no-receipt":
+        editor["evidence_ref"] = "not-a-digest"
+    elif variant == "early-observation":
+        editor["verified_at"] = STARTED
+    else:
+        editor["verified_at"] = (day10.timestamp(NOW) + timedelta(seconds=1)).isoformat()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "final_editor_matches_frozen_candidate" in result["blockers"]
+    assert result["scorecard"]["editor_readback_sha256"] is None
+    assert result["pilot_activated"] is False
+
+
+def test_editor_readback_digest_retained_for_current_pilot_decision(monkeypatch):
+    rollout, artifacts = evidence()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert result["scorecard"]["editor_readback_sha256"] == day10.canonical_sha256(
+        artifacts["final_runtime_readbacks"]["editor_readback"])
+    assert result["pilot_activated"] is False
 
 
 def test_not_a_production_activation_even_when_qualified(monkeypatch):
