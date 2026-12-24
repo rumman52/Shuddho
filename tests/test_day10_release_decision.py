@@ -99,7 +99,7 @@ def _synthetic_day8_receipt(first):
 
 def _synthetic_pilot_capacity(rollout, first):
     from scripts.cohort_capacity_qualification import qualify_frozen_pilot
-    from test_cohort_capacity_qualification import plan, report, status
+    from test_cohort_capacity_qualification import plan, report, status, reviewed_pilot_health
 
     reviewed = plan()
     reviewed.update(release_id=RELEASE, final_stage="pilot-preflight")
@@ -114,6 +114,7 @@ def _synthetic_pilot_capacity(rollout, first):
     operator = status()
     operator.update(release_id=RELEASE, decision="STAGING_HEALTHY",
                     environment="staging", generated_at="2026-11-11T23:41:00Z")
+    operator = reviewed_pilot_health(operator, manifest, HASH)
     digests = {
         "capacity_plan": "1" * 64, "rollout_manifest": HASH,
         "simulated_report": "2" * 64, "live_report": "3" * 64,
