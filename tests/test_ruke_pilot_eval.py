@@ -2924,3 +2924,51 @@ def test_day9_missing_operation_inputs_stop_before_heldout_read(external_dir, mo
     failure = json.loads(capsys.readouterr().out)
     assert failure["qualified"] is False and failure["release_authorization"] is False
     assert "required" in failure["error"]
+
+
+@pytest.mark.parametrize("finish", [
+    "2026-11-12T00:02:00.000001Z",
+    "2026-11-12T06:02:01+06:00",
+])
+def test_successful_day9_attempt_must_finish_within_frozen_time_limit(finish):
+    value = manifest()
+    candidates = candidate_outputs_for_manifest(value)
+    candidates[0]["attempt_finished_at"] = finish
+    with pytest.raises(EvidenceError, match="time limit"):
+        candidate_ledger(tasks(), candidates, manifest_sha256="a" * 64, manifest=value)
+
+
+def test_day9_attempt_at_exact_time_ceiling_with_timezone_offset_passes():
+    value = manifest()
+    candidates = candidate_outputs_for_manifest(value)
+    candidates[0]["attempt_started_at"] = "2026-11-12T06:01:00+06:00"
+    hashes, usage = candidate_ledger(tasks(), candidates, manifest_sha256="a" * 64, manifest=value)
+    assert len(hashes) == 40 and not usage["failed_case_ids"]
+
+
+def test_overrun_timeout_stays_in_original_day9_denominator():
+    value = manifest()
+    rows = _day9_synthetic_failed_attempt(value)
+    rows[0]["attempt_finished_at"] = "2026-11-12T00:01:10Z"
+    hashes, usage = candidate_ledger(tasks(), rows, manifest_sha256="a" * 64, manifest=value)
+    assert len(hashes) == 40
+    assert usage["failed_case_ids"] == [rows[0]["case_id"]]
+    assert usage["case_run_receipts"][0]["attempt_status"] == "timed_out"
+
+
+@pytest.mark.parametrize("variant", ["overrun", "missing-start", "failed-with-draft"])
+def test_blind_packet_rejects_candidate_not_qualifying_for_frozen_time_budget(variant):
+    bundle = comparison_bundle()
+    candidate = deepcopy(bundle["candidate"])
+    if variant == "overrun":
+        candidate[0]["attempt_finished_at"] = "2026-11-12T00:08:01Z"
+    elif variant == "missing-start":
+        candidate[0].pop("attempt_started_at")
+    else:
+        candidate[0]["attempt_status"] = "timed_out"
+    with pytest.raises(EvidenceError, match="attempt|time limit"):
+        prepare_blind(tasks(), manifest(), candidate, bundle["competitor_outputs"],
+                      blinding_key=BLIND_KEY, manifest_sha256=bundle["manifest_sha256"],
+                      competitor_identity=bundle["competitor_identity"],
+                      candidate_outputs_sha256=bundle["candidate_outputs_sha256"],
+                      competitor_outputs_sha256=bundle["competitor_outputs_sha256"])

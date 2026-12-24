@@ -20,8 +20,7 @@ def db():
     @event.listens_for(engine, "connect")
     def enable_foreign_keys(connection, _record):
         connection.execute("PRAGMA foreign_keys=ON")
-    tables = [m.__table__ for m in (Account, Workspace, Task, AgentRun, Outbox, AgentOutbox, WorkerInstance, WorkerClaim)]
-    Base.metadata.create_all(engine, tables=tables)
+    Base.metadata.create_all(engine)
     try:
         with Session(engine) as session:
             for owner in ("member", "outsider"):
@@ -129,3 +128,78 @@ def test_nearest_rank_and_zero_delay(db):
     assert result["samples"] == 5
     assert result["p50_ms"] == 20
     assert result["p95_ms"] == 1000
+
+
+def test_scheduled_ledger_observations_separate_runs_reminders_and_missing_evidence(db):
+    from services.coworker.automation_repository import AutomationRepository
+    from services.coworker.models import Automation, AutomationOccurrence, AutomationRevision, Notification, PersonalGoal
+
+    due = NOW - timedelta(seconds=60)
+    for owner in ("member", "outsider"):
+        db.add(PersonalGoal(id=owner + "-goal", owner_id=owner, workspace_id=owner + "-workspace",
+                            idempotency_key=owner + "-goal", fingerprint="f" * 64, objective="synthetic"))
+    db.flush()
+    for ident, owner, kind, profile in (
+        ("goal", "member", "daily", "goal"), ("reminder", "member", "once", "reminder"),
+        ("event", "member", "event", "goal"), ("outside", "outsider", "daily", "goal"),
+    ):
+        db.add(Automation(id=ident, owner_id=owner, workspace_id=owner + "-workspace",
+                          goal_id=owner + "-goal", goal_revision=1, idempotency_key=ident,
+                          fingerprint="f" * 64, schedule={"kind": kind}, run_profile=profile))
+        db.flush()
+        db.add(AutomationRevision(automation_id=ident, revision=1, owner_id=owner, snapshot={
+            "schedule": {"kind": kind}, "run_profile": profile, "goal_id": owner + "-goal", "goal_revision": 1,
+        }))
+    db.flush()
+    def occurrence(ident, automation, state, at, *, owner="member", rev=1, run_id=None):
+        db.add(AutomationOccurrence(id=ident, owner_id=owner, automation_id=automation,
+            automation_revision=rev, occurrence_key=AutomationRepository.occurrence_key(owner, automation, rev, at),
+            due_at=at, created_at=at, updated_at=NOW, state=state, run_id=run_id))
+
+    for ident, owner, start in (("run", "member", due + timedelta(seconds=3)),
+                                ("foreign-run", "outsider", due + timedelta(seconds=5)),
+                                ("early-run", "member", due - timedelta(seconds=5))):
+        admission(db, ident, start, owner=owner, agent=True)
+        row = db.get(AgentRun, ident)
+        row.goal_id, row.goal_revision = owner + "-goal", 1
+    occurrence("good", "goal", "accepted", due, run_id="run")
+    occurrence("foreign", "goal", "accepted", due + timedelta(seconds=1), run_id="foreign-run")
+    occurrence("bad-time", "goal", "accepted", due + timedelta(seconds=2), run_id="early-run")
+    occurrence("pending", "goal", "buffered", due + timedelta(seconds=3))
+    occurrence("skip", "goal", "skipped", due + timedelta(seconds=4))
+    occurrence("missing-revision", "goal", "skipped", due + timedelta(seconds=5), rev=2)
+    occurrence("reminder-observed", "reminder", "notified", due)
+    occurrence("other-trigger", "event", "skipped", due)
+    occurrence("wrong-trigger-marker", "goal", "skipped", due + timedelta(seconds=6))
+    occurrence("foreign-owner", "outside", "skipped", due, owner="outsider")
+    occurrence("outside-window", "goal", "skipped", CUTOFF - timedelta(seconds=1))
+    occurrence("future", "goal", "skipped", NOW + timedelta(seconds=1))
+    db.flush()
+    db.get(AutomationOccurrence, "wrong-trigger-marker").trigger_start_at = due
+    db.add(Notification(id="notice", owner_id="member", workspace_id="member-workspace",
+        automation_id="reminder", occurrence_id="reminder-observed", source_kind="automation_reminder",
+        source_id="reminder-observed", kind="automation_reminder", title="fixture", message="fixture",
+        visible_at=due + timedelta(hours=1), expires_at=NOW + timedelta(days=1),
+        created_at=due + timedelta(seconds=2)))
+    db.flush()
+    measured = collect(db)["scheduled_ledger"]
+    assert measured == {
+        "observed_rows": 9, "time_triggered": 6, "non_time_triggered": 1, "unclassified": 2,
+        "run_samples": 1, "reminder_samples": 1, "invalid_binding": 1, "invalid_clock": 1,
+        "skipped": 1, "blocked": 0, "buffered": 1, "accepting": 0, "other_state": 0,
+        "run_p50_ms": 3000, "run_p95_ms": 3000, "reminder_p50_ms": 2000, "reminder_p95_ms": 2000,
+    }
+
+
+def test_scheduled_ledger_metrics_distinguish_missing_and_observed_zero(db):
+    from scripts.cohort_observability_export import render_openmetrics
+    from test_cohort_observability_export import result
+
+    sample = result()
+    assert "shuddho_coworker_cohort_scheduled_ledger_observed_rows NaN" in render_openmetrics(sample)
+    metrics = collect(db)["scheduled_ledger"]
+    assert metrics["observed_rows"] == 0 and metrics["run_p95_ms"] is None
+    sample["snapshot"]["scheduled_ledger"] = metrics
+    output = render_openmetrics(sample)
+    assert "shuddho_coworker_cohort_scheduled_ledger_observed_rows 0" in output
+    assert "shuddho_coworker_cohort_scheduled_ledger_run_p95_ms NaN" in output
