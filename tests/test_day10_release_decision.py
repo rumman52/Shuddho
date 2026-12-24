@@ -418,6 +418,8 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
         **proof(), "evidence_ref": "sha256:" + "8" * 64,
         "readbacks": deepcopy(readbacks),
     }
+    for scenario in recovery["scenarios"]:
+        scenario["candidate_readbacks"] = deepcopy(readbacks)
     # Day 9 embeds the same original recovery object in its first-run report
     # and exports a separate Day 10 recovery file.
     artifacts["day9_first_run"]["day10_recovery"] = deepcopy(recovery)
@@ -439,6 +441,37 @@ def decision(monkeypatch, rollout=None, artifacts=None):
         rollout, artifacts = evidence()
     monkeypatch.setattr(day10, "evaluate_release", lambda *a, **k: {"decision": "GO_CONTROLLED_COHORT"})
     return day10.decide(rollout, HASH, revision=REV, artifacts=artifacts)
+
+
+@pytest.mark.parametrize("mutation", [
+    "missing", "worker-build", "api-provider", "schema", "capability-alias",
+    "registry", "invalid-digest",
+])
+def test_final_recovery_requires_each_original_candidate_readback(monkeypatch, mutation):
+    rollout, artifacts = evidence()
+    row = artifacts["recovery"]["scenarios"][10]
+    reads = row["candidate_readbacks"]
+    if mutation == "missing":
+        row.pop("candidate_readbacks")
+    elif mutation == "worker-build":
+        reads["worker"]["build_digest"] = "sha256:" + "9" * 64
+    elif mutation == "api-provider":
+        reads["api"]["provider_id"] = "gemma"
+    elif mutation == "schema":
+        reads["schema"]["migration_revision"] = "0070"
+    elif mutation == "capability-alias":
+        reads["worker"]["runtime_capabilities"]["coworker"] = 1
+    elif mutation == "registry":
+        reads["api"]["reviewed_skills_sha256"] = "9" * 64
+    else:
+        reads["worker"]["readback_sha256"] = "9" * 64
+    # Make the two editable receipt copies agree; frozen identity still rules.
+    artifacts["day9_first_run"]["day10_recovery"] = deepcopy(artifacts["recovery"])
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "twenty_operated_recovery_scenarios" in result["blockers"]
+    assert result["scorecard"]["recovery_passed"] is None
+    assert result["pilot_activated"] is False
 
 
 def test_not_a_production_activation_even_when_qualified(monkeypatch):

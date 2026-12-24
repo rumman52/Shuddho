@@ -986,11 +986,28 @@ def operated_trace_ok(row: dict, required_boundaries: tuple[str, ...]) -> bool:
     return True
 
 
+def operated_candidate_readback_ok(row: dict, candidate_manifest: dict) -> bool:
+    """Require the original per-scenario observed API/worker/schema identity."""
+    try:
+        validate_candidate_readbacks(candidate_manifest, row.get("candidate_readbacks"))
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return False
+    return True
+
+
 def verify_operations(rows: list[dict], candidate_revision: str, *,
                       manifest_sha256: str | None = None,
                       release_id: str | None = None,
                       rollout_manifest_sha256: str | None = None,
-                      run_started_at: str | None = None) -> dict:
+                      run_started_at: str | None = None,
+                      candidate_manifest: dict | None = None) -> dict:
+    if candidate_manifest is not None:
+        validate_candidate_identity(candidate_manifest)
+        if (candidate_manifest.get("candidate_revision") != candidate_revision
+                or (release_id is not None and candidate_manifest.get("release_id") != release_id)
+                or (rollout_manifest_sha256 is not None
+                    and candidate_manifest.get("rollout_manifest_sha256") != rollout_manifest_sha256)):
+            raise EvidenceError("operated recovery candidate manifest identity mismatch")
     if run_started_at is not None and not timestamp_ok(run_started_at):
         raise EvidenceError("invalid frozen run start for recovery receipts")
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
@@ -1027,7 +1044,8 @@ def verify_operations(rows: list[dict], candidate_revision: str, *,
         )
         if isinstance(evidence_ref, str) and evidence_ref:
             evidence_refs.add(evidence_ref)
-        passed = row.get("status") == "pass" and operated_trace_ok(row, needed) and receipt_ok
+        candidate_ok = candidate_manifest is None or operated_candidate_readback_ok(row, candidate_manifest)
+        passed = row.get("status") == "pass" and operated_trace_ok(row, needed) and receipt_ok and candidate_ok
         if not passed:
             failed.append(index)
         receipts.append({
@@ -1046,6 +1064,8 @@ def verify_operations(rows: list[dict], candidate_revision: str, *,
             "trace_sha256": trace_sha,
             "observed_at": row.get("observed_at"),
             "boundaries": row.get("boundaries"),
+            **({"candidate_readbacks": row.get("candidate_readbacks") if candidate_ok else None}
+               if candidate_manifest is not None else {}),
         })
     failed.sort()
     recovery = {
@@ -2164,6 +2184,7 @@ def main(argv=None) -> int:
                     manifest_sha256=manifest_digest, release_id=manifest["release_id"],
                     rollout_manifest_sha256=manifest["rollout_manifest_sha256"],
                     run_started_at=manifest["run_started_at"],
+                    candidate_manifest=manifest,
                 )
                 key = read_blinding_key(args.blinding_key) if args.blinding_key else None
                 if evidence.get("competitor") is not None and evidence.get("comparisons") is not None:
