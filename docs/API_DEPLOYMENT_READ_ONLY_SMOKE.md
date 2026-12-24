@@ -65,10 +65,16 @@ node scripts/test-production-api.mjs --via-frontend --inspect-components
 
 `--via-frontend` is production-only. It checks the canonical branded HTTPS origin
 `https://rukhai.vercel.app/backend` as well as Render directly, requires JSON
-liveness and matching full backend revisions, and fails before any synthetic
-request if they differ. Subsequent component checks and explicitly authorized
-synthetic requests go through the same-origin frontend rewrite. It refuses a
-staging/production comparison.
+liveness and matching full backend revisions. It also fetches the editor's
+existing `/shuddho-rollout-manifest.json` with caching disabled and requires
+its full build revision to match both backend observations. An unknown, stale,
+malformed, missing or redirected manifest stops the smoke before any synthetic
+request. The result reports `frontend_manifest_verified`,
+`frontend_source_revision` and the observed Coworker and Microsoft UI flags
+without assuming these flags prove service capability. Subsequent component
+checks and explicitly authorized synthetic requests go through the same-origin
+frontend rewrite. It refuses a staging/production comparison. This does not
+authenticate the deployed artifact or qualify the release.
 
 The optional `--inspect-components` adds read-only GET requests to `/health/deep` and
 `/api/llm/debug`. It does not run analysis.
