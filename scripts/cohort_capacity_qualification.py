@@ -127,9 +127,9 @@ def ratio(value, label: str) -> float:
     return number
 
 
-def load_plan_with_sha(path: Path) -> tuple[dict, str]:
-    value, digest = load_json_with_sha(path, "capacity plan")
-    if set(value) != PLAN_KEYS:
+def validate_capacity_plan(value: dict) -> None:
+    """Apply the reviewed plan schema to both parsed files and in-memory callers."""
+    if not isinstance(value, dict) or set(value) != PLAN_KEYS:
         raise CapacityQualificationError("Capacity plan must contain the exact documented top-level keys.")
     if not isinstance(value["release_id"], str) or not value["release_id"].strip():
         raise CapacityQualificationError("capacity plan release_id is required.")
@@ -174,6 +174,11 @@ def load_plan_with_sha(path: Path) -> tuple[dict, str]:
     ):
         non_negative_number(live[key], f"live_provider.{key}")
     ratio(live["max_provider_failure_rate"], "live_provider.max_provider_failure_rate")
+
+
+def load_plan_with_sha(path: Path) -> tuple[dict, str]:
+    value, digest = load_json_with_sha(path, "capacity plan")
+    validate_capacity_plan(value)
     return value, digest
 
 
@@ -196,9 +201,11 @@ def validate_report_consistency(report: dict, kind: str) -> None:
             raise CapacityQualificationError(f"{kind}.{p99} cannot be less than {p95}.")
 
 
-def load_report_with_sha(path: Path, kind: str, release_id: str) -> tuple[dict, str]:
-    value, digest = load_json_with_sha(path, f"{kind} capacity report")
-    if set(value) != REPORT_KEYS:
+def validate_capacity_report(value: dict, kind: str, release_id: str) -> None:
+    """Apply the original file schema before any capacity threshold evaluation."""
+    if kind not in ("simulated", "live_provider"):
+        raise CapacityQualificationError("Unknown capacity report kind.")
+    if not isinstance(value, dict) or set(value) != REPORT_KEYS:
         raise CapacityQualificationError(f"{kind} capacity report has an unexpected schema.")
     if type(value["schema_version"]) is not int or value["schema_version"] != 1:
         raise CapacityQualificationError(f"{kind} capacity report schema_version must be 1.")
@@ -234,6 +241,11 @@ def load_report_with_sha(path: Path, kind: str, release_id: str) -> tuple[dict, 
             f"{kind} provider_failed cannot exceed provider_samples."
         )
     validate_report_consistency(value, kind)
+
+
+def load_report_with_sha(path: Path, kind: str, release_id: str) -> tuple[dict, str]:
+    value, digest = load_json_with_sha(path, f"{kind} capacity report")
+    validate_capacity_report(value, kind, release_id)
     return value, digest
 
 
@@ -321,9 +333,12 @@ def validate_operator_status(
 
 
 def evaluate_report(report: dict, thresholds: dict, *, kind: str, plan: dict) -> list[dict]:
-    # Programmatic callers may not use the file reader. Reject contradictions
-    # before any report can qualify on otherwise passing thresholds.
-    validate_report_consistency(report, kind)
+    # Programmatic callers must not bypass any of the file reader's validation.
+    validate_capacity_plan(plan)
+    validate_capacity_report(report, kind, plan["release_id"])
+    if thresholds != plan[kind]:
+        raise CapacityQualificationError("Capacity thresholds differ from the reviewed plan.")
+    thresholds = plan[kind]
     failures: list[dict] = []
 
     def fail(metric: str, actual, threshold, reason: str) -> None:
@@ -420,7 +435,10 @@ def qualify(
     operator_status: dict,
     now: datetime | None = None,
 ) -> dict:
+    validate_capacity_plan(capacity_plan)
     release_id = capacity_plan["release_id"]
+    validate_capacity_report(simulated, "simulated", release_id)
+    validate_capacity_report(live, "live_provider", release_id)
     validate_final_stage(progression, capacity_plan, release_id)
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     require_fresh(simulated, freshness_minutes=capacity_plan["freshness_minutes"], now=now)
@@ -608,7 +626,10 @@ def qualify_frozen_pilot(
     not the authenticity of the operator's measurements or budget approval.
     """
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    validate_capacity_plan(capacity_plan)
     release = capacity_plan["release_id"]
+    validate_capacity_report(simulated, "simulated", release)
+    validate_capacity_report(live, "live_provider", release)
     cohort = rollout.get("cohort")
     limit = cohort.get("max_users") if isinstance(cohort, dict) else None
     if (capacity_plan["final_stage"] != "pilot-preflight"
