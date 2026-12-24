@@ -142,3 +142,45 @@ SHA for comparison against the independently owned Day 10 release.
 This is structural matching only, not independent attestation of the runtime,
 not a measured 99.9% claim, and not pilot approval. If candidate identity changes
 during the window, preserve separate aggregates and obtain new reviewed evidence.
+
+
+### Reconcile expected scheduled occurrences (required for candidate-bound evidence)
+
+An existing scheduled-ledger diagnostic only describes recorded rows. It
+cannot detect an occurrence that never produced a ledger row. For the
+candidate-bound SLI report, use schema version 2 of the count object, retaining
+all existing fields and adding `scheduled_inventory` with exactly:
+
+- `deadline_ms`: positive integer map for `run_admission` and
+  `reminder_enqueue`, matching `scheduled_deadlines_ms` in the reviewed
+  definition. These are durable admission/enqueue deadlines, not reminder
+  delivery or work completion targets.
+- `observed_through`: a timezone-aware capture cutoff at or after the due
+  window end, no later than source verification. Capture through the last
+  eligible deadline when possible; unobserved right-censored occurrences stay
+  unknown.
+- `expected`: the independently derived, reviewed occurrence inventory
+  from the approved immutable automation revisions and pause history, one
+  opaque SHA-256 occurrence key per due event in the half-open UTC due window.
+  Each row has exactly `occurrence_sha256`, `kind`, `due_at`,
+  `exclusion` (null or documented exclusion reason) and
+  `exclusion_evidence_sha256` (null or actual reviewed receipt digest).
+- `observed`: independent source observations using the same opaque keys.
+  Each row has exactly `occurrence_sha256`, `outcome` (`admitted`
+  for run admission, `enqueued` for reminder enqueue, or `failed` /
+  `unknown`) and `observed_at`. No duplicate or unknown key is accepted.
+
+Missing eligible observations whose deadlines passed count bad when
+collection is complete; if collection gaps exist or the deadline is still
+right-censored they remain unknown. Late observations count bad. Exclude
+approved pauses only with a receipt and no observed firing. Declared
+`scheduled_timeliness` counts must exactly match the reconciliation;
+`total_observed` in this schema means total accounted expected occurrences
+(including verified misses and exclusions). Incident and missing interval
+counts remain independently reviewed, not inferred from occurrence counts.
+The source receipt hashes the entire input including the inventory and must
+postdate its observation cutoff. Its report retains counts and deadlines only,
+not individual keys. A legacy count-only input remains available for
+unverified/report-only analysis but cannot bind a frozen candidate. No
+scheduler or telemetry is operated by this validation; the independent
+reviewer must authenticate both inventories and absence/coverage claims.

@@ -86,8 +86,8 @@ def test_healthy_snapshot_continues_cohort():
 def test_task_provider_and_queue_breaches_stop_rollout():
     value = snapshot()
     value["active"]["oldest_work_age_seconds"] = 600
-    value["tasks"]["failure_rate"] = 0.4
-    value["provider"]["failure_rate"] = 0.3
+    value["tasks"].update(completed=6, failed=4, success_rate=0.6, failure_rate=0.4)
+    value["provider"].update(failed_or_unknown=3, failure_rate=0.3)
     result = evaluate(value, rollout(), thresholds())
     assert result["decision"] == "STOP_ROLLOUT"
     names = {item["metric"] for item in result["breaches"]}
@@ -97,12 +97,62 @@ def test_task_provider_and_queue_breaches_stop_rollout():
 
 def test_rate_thresholds_respect_minimum_samples():
     value = snapshot()
-    value["tasks"]["samples"] = 1
-    value["tasks"]["failure_rate"] = 1.0
-    value["provider"]["samples"] = 1
-    value["provider"]["failure_rate"] = 1.0
+    value["tasks"].update(samples=1, completed=0, failed=1, success_rate=0.0, failure_rate=1.0)
+    value["provider"].update(samples=1, failed_or_unknown=1, failure_rate=1.0)
     result = evaluate(value, rollout(), thresholds())
     assert result["decision"] == "CONTINUE_COHORT"
+
+
+@pytest.mark.parametrize(
+    "section,counter,threshold_key",
+    [
+        ("tasks", "failed", "max_task_failure_rate"),
+        ("provider", "failed_or_unknown", "max_provider_failure_rate"),
+        ("agents", "failed", "max_agent_failure_rate"),
+        ("research", "failed", "max_research_failure_rate"),
+        ("actions", "failed_or_unknown", "max_action_failure_rate"),
+    ],
+)
+@pytest.mark.parametrize("delta,expected", [(-1, "CONTINUE_COHORT"), (0, "CONTINUE_COHORT"), (1, "STOP_ROLLOUT")])
+def test_failure_rate_threshold_uses_exact_counts(section, counter, threshold_key, delta, expected):
+    value = snapshot()
+    bounds = thresholds()
+    denominator = 10_000_000
+    limit = bounds[threshold_key]
+    numerator = int(limit * denominator) + delta
+    value["actions"]["unresolved_outcome_unknown"] = 0
+    value[section].update(samples=denominator, failure_rate=rate(numerator, denominator))
+    value[section][counter] = numerator
+    if section == "tasks":
+        value[section].update(completed=denominator - numerator, success_rate=rate(denominator - numerator, denominator))
+    assert value[section]["failure_rate"] == limit
+    result = evaluate(value, rollout(research=True, actions=True), bounds)
+    assert result["decision"] == expected
+    if delta > 0:
+        assert any(item["metric"] == f"{section}.failure_rate" for item in result["breaches"])
+
+
+def test_exact_threshold_not_rounded_up_for_display():
+    value = snapshot()
+    value["provider"].update(samples=10_000_000, failed_or_unknown=1_000_006, failure_rate=0.100001)
+    result = evaluate(value, rollout(), {**thresholds(), "max_provider_failure_rate": 0.1000006})
+    assert result["decision"] == "CONTINUE_COHORT"
+
+
+@pytest.mark.parametrize("changes", [
+    {"failed_or_unknown": 11},
+    {"failed_or_unknown": -1},
+    {"failed_or_unknown": True},
+    {"failed_or_unknown": None},
+    {"failed_or_unknown": 5, "failure_rate": 0.0},
+    {"failed_or_unknown": 0, "failure_rate": None},
+])
+def test_eligible_provider_rate_inconsistent_evidence_stops(changes):
+    value = snapshot()
+    value["provider"].update(changes)
+    result = evaluate(value, rollout(), thresholds())
+    assert result["decision"] == "STOP_ROLLOUT"
+    assert any(item["metric"] == "provider.failure_rate" for item in result["breaches"])
 
 
 def test_enabled_actions_stop_on_any_uncertain_outcome():

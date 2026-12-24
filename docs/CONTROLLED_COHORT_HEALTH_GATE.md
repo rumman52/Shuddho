@@ -80,6 +80,14 @@ Notable defaults:
 - consequential-action failure/unknown rate >10% when actions are enabled → STOP;
 - configured backend cohort larger than the approved rollout manifest → STOP.
 
+The five failure-rate gates compare the original failed/unknown count divided
+by the eligible sample count against the reviewed decimal threshold exactly.
+Six-decimal snapshot rates are presentation values only. At the minimum sample
+count or above, inconsistent failure counts or reported rates produce STOP
+rather than certifying an unverified healthy window. An exact threshold match
+does not breach the strict greater-than limit; lower sample counts and disabled
+capabilities retain their existing behavior.
+
 Review these thresholds before every cohort expansion. Do not silently relax them in production.
 
 ## Why the gate does not auto-disable flags
