@@ -173,3 +173,18 @@ review/CI evidence remain mandatory. The diagnostic stays nonzero (2 for
 blocked, 3 for a configuration candidate) and `enforcement_verified=false`.
 It never changes a rule, approval, credential, branch, merge or deployment.
 Keep raw administrator snapshots private.
+
+### Authoritative audit: bind every active branch detail to its inventory
+
+The existing `main_protection_audit.inspect_repository` read-only path now
+validates the entire ruleset listing before selecting active branch entries.
+Every listed ID must be a distinct positive integer, and every target and
+enforcement state must be recognized. Disabled and unrelated tag/push policy
+entries are not active branch candidates, but their IDs must still be unique.
+Each fetched active branch detail must return the exact requested ID, target,
+enforcement, and any source/source-type metadata present in the listing. A
+mismatch fails the existing audit, including if another detail is otherwise
+valid. This avoids portraying unrelated or inconsistent snapshots as the
+checked native policy. It preserves the two existing policy modes and their
+credential scoping. It does not prove native merge enforcement or permit an
+actual merge, credential change, ruleset change, staging or pilot activation.

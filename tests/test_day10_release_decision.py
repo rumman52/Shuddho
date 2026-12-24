@@ -136,6 +136,44 @@ def _synthetic_pilot_capacity(rollout, first):
     return result
 
 
+def _synthetic_native_governance():
+    # These are synthetic normalized read-only observations, never real controls.
+    from test_main_protection_audit import approved_ruleset
+
+    ruleset = approved_ruleset()
+    branch = {"name": "main", "protected": True, "commit": {"sha": REV}}
+    inventory = [{k: ruleset[k] for k in ("id", "source", "source_type", "target", "enforcement")}]
+    snapshot = {"branch": branch, "inventory": inventory, "details": [ruleset]}
+    digest = day10.canonical_sha256(snapshot)
+    observations = []
+    for index, kind in enumerate(("eligible", "required_check_blocked", "review_blocked", "thread_blocked"), 1):
+        checks = dict.fromkeys(("test-and-build", "coworker", "ci-merge-gate"), "success")
+        if kind == "required_check_blocked":
+            checks["coworker"] = "pending"
+        observations.append({
+            "kind": kind, "repository": "rumman52/Shuddho", "base_ref": "main",
+            "base_sha": REV, "pr_number": index, "head_sha": str(index) * 40,
+            "policy_snapshot_sha256": digest, "checks": checks,
+            "checks_head_sha": str(index) * 40,
+            "workflow_run_url": f"https://github.com/rumman52/Shuddho/actions/runs/{1000 + index}",
+            "current_head_reviewed": kind != "review_blocked",
+            "conversations_resolved": kind != "thread_blocked",
+            "merge_state": "eligible" if kind == "eligible" else "blocked",
+            "read_only": True, "merge_attempted": False,
+            "observed_at": "2026-11-11T23:30:00Z", "evidence_ref": f"synthetic-control-{index}",
+        })
+    return {
+        "schema_version": 1, "policy": "release", "repository": "rumman52/Shuddho",
+        "source_revision": REV, "rule_id": ruleset["id"],
+        "reviewer_id": "independent-owner", "developer_id": "developer-A",
+        "independent_review": True, "evidence_ref": "synthetic-native-observation",
+        "policy_observed_at": "2026-11-11T23:00:00Z",
+        "verified_at": "2026-11-11T23:40:00Z",
+        "policy_snapshot": snapshot, "policy_snapshot_sha256": digest,
+        "controls": observations,
+    }
+
+
 def evidence(schema_revision="0073_worker_runtime_identity"):
     # A schema-v2 release must enumerate every runtime capability (including false).
     capabilities = {key: key in {"coworker", "agent_runtime"}
@@ -162,7 +200,8 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
     ci = {**proof(), "required_checks": {name: "success" for name in
           ("test-and-build", "Frontend tests and builds", "coworker", "browser-qualification",
            "PostgreSQL 18 staging compatibility", "governance-audit", "ci-merge-gate")},
-          "workflow_run_url": "https://github.com/rumman52/Shuddho/actions/runs/123"}
+          "workflow_run_url": "https://github.com/rumman52/Shuddho/actions/runs/123",
+          "native_governance": _synthetic_native_governance()}
     golden = {**proof(), "scenario": "integrated_multi_turn", "run_id": "golden-final",
               "turns": 5, "cancellation_checked": True, "owner_isolation_checked": True, "provider_model": "model-r"}
     first = {"release_id": RELEASE, "source_revision": REV,
@@ -2367,3 +2406,62 @@ def test_pilot_owner_signoffs_must_follow_capacity_review(monkeypatch):
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "STAGING_ONLY"
     assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]
+
+
+@pytest.mark.parametrize("variant", [
+    "missing", "main-ci", "wrong-main", "unverified", "reviewer-alias", "snapshot-tamper",
+    "weak-policy", "missing-control", "duplicate-control", "attempted-merge", "wrong-target",
+    "wrong-control-policy", "bad-positive", "late-review", "stale-control-ci", "foreign-control-run",
+])
+def test_day10_native_release_controls_required(monkeypatch, variant):
+    rollout, artifacts = evidence()
+    native = artifacts["ci"]["native_governance"]
+    if variant == "missing":
+        artifacts["ci"].pop("native_governance")
+    elif variant == "main-ci":
+        native["policy"] = "main-ci"
+    elif variant == "wrong-main":
+        native["source_revision"] = "f" * 40
+    elif variant == "unverified":
+        native["independent_review"] = False
+    elif variant == "reviewer-alias":
+        native["reviewer_id"] = native["developer_id"].upper()
+    elif variant == "snapshot-tamper":
+        native["policy_snapshot_sha256"] = "0" * 64
+    elif variant == "weak-policy":
+        native["policy_snapshot"]["details"][0]["rules"][-1]["parameters"]["required_status_checks"] = [
+            {"context": "test-and-build", "integration_id": 15368}]
+        native["policy_snapshot_sha256"] = day10.canonical_sha256(native["policy_snapshot"])
+        for control in native["controls"]:
+            control["policy_snapshot_sha256"] = native["policy_snapshot_sha256"]
+    elif variant == "missing-control":
+        native["controls"].pop()
+    elif variant == "duplicate-control":
+        native["controls"][1]["pr_number"] = native["controls"][0]["pr_number"]
+        native["controls"][1]["head_sha"] = native["controls"][0]["head_sha"]
+    elif variant == "attempted-merge":
+        native["controls"][1]["merge_attempted"] = True
+    elif variant == "wrong-target":
+        native["controls"][0]["base_ref"] = "other"
+    elif variant == "wrong-control-policy":
+        native["controls"][0]["policy_snapshot_sha256"] = "e" * 64
+    elif variant == "bad-positive":
+        native["controls"][0]["current_head_reviewed"] = False
+    elif variant == "stale-control-ci":
+        native["controls"][0]["checks_head_sha"] = "f" * 40
+    elif variant == "foreign-control-run":
+        native["controls"][0]["workflow_run_url"] = "https://github.com/other/repo/actions/runs/123"
+    elif variant == "late-review":
+        native["verified_at"] = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "strict_native_release_governance" in result["blockers"]
+
+
+def test_day10_qualified_native_evidence_digest_is_preserved(monkeypatch):
+    rollout, artifacts = evidence()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert result["scorecard"]["native_governance_sha256"] == day10.canonical_sha256(
+        artifacts["ci"]["native_governance"])
+    assert result["pilot_activated"] is False
