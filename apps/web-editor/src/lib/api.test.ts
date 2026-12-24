@@ -731,3 +731,46 @@ test("analyzeText renders five local suggestions from HTTP 200 /api/check respon
     setApiBaseUrlOverride("");
   }
 });
+
+test("production uses the proxy for the legacy Render URL on rukhai", () => {
+  const config = deriveApiConfiguration({
+    browserHostname: "rukhai.vercel.app",
+    configuredBaseUrl: "https://shuddho-api.onrender.com/",
+    storedBaseUrl: null,
+    isProductionBuild: true,
+  });
+  assert.equal(config.apiBaseUrl, "/backend");
+  assert.equal(config.backendAllowed, true);
+  assert.equal(config.source, "same_origin_proxy");
+  assert.equal(config.envApiBaseUrlPresent, true);
+});
+
+test("keeps the configured Render URL on preview hosts", () => {
+  const config = deriveApiConfiguration({
+    browserHostname: "preview.vercel.app",
+    configuredBaseUrl: "https://shuddho-api.onrender.com/",
+    storedBaseUrl: null,
+    isProductionBuild: true,
+  });
+  assert.equal(config.apiBaseUrl, "https://shuddho-api.onrender.com");
+});
+
+test("keeps a custom production API target on rukhai", () => {
+  const config = deriveApiConfiguration({
+    browserHostname: "rukhai.vercel.app",
+    configuredBaseUrl: "https://api.example.com/",
+    storedBaseUrl: null,
+    isProductionBuild: true,
+  });
+  assert.equal(config.apiBaseUrl, "https://api.example.com");
+});
+
+test("keeps the legacy Render URL in a development build", () => {
+  const config = deriveApiConfiguration({
+    browserHostname: "rukhai.vercel.app",
+    configuredBaseUrl: "https://shuddho-api.onrender.com/",
+    storedBaseUrl: null,
+    isProductionBuild: false,
+  });
+  assert.equal(config.apiBaseUrl, "https://shuddho-api.onrender.com");
+});
