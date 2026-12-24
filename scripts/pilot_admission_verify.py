@@ -93,7 +93,8 @@ def _require_release_decision_snapshot(
             or not all(isinstance(scorecard.get(field), str) and DIGEST.fullmatch(scorecard[field])
                        for field in ("day8_freeze_sha256", "day8_development_artifact_sha256",
                                      "day9_first_run_artifact_sha256",
-                                     "final_runtime_readbacks_artifact_sha256"))):
+                                     "final_runtime_readbacks_artifact_sha256",
+                                     "sli_report_artifact_sha256"))):
         raise PilotVerificationFailure("Day 10 measured release scorecard is absent or invalid.")
     return rollout, digest, claim, skill_digest, decision_digest
 

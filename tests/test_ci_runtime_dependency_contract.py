@@ -110,3 +110,24 @@ def test_coworker_broad_suite_uses_locked_dependencies_and_reports_opt_in_skip_r
     assert command[:6] == ["uv", "run", "--locked", "--extra", "coworker", "pytest"]
     assert "tests/test_runtime_v3_live_qualification.py" in command
     assert "-rs" in command
+
+
+@pytest.mark.parametrize("module", [
+    "test_main_protection_audit",
+    "test_v01_native_protection_audit",
+    "test_v01_merge_evidence",
+    "test_day1_ruleset_drift",
+    "test_v01_remaining_governance_auth_redirects",
+])
+def test_native_governance_modules_are_explicitly_required_without_skips(module):
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    step_name = "      - name: Require runtime import and governance diagnostic contracts without skips"
+    assert workflow.count(step_name) == 1
+    step = workflow.split(step_name, 1)[1].split("\n      - name:", 1)[0]
+    assert f"tests/{module}.py" in step
+    assert "--junitxml=/tmp/ci-runtime-imports.xml" in step
+    assert f"scripts.mandatory_test_gate /tmp/ci-runtime-imports.xml --required-module tests.{module}" in step
+    assert "continue-on-error" not in step
+    artifact = workflow.split("      - name: Preserve runtime import qualification evidence", 1)[1].split("\n      - name:", 1)[0]
+    assert "if: always()" in artifact
+    assert "path: /tmp/ci-runtime-imports.xml" in artifact
