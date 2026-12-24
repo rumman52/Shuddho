@@ -99,7 +99,7 @@ def _synthetic_day8_receipt(first):
 
 def _synthetic_pilot_capacity(rollout, first):
     from scripts.cohort_capacity_qualification import qualify_frozen_pilot
-    from test_cohort_capacity_qualification import plan, report, status
+    from test_cohort_capacity_qualification import plan, report, status, reviewed_pilot_health
 
     reviewed = plan()
     reviewed.update(release_id=RELEASE, final_stage="pilot-preflight")
@@ -114,6 +114,7 @@ def _synthetic_pilot_capacity(rollout, first):
     operator = status()
     operator.update(release_id=RELEASE, decision="STAGING_HEALTHY",
                     environment="staging", generated_at="2026-11-11T23:41:00Z")
+    operator = reviewed_pilot_health(operator, manifest, HASH)
     digests = {
         "capacity_plan": "1" * 64, "rollout_manifest": HASH,
         "simulated_report": "2" * 64, "live_report": "3" * 64,
@@ -406,6 +407,13 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
         identity[f"{role}_readback_sha256"] = digest
     first.update(candidate_revision=REV, candidate_model="model-r", generated_at=RESTORED,
                  candidate_identity=identity, candidate_readbacks=readbacks)
+    artifacts["golden"].update(
+        attempt_started_at=(day10.timestamp(RESTORED) + timedelta(seconds=10)).isoformat(),
+        attempt_finished_at=(day10.timestamp(RESTORED) + timedelta(seconds=20)).isoformat(),
+        manifest_sha256=first["manifest_sha256"],
+        candidate_identity_sha256=day10.canonical_sha256(identity),
+        provider_id=identity["provider_id"],
+    )
     artifacts["final_runtime_readbacks"] = {
         **proof(), "evidence_ref": "sha256:" + "8" * 64,
         "readbacks": deepcopy(readbacks),
@@ -885,12 +893,15 @@ def _bind_first_run_to_heldout_outcomes(artifacts):
         rollout_manifest_sha256=HASH,
         manifest_sha256=holdout["manifest_sha256"],
         candidate_outputs_sha256="e" * 64,
+        time_limit_seconds=60,
         case_run_receipts=[
             {
                 "case_id": case["id"], "release_id": RELEASE, "source_revision": REV,
                 "rollout_manifest_sha256": HASH,
                 "manifest_sha256": holdout["manifest_sha256"],
                 "reviewed_skills_sha256": day10.canonical_sha256(artifacts["api"]["reviewed_skills"]),
+                "provider_id": "deepseek", "model_id": "model-r", "prompt_registry_sha256": "3" * 64,
+                "tool_registry_sha256": "4" * 64, "context_budget_bytes": 12288, "time_limit_seconds": 60,
                 **{field: case[field] for field in day10.ATTEMPT_FIELDS},
             }
             for case in holdout["cases"]
@@ -1027,8 +1038,45 @@ def test_day10_rejects_missing_or_reused_first_attempt_receipts(monkeypatch, mut
     assert "preserved_day9_first_run" in result["blockers"]
 
 
+@pytest.mark.parametrize("field,value", [
+    ("provider_id", "gemma"), ("model_id", "other-model"),
+    ("prompt_registry_sha256", "f" * 64), ("tool_registry_sha256", "f" * 64),
+    ("context_budget_bytes", 1), ("time_limit_seconds", 61),
+    ("time_limit_seconds", True), ("time_limit_seconds", None),
+])
+def test_day10_each_original_attempt_must_match_frozen_runtime_and_budget(monkeypatch, field, value):
+    rollout, artifacts = evidence()
+    assert decision(monkeypatch, rollout, artifacts)["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    artifacts["day9_first_run"]["case_run_receipts"][0][field] = value
+    result = decision(monkeypatch, rollout, artifacts)
+    assert "preserved_day9_first_run" in result["blockers"]
+
+
+@pytest.mark.parametrize("limit", [None, True, 0, 3601])
+def test_day10_requires_original_frozen_time_limit(monkeypatch, limit):
+    rollout, artifacts = evidence()
+    artifacts["day9_first_run"]["time_limit_seconds"] = limit
+    assert "preserved_day9_first_run" in decision(monkeypatch, rollout, artifacts)["blockers"]
+
+
+@pytest.mark.parametrize("finish,qualifies", [
+    ("2026-11-12T00:02:00Z", True), ("2026-11-12T06:02:00+06:00", True),
+    ("2026-11-12T00:02:00.000001Z", False),
+])
+def test_day10_rechecks_successful_original_elapsed_duration(monkeypatch, finish, qualifies):
+    rollout, artifacts = evidence()
+    first = artifacts["day9_first_run"]
+    for row in (first["case_run_receipts"][0], first["scores"]["cases"][0], artifacts["holdout"]["cases"][0]):
+        row["attempt_finished_at"] = finish
+    first["day10_holdout"] = deepcopy(artifacts["holdout"])
+    assert day10.first_run_matches_holdout(first, artifacts["holdout"], RELEASE, REV, HASH) is qualifies
+    result = decision(monkeypatch, rollout, artifacts)
+    assert ("preserved_day9_first_run" not in result["blockers"]) is qualifies
+
+
 @pytest.mark.parametrize("status", ["failed", "timed_out"])
-def test_day10_preserves_a_rejected_first_attempt_in_denominator(monkeypatch, status):
+@pytest.mark.parametrize("finish", ["2026-11-12T00:02:00Z", "2026-11-12T00:02:01Z"])
+def test_day10_preserves_a_rejected_first_attempt_in_denominator(monkeypatch, status, finish):
     rollout, artifacts = evidence()
     holdout_case = artifacts["holdout"]["cases"][0]
     score_case = artifacts["day9_first_run"]["scores"]["cases"][0]
@@ -1037,13 +1085,14 @@ def test_day10_preserves_a_rejected_first_attempt_in_denominator(monkeypatch, st
         row.update(
             attempt_status=status, evidence_kind="failure_record", output_present=False,
             failure_code="provider_timeout", failure_trace_sha256="9" * 64,
+            attempt_finished_at=finish,
         )
     for row in (holdout_case, score_case):
         row["accepted"] = False
         row["deterministic_pass"] = False
     receipt.update(
         attempt_started_at="2026-11-12T00:01:00Z",
-        attempt_finished_at="2026-11-12T00:02:00Z",
+        attempt_finished_at=finish,
     )
     scores = artifacts["day9_first_run"]["scores"]
     scores["accepted"] = 39
@@ -1765,7 +1814,9 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     ]
     competitor_outputs = [
         {"case_id": case["case_id"], "output": {"answer": "competitor-" + case["case_id"]},
-         "manifest_sha256": first["manifest_sha256"]}
+         "manifest_sha256": first["manifest_sha256"],
+         "attempt_status": "succeeded", "attempt_started_at": STARTED,
+         "attempt_finished_at": (datetime.fromisoformat(STARTED) + timedelta(seconds=60)).isoformat()}
         for case in cases
     ]
     def output_digest(value):
@@ -2561,3 +2612,58 @@ def test_day10_owner_signoffs_must_follow_sli_review(monkeypatch):
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "STAGING_ONLY"
     assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]
+
+
+@pytest.mark.parametrize("mutation", [
+    "missing-start", "missing-finish", "stale-execution", "same-time-as-report",
+    "reverse-time", "zero-duration", "verification-before-finish",
+    "future-finish", "naive-time", "missing-manifest", "wrong-manifest",
+    "missing-runtime", "wrong-runtime", "wrong-provider",
+])
+def test_final_golden_requires_original_execution_and_frozen_identity(monkeypatch, mutation):
+    rollout, artifacts = evidence()
+    golden = artifacts["golden"]
+    first = artifacts["day9_first_run"]
+    at = day10.timestamp(first["generated_at"])
+    if mutation == "missing-start":
+        golden.pop("attempt_started_at")
+    elif mutation == "missing-finish":
+        golden.pop("attempt_finished_at")
+    elif mutation == "stale-execution":
+        golden["attempt_started_at"] = (at - timedelta(seconds=1)).isoformat()
+        golden["attempt_finished_at"] = at.isoformat()
+    elif mutation == "same-time-as-report":
+        golden["attempt_started_at"] = at.astimezone(timezone(timedelta(hours=6))).isoformat()
+    elif mutation == "reverse-time":
+        golden["attempt_finished_at"] = (at + timedelta(seconds=5)).isoformat()
+    elif mutation == "zero-duration":
+        golden["attempt_finished_at"] = golden["attempt_started_at"]
+    elif mutation == "verification-before-finish":
+        golden["verified_at"] = (at + timedelta(seconds=15)).isoformat()
+    elif mutation == "future-finish":
+        golden["attempt_finished_at"] = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    elif mutation == "naive-time":
+        golden["attempt_started_at"] = (at + timedelta(seconds=10)).replace(tzinfo=None).isoformat()
+    elif mutation == "missing-manifest":
+        golden.pop("manifest_sha256")
+    elif mutation == "wrong-manifest":
+        golden["manifest_sha256"] = "a" * 64
+    elif mutation == "missing-runtime":
+        golden.pop("candidate_identity_sha256")
+    elif mutation == "wrong-runtime":
+        golden["candidate_identity_sha256"] = "c" * 64
+    elif mutation == "wrong-provider":
+        golden["provider_id"] = "different-provider"
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "separate_final_rerun" in result["blockers"]
+
+
+def test_final_golden_execution_cutoff_compares_instants_across_timezones(monkeypatch):
+    rollout, artifacts = evidence()
+    golden = artifacts["golden"]
+    for key in ("attempt_started_at", "attempt_finished_at", "verified_at"):
+        golden[key] = day10.timestamp(golden[key]).astimezone(timezone(timedelta(hours=6))).isoformat()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert result["pilot_activated"] is False

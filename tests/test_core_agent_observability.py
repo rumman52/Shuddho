@@ -2051,6 +2051,92 @@ def _sli_fixture():
     }
 
 
+def _scheduled_inventory_fixture():
+    value = _sli_fixture()
+    value["schema_version"] = 2
+    value["scheduled_inventory"] = {
+        "deadline_ms": {"run_admission": 1000, "reminder_enqueue": 2000},
+        "observed_through": value["window_end"],
+        "expected": [
+            {"occurrence_sha256": "1" * 64, "kind": "run_admission", "due_at": "2026-09-01T00:00:00Z",
+             "exclusion": None, "exclusion_evidence_sha256": None},
+            {"occurrence_sha256": "2" * 64, "kind": "reminder_enqueue", "due_at": "2026-09-02T00:00:00Z",
+             "exclusion": None, "exclusion_evidence_sha256": None},
+        ],
+        "observed": [{"occurrence_sha256": "1" * 64, "outcome": "admitted",
+                      "observed_at": "2026-09-01T00:00:01Z"}],
+    }
+    return value
+
+
+def test_schedule_sli_counts_unobserved_due_occurrence_as_bad():
+    from scripts.core_agent_observability import summarize_sli_evidence
+    value = _scheduled_inventory_fixture()
+    report = summarize_sli_evidence(value)
+    assert report["scheduled_timeliness"]["eligible_good"] == 1
+    assert report["scheduled_timeliness"]["eligible_bad"] == 1
+    assert report["scheduled_timeliness"]["ratio"] == 0.5
+    assert report["scheduled_inventory"]["expected_occurrences"] == 2
+    assert report["scheduled_inventory"]["missing_observations"] == 1
+    assert "expected" not in report["scheduled_inventory"]
+
+
+@pytest.mark.parametrize("mutation", ["hide-miss", "duplicate-expected", "duplicate-observation",
+                                      "unknown-key", "wrong-kind", "early-event", "unapproved-pause",
+                                      "late-as-good", "event-after-cutoff"])
+def test_scheduled_inventory_rejects_unreconciled_or_invalid_receipts(mutation):
+    from scripts.core_agent_observability import summarize_sli_evidence
+    value = _scheduled_inventory_fixture()
+    rows = value["scheduled_inventory"]
+    if mutation == "hide-miss":
+        value["scheduled_timeliness"].update(eligible_bad=0, total_observed=1)
+    elif mutation == "duplicate-expected":
+        rows["expected"].append(dict(rows["expected"][0]))
+    elif mutation == "duplicate-observation":
+        rows["observed"].append(dict(rows["observed"][0]))
+    elif mutation == "unknown-key":
+        rows["observed"][0]["occurrence_sha256"] = "3" * 64
+    elif mutation == "wrong-kind":
+        rows["observed"][0]["outcome"] = "enqueued"
+    elif mutation == "early-event":
+        rows["observed"][0]["observed_at"] = "2026-08-31T23:59:59Z"
+    elif mutation == "unapproved-pause":
+        rows["expected"][1]["exclusion"] = "approved_paused_occurrence"
+    elif mutation == "late-as-good":
+        rows["observed"][0]["observed_at"] = "2026-09-01T00:00:01.000001Z"
+    else:
+        rows["observed"][0]["observed_at"] = "2026-10-02T00:00:00Z"
+    with pytest.raises(ValueError):
+        summarize_sli_evidence(value)
+
+
+def test_schedule_sli_preserves_missing_collection_and_approved_pause():
+    from scripts.core_agent_observability import summarize_sli_evidence
+    value = _scheduled_inventory_fixture()
+    value["scheduled_timeliness"].update(eligible_bad=0, unknown=1, missing_collection_intervals=1)
+    report = summarize_sli_evidence(value)
+    assert report["scheduled_timeliness"]["coverage_complete"] is False
+    assert report["scheduled_timeliness"]["ratio"] is None
+    value["scheduled_inventory"]["expected"][1].update(
+        exclusion="approved_paused_occurrence", exclusion_evidence_sha256="a" * 64)
+    value["scheduled_timeliness"].update(unknown=0, missing_collection_intervals=0,
+        excluded={"approved_paused_occurrence": 1})
+    report = summarize_sli_evidence(value)
+    assert report["scheduled_timeliness"]["eligible"] == 1
+    assert report["scheduled_timeliness"]["excluded"]["approved_paused_occurrence"] == 1
+
+
+def test_scheduled_due_near_window_end_preserves_right_censored_occurrence():
+    from scripts.core_agent_observability import summarize_sli_evidence
+    value = _scheduled_inventory_fixture()
+    value["scheduled_inventory"]["expected"][1]["due_at"] = "2026-09-30T23:59:59.999999Z"
+    value["scheduled_timeliness"].update(eligible_bad=0, unknown=1)
+    assert summarize_sli_evidence(value)["scheduled_timeliness"]["ratio"] is None
+    value["scheduled_inventory"]["observed_through"] = "2026-10-01T00:00:03Z"
+    value["scheduled_timeliness"].update(eligible_bad=1, unknown=0)
+    assert summarize_sli_evidence(value)["scheduled_timeliness"]["ratio"] == 0.5
+
+
 def test_sli_report_keeps_distinct_denominators_and_exact_request_target(tmp_path, monkeypatch):
     source = tmp_path / "sli.json"
     destination = tmp_path / "report.json"
@@ -2224,7 +2310,11 @@ def test_day8_private_report_retains_unknown_rerun_measurements_without_raw_valu
 
 def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None, with_candidate=False):
     """Synthetic sanitized aggregates and reviewer receipts only."""
-    value = _sli_fixture()
+    value = _scheduled_inventory_fixture() if with_candidate else _sli_fixture()
+    if change == "legacy-schedule":
+        value = _sli_fixture()
+    if change == "schedule-cutoff-after-review":
+        value["scheduled_inventory"]["observed_through"] = "2026-10-01T00:02:00Z"
     rollout = {"release_id": "sli-synthetic", "environment": "staging"}
     paths = {key: tmp_path / f"{key}.json" for key in (
         "rollout", "definition", "source-receipt", "input", "report",
@@ -2277,6 +2367,10 @@ def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None, with_candidate=Fals
     }
     if with_candidate:
         definition.update(schema_version=2, candidate_manifest_sha256=candidate_hash)
+        if "scheduled_inventory" in value:
+            definition["scheduled_deadlines_ms"] = dict(value["scheduled_inventory"]["deadline_ms"])
+            if change == "schedule-deadline":
+                definition["scheduled_deadlines_ms"]["run_admission"] += 1000
     if change == "route":
         definition["route_deadlines_ms"]["artifact_access"] = 5000
     elif change == "deadline":
@@ -2378,6 +2472,7 @@ def test_sli_binds_full_sanitized_candidate_runtime_identity(tmp_path, monkeypat
 
 @pytest.mark.parametrize("change", [
     "candidate-flags", "candidate-build", "candidate-revision", "candidate-hash", "candidate-receipt",
+    "legacy-schedule", "schedule-deadline", "schedule-cutoff-after-review",
 ])
 def test_sli_rejects_candidate_identity_drift(tmp_path, monkeypatch, change, capsys):
     paths = _bound_sli_inputs(tmp_path, monkeypatch, change=change, with_candidate=True)
