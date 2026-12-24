@@ -1174,6 +1174,105 @@ def recompute_pilot_capacity(
 
 
 
+def native_release_governance_ok(ci: object, revision: str) -> bool:
+    """Recompute strict native policy and match independent read-only observations.
+
+    A green main-ci audit is not strict release policy. These private receipt
+    claims must still be independently authenticated in GitHub; never perform
+    a merge attempt to obtain evidence with this offline decision command.
+    """
+    from scripts.main_protection_audit import GovernanceAuditError, audit_governance
+    from scripts.v01_native_protection_audit import REQUIRED_JOBS, _inventory_ids
+
+    native = ci.get("native_governance") if isinstance(ci, dict) else None
+    if (not isinstance(native, dict)
+            or set(native) != {"schema_version", "policy", "repository", "source_revision",
+                "rule_id", "reviewer_id", "developer_id", "independent_review", "evidence_ref",
+                "policy_observed_at", "verified_at", "policy_snapshot", "policy_snapshot_sha256",
+                "controls"}
+            or type(native.get("schema_version")) is not int or native["schema_version"] != 1
+            or native["policy"] != "release" or native["repository"] != "rumman52/Shuddho"
+            or native["source_revision"] != revision
+            or type(native["rule_id"]) is not int or native["rule_id"] < 1
+            or native["independent_review"] is not True or not nonempty_text(native["evidence_ref"])):
+        return False
+    reviewer, developer = reviewer_identity(native["reviewer_id"]), reviewer_identity(native["developer_id"])
+    capture_at, verified_at, ci_at = (
+        timestamp(native["policy_observed_at"]), timestamp(native["verified_at"]), timestamp(ci.get("verified_at"))
+    )
+    if (reviewer is None or developer is None or reviewer == developer
+            or None in (capture_at, verified_at, ci_at)
+            or not capture_at <= verified_at <= ci_at):
+        return False
+
+    snapshot = native["policy_snapshot"]
+    if not isinstance(snapshot, dict) or set(snapshot) != {"branch", "inventory", "details"}:
+        return False
+    try:
+        if canonical_sha256(snapshot) != native["policy_snapshot_sha256"]:
+            return False
+        branch, inventory, details = snapshot["branch"], snapshot["inventory"], snapshot["details"]
+        if (not isinstance(branch, dict) or not isinstance(branch.get("commit"), dict)
+                or branch["commit"].get("sha") != revision
+                or _inventory_ids(inventory) != _inventory_ids(details)):
+            return False
+        by_id = {item["id"]: item for item in details}
+        for item in inventory:
+            detail = by_id[item["id"]]
+            if (item.get("target") not in ("branch", "tag", "push")
+                    or item.get("enforcement") not in ("active", "disabled", "evaluate")
+                    or any(key in item and item[key] != detail.get(key)
+                           for key in ("target", "enforcement", "source", "source_type"))):
+                return False
+        if audit_governance(branch, details, repository=native["repository"]) != native["rule_id"]:
+            return False
+    except (GovernanceAuditError, ValueError, TypeError, OverflowError):
+        return False
+
+    controls = native["controls"]
+    expected = {"eligible", "required_check_blocked", "review_blocked", "thread_blocked"}
+    fields = {"kind", "repository", "base_ref", "base_sha", "pr_number", "head_sha",
+              "policy_snapshot_sha256", "checks", "checks_head_sha", "workflow_run_url",
+              "current_head_reviewed", "conversations_resolved",
+              "merge_state", "read_only", "merge_attempted", "observed_at", "evidence_ref"}
+    if not isinstance(controls, list) or len(controls) != len(expected):
+        return False
+    seen_kinds, seen_heads, seen_refs = set(), set(), set()
+    for row in controls:
+        if not isinstance(row, dict) or set(row) != fields:
+            return False
+        kind, head, checks, ref = row["kind"], row["head_sha"], row["checks"], row["evidence_ref"]
+        observed = timestamp(row["observed_at"])
+        if (not isinstance(kind, str) or kind not in expected or kind in seen_kinds
+                or row["repository"] != native["repository"] or row["base_ref"] != "main"
+                or row["base_sha"] != revision or type(row["pr_number"]) is not int
+                or row["pr_number"] < 1 or not isinstance(head, str) or not SHA.fullmatch(head)
+                or (row["pr_number"], head) in seen_heads
+                or row["checks_head_sha"] != head
+                or not isinstance(row["workflow_run_url"], str)
+                or CI_RUN_URL.fullmatch(row["workflow_run_url"]) is None
+                or row["policy_snapshot_sha256"] != native["policy_snapshot_sha256"]
+                or row["read_only"] is not True or row["merge_attempted"] is not False
+                or not nonempty_text(ref) or ref in seen_refs or observed is None
+                or not capture_at <= observed <= verified_at
+                or not isinstance(checks, dict) or set(checks) != REQUIRED_JOBS
+                or any(x not in ("success", "pending", "failure", "cancelled", "skipped", "timed_out")
+                       for x in checks.values())
+                or type(row["current_head_reviewed"]) is not bool
+                or type(row["conversations_resolved"]) is not bool):
+            return False
+        checks_ok = all(value == "success" for value in checks.values())
+        if (checks_ok != (kind != "required_check_blocked")
+                or row["current_head_reviewed"] != (kind != "review_blocked")
+                or row["conversations_resolved"] != (kind != "thread_blocked")
+                or row["merge_state"] != ("eligible" if kind == "eligible" else "blocked")):
+            return False
+        seen_kinds.add(kind)
+        seen_heads.add((row["pr_number"], head))
+        seen_refs.add(ref)
+    return seen_kinds == expected
+
+
 def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[str, dict | None]) -> dict:
     """Use the canonical cohort gate unchanged; add stricter Day-10 exact-release proofs."""
     release = rollout.get("release_id")
@@ -1234,6 +1333,8 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
          and CI_RUN_URL.fullmatch(ci["workflow_run_url"]) is not None
          and isinstance(ci.get("required_checks"), dict)
          and all(ci["required_checks"].get(key) == "success" for key in REQUIRED_DAY9_CI))
+    native_governance_qualified = native_release_governance_ok(ci, revision)
+    need("strict_native_release_governance", native_governance_qualified)
     for key in PROOFS:
         need("operated_" + key, operated_proof_ok(key, artifacts.get(key), release, revision, rollout_hash))
     golden = artifacts.get("golden")
@@ -1321,6 +1422,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         "rollout_manifest_sha256": rollout_hash,
         "reviewed_skills_sha256": canonical_sha256(reviewed_skills) if skill_readback_ok else None,
         "scorecard": {
+            "native_governance_sha256": canonical_sha256(ci["native_governance"]) if native_governance_qualified else None,
             "pre_pilot_capacity": ({
                 "decision": capacity["decision"], "generated_at": capacity["generated_at"],
                 "required_test_concurrency": capacity["required_test_concurrency"],
