@@ -369,6 +369,19 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
         both_directions_verified=True,
         denied_resource_types=["documents", "memory", "artifacts", "activity"],
     )
+    isolation = artifacts["owner_isolation"]
+    isolation["case_receipts"] = [
+        {
+            "release_id": RELEASE, "source_revision": REV, "rollout_manifest_sha256": HASH,
+            "actor_owner_ref": actor, "resource_owner_ref": resource_owner, "resource_type": resource_type,
+            "outcome": "allowed" if actor == resource_owner else "denied",
+            "unauthorized_mutation": False, "observed_at": STOPPED,
+            "trace_sha256": hashlib.sha256(f"{actor}:{resource_owner}:{resource_type}".encode()).hexdigest(),
+        }
+        for actor in ("synthetic-A", "synthetic-B")
+        for resource_owner in ("synthetic-A", "synthetic-B")
+        for resource_type in isolation["denied_resource_types"]
+    ]
     _bind_first_run_to_heldout_outcomes(artifacts)
     # Day 9 emits these exact identity/readback fields in the first-run artifact.
     identity = {
@@ -790,6 +803,26 @@ def test_day10_paused_schedule_requires_observed_due_time_and_zero_admissions(mo
         denied_resource_types=["documents", "artifacts", "activity"]), id="memory-not-tested"),
     pytest.param(lambda a: a["owner_isolation"].update(
         denied_resource_types=["documents", "memory", "activity"]), id="artifacts-not-tested"),
+    pytest.param(lambda a: a["owner_isolation"].pop("case_receipts"), id="summary-only"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"].pop(), id="missing-positive-control"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"].__setitem__(
+        4, deepcopy(a["owner_isolation"]["case_receipts"][0])), id="missing-cross-owner-direction"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][0].update(outcome="denied"), id="all-access-denied"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(outcome="allowed"), id="cross-owner-allowed"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(source_revision="f" * 40), id="different-revision"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(unauthorized_mutation=0), id="nonboolean-mutation-verdict"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(unauthorized_mutation=True), id="mutation-observed"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(
+        trace_sha256=a["owner_isolation"]["case_receipts"][0]["trace_sha256"]), id="duplicate-trace"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(
+        observed_at=(datetime.fromisoformat(NOW) + timedelta(seconds=1)).isoformat()), id="after-proof-review"),
+    pytest.param(lambda a: a["owner_isolation"].update(owner_b_ref="SYNTHETIC-A"), id="owner-alias"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(resource_owner_ref="synthetic-C"),
+                 id="foreign-owner"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(resource_type=[]),
+                 id="invalid-resource"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(trace_sha256="missing"),
+                 id="invalid-trace"),
 ])
 def test_day10_owner_isolation_requires_all_resource_classes_and_both_directions(monkeypatch, mutation):
     rollout, artifacts = evidence()
@@ -797,6 +830,17 @@ def test_day10_owner_isolation_requires_all_resource_classes_and_both_directions
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "SOURCE_ONLY"
     assert "operated_owner_isolation" in result["blockers"]
+
+
+def test_day10_owner_isolation_accepts_complete_bidirectional_matrix(monkeypatch):
+    rollout, artifacts = evidence()
+    cases = artifacts["owner_isolation"]["case_receipts"]
+    assert len(cases) == 16
+    assert sum(row["outcome"] == "allowed" for row in cases) == 8
+    cases.reverse()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert result["pilot_activated"] is False
 
 
 def test_day10_release_decision_cli_help_runs_without_evidence_files():
