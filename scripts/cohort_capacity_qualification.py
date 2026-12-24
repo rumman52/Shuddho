@@ -521,6 +521,82 @@ def _capacity_result(
 
 
 
+def validate_pilot_health(
+    status: dict, *, rollout: dict, manifest: dict, rollout_sha: str, identity: dict,
+) -> None:
+    """Re-evaluate reviewed post-load health without operating a live environment."""
+    from scripts.cohort_health_gate import CohortHealthError, evaluate, rate, validate_thresholds
+
+    if (set(status) != {"schema_version", "release_id", "environment", "decision",
+                        "generated_at", "breaches", "source_revision",
+                        "rollout_manifest_sha256", "candidate_identity_sha256",
+                        "snapshot", "thresholds"}
+            or type(status.get("schema_version")) is not int or status["schema_version"] != 2
+            or status["source_revision"] != manifest["candidate_revision"]
+            or status["rollout_manifest_sha256"] != rollout_sha
+            or status["candidate_identity_sha256"] != canonical_sha256(identity)):
+        raise CapacityQualificationError("Pilot health must bind the frozen candidate and original snapshot.")
+    try:
+        snapshot = status["snapshot"]
+        thresholds = validate_thresholds(status["thresholds"])
+        if (not isinstance(snapshot, dict)
+                or not isinstance(snapshot.get("generated_at"), str)
+                or parse_time(snapshot["generated_at"], "health snapshot timestamp")
+                    != parse_time(status["generated_at"], "operator health timestamp")
+                or type(snapshot.get("window_minutes")) is not int
+                or snapshot["window_minutes"] != thresholds["window_minutes"]):
+            raise CapacityQualificationError("Pilot health observation window does not match the reviewed bounds.")
+
+        def count(row, key):
+            value = row[key]
+            if type(value) is not int or value < 0:
+                raise CapacityQualificationError("Pilot health count must be a nonnegative integer.")
+            return value
+
+        if count(snapshot, "cohort_members_configured") == 0:
+            raise CapacityQualificationError("Pilot health requires an observed staging cohort.")
+        count(snapshot["active"], "oldest_work_age_seconds")
+        count(snapshot["storage"], "total_bytes")
+        provider = snapshot["provider"]
+        count(provider, "window_tokens")
+        latency = provider["p95_latency_ms"]
+        if latency is not None:
+            non_negative_number(latency, "pilot health provider p95 latency")
+        for group, failed_key in (
+            ("tasks", "failed"), ("provider", "failed_or_unknown"),
+            ("agents", "failed"), ("research", "failed"), ("actions", "failed_or_unknown"),
+        ):
+            row = snapshot[group]
+            samples, failed = count(row, "samples"), count(row, failed_key)
+            reported = row["failure_rate"]
+            if (failed > samples
+                    or (reported is not None and type(reported) not in (int, float))
+                    or reported != rate(failed, samples)):
+                raise CapacityQualificationError("Pilot health rate does not reconcile with original counts.")
+        tasks = snapshot["tasks"]
+        if (tasks["samples"] < max(1, thresholds["min_task_samples"])
+                or provider["samples"] < max(1, thresholds["min_provider_samples"])
+                or latency is None):
+            raise CapacityQualificationError("Pilot post-load health requires measured task and provider samples and latency.")
+        if (count(tasks, "completed") + count(tasks, "failed") + count(tasks, "needs_input")
+                != tasks["samples"]):
+            raise CapacityQualificationError("Pilot health task counts do not reconcile.")
+        actions = snapshot["actions"]
+        unknown = count(actions, "outcome_unknown")
+        if unknown > actions["failed_or_unknown"]:
+            raise CapacityQualificationError("Pilot health action counts do not reconcile.")
+        if (rollout["capabilities"].get("actions") is True
+                and count(actions, "unresolved_outcome_unknown") < unknown):
+            raise CapacityQualificationError("Pilot health unresolved action count does not reconcile.")
+        # Preserve the production evaluator, including persistent uncertain
+        # actions, and treat its breaches as a no-go regardless of the label.
+        result = evaluate(snapshot, rollout, thresholds)
+        if result["decision"] != "CONTINUE_COHORT" or result["breaches"]:
+            raise CapacityQualificationError("Pilot post-load snapshot breaches reviewed health thresholds.")
+    except (CohortHealthError, KeyError, TypeError, ValueError, OverflowError):
+        raise CapacityQualificationError("Pilot original health snapshot or thresholds are invalid.") from None
+
+
 def qualify_frozen_pilot(
     *, capacity_plan: dict, rollout: dict, manifest: dict, binding: dict,
     simulated: dict, live: dict, operator_status: dict,
@@ -577,6 +653,9 @@ def qualify_frozen_pilot(
     validate_operator_status(
         operator_status, release, now=now, expected_decision="STAGING_HEALTHY",
         not_before=max(parse_time(r["generated_at"], "pilot generated_at") for r in (simulated, live)),
+    )
+    validate_pilot_health(
+        operator_status, rollout=rollout, manifest=manifest, rollout_sha=rollout_sha, identity=identity,
     )
     if not parse_time(operator_status["generated_at"], "pilot health generated_at") <= verified_at <= now:
         raise CapacityQualificationError("Pilot capacity review must follow both measurements and staging health.")

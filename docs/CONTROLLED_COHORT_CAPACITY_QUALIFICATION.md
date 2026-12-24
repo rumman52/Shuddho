@@ -223,9 +223,22 @@ uv run --extra coworker python -m scripts.cohort_capacity_qualification \
   --output /secure/pilot/capacity-qualification.json
 ```
 
-The post-load operator status must contain the same release ID,
-`environment: "staging"`, `decision: "STAGING_HEALTHY"`, an empty `breaches`
-list and a timestamp after both tests. The private binding receipt has exactly:
+The post-load operator status is a schema-version 2 envelope containing exactly
+`schema_version`, `release_id`, `environment: "staging"`,
+`decision: "STAGING_HEALTHY"`, an empty `breaches` list, `generated_at`,
+`source_revision`, `rollout_manifest_sha256`, `candidate_identity_sha256`,
+`snapshot` (original sanitized aggregate produced by the existing cohort health
+collector), and `thresholds` (original reviewed health threshold object).
+The timestamp must follow both load reports and agree with the snapshot's
+observed UTC instant. The candidate digest is canonical JSON of the frozen
+runtime identity. Re-evaluate using the existing health gate and the reviewed
+thresholds; reconcile counts and rates and require measured task/provider
+samples and known provider latency. A healthy label alone, identity drift, or
+a snapshot breaching health thresholds cannot qualify. The existing binding
+receipt binds the entire operator envelope's bytes, not an independently
+authenticated data source. Preserve old reports; regenerate a new report only
+from authentic original measurements, never from a fabricated snapshot.
+The private binding receipt has exactly:
 
 - `schema_version`: integer 1; `release_id` and `source_revision`: exact candidate.
 - `environment`: staging; `frozen_at` and `verified_at`: timezone-aware dates,
