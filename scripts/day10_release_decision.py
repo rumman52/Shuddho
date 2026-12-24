@@ -1291,10 +1291,22 @@ def reviewed_sli_ok(
     if not isinstance(routes, dict) or not routes or not isinstance(deadlines, dict) or set(routes) != set(deadlines):
         return False
     def complete(row, gap_key="missing_collection_intervals"):
-        return (isinstance(row, dict) and row.get("counts_reconciled") is True
-                and row.get("coverage_complete") is True
-                and type(row.get("unknown")) is int and row["unknown"] == 0
-                and type(row.get(gap_key)) is int and row[gap_key] == 0)
+        if (not isinstance(row, dict) or row.get("counts_reconciled") is not True
+                or row.get("coverage_complete") is not True
+                or type(row.get("unknown")) is not int or row["unknown"] != 0
+                or type(row.get(gap_key)) is not int or row[gap_key] != 0):
+            return False
+        # Coverage may be complete for an empty or entirely excluded window,
+        # but it has no measurable SLI. Require actual eligible observations
+        # and the same numerator/denominator used by the source report.
+        if (any(type(row.get(key)) is not int or row[key] < 0
+                for key in ("eligible_good", "eligible_bad", "eligible"))
+                or row["eligible"] == 0
+                or row["eligible"] != row["eligible_good"] + row["eligible_bad"]
+                or type(row.get("ratio")) not in (int, float)):
+            return False
+        from scripts.core_agent_observability import ratio
+        return row["ratio"] == ratio(row["eligible_good"], row["eligible"])
     return (all(complete(row) for row in routes.values())
             and complete(availability.get("pooled"), "route_missing_interval_count_sum")
             and complete(report.get("admitted_run_completion"))
