@@ -7,7 +7,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 
 from scripts.cohort_dispatch_observability import collect_dispatch_observability
 from scripts.cohort_release_gate import load_rollout
@@ -180,13 +180,26 @@ def collect_snapshot(settings: Settings, *, window_minutes: int, now: datetime |
             measured_agents = [item for item in agent_runs if item.state in {"completed", "failed"}]
             agent_failed = sum(item.state == "failed" for item in measured_agents)
 
-            actions = list(db.scalars(select(ExternalAction).where(
-                ExternalAction.owner_id.in_(owners),
-                ExternalAction.created_at >= cutoff,
-                ExternalAction.state.in_(ACTION_MEASURED),
-            )).all())
-            action_failed = sum(item.state in {"failed", "outcome_unknown"} for item in actions)
-            action_unknown = sum(item.state == "outcome_unknown" for item in actions)
+            # Terminal outcomes belong to their completion window, not the
+            # time the preview was created. Legacy rows without a terminal
+            # timestamp retain their original creation-time classification.
+            # Unresolved provider outcomes are a separate, non-expiring stop
+            # signal. Aggregate both in one query without exporting identities.
+            action_finish = func.coalesce(ExternalAction.finished_at, ExternalAction.created_at)
+            action_in_window = and_(action_finish >= cutoff, action_finish < now)
+            action_uncertain = ExternalAction.state == "outcome_unknown"
+            action_samples, action_failed, action_unknown, unresolved_action_unknown = db.execute(
+                select(
+                    func.count().filter(action_in_window),
+                    func.count().filter(action_in_window, ExternalAction.state.in_({"failed", "outcome_unknown"})),
+                    func.count().filter(action_in_window, action_uncertain),
+                    func.count().filter(action_uncertain),
+                ).where(
+                    ExternalAction.owner_id.in_(owners),
+                    ExternalAction.state.in_(ACTION_MEASURED),
+                    or_(action_in_window, action_uncertain),
+                )
+            ).one()
 
             dispatch_observations = collect_dispatch_observability(
                 db, owners=owners, task_queue=settings.task_queue, cutoff=cutoff, now=now,
@@ -250,10 +263,11 @@ def collect_snapshot(settings: Settings, *, window_minutes: int, now: datetime |
                 "failure_rate": rate(research_failed, len(research_tasks)),
             },
             "actions": {
-                "samples": len(actions),
+                "samples": action_samples,
                 "failed_or_unknown": action_failed,
                 "outcome_unknown": action_unknown,
-                "failure_rate": rate(action_failed, len(actions)),
+                "unresolved_outcome_unknown": unresolved_action_unknown,
+                "failure_rate": rate(action_failed, action_samples),
             },
             "storage": {
                 "total_bytes": int(storage_bytes),
@@ -317,6 +331,13 @@ def evaluate(snapshot: dict, rollout: dict, thresholds: dict) -> dict:
         actions = snapshot["actions"]
         if actions["outcome_unknown"] > thresholds["max_action_outcome_unknown"]:
             breach("actions.outcome_unknown", actions["outcome_unknown"], thresholds["max_action_outcome_unknown"], "Consequential action outcomes are uncertain.")
+        unresolved = actions.get("unresolved_outcome_unknown")
+        if type(unresolved) is not int or unresolved < actions["outcome_unknown"]:
+            breach("actions.unresolved_outcome_unknown", None, thresholds["max_action_outcome_unknown"],
+                   "The all-time unresolved provider outcome count is unverified.")
+        elif unresolved > thresholds["max_action_outcome_unknown"] and actions["outcome_unknown"] <= thresholds["max_action_outcome_unknown"]:
+            breach("actions.unresolved_outcome_unknown", unresolved, thresholds["max_action_outcome_unknown"],
+                   "Unresolved provider outcomes persist outside the observation window.")
         if actions["samples"] >= thresholds["min_action_samples"] and actions["failure_rate"] is not None and actions["failure_rate"] > thresholds["max_action_failure_rate"]:
             breach("actions.failure_rate", actions["failure_rate"], thresholds["max_action_failure_rate"], "Consequential action failure rate exceeded the rollout limit.")
 

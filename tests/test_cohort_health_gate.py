@@ -514,3 +514,77 @@ def test_terminal_agent_states_are_not_active_or_success_denominator(tmp_path):
         assert {item["metric"] for item in decision["breaches"]} == {"agents.failure_rate"}
     finally:
         container.repository.sessions.kw["bind"].dispose()
+
+
+def test_health_stop_remains_latched_for_old_unresolved_actions():
+    value = snapshot()
+    value["actions"]["unresolved_outcome_unknown"] = 1
+    result = evaluate(value, rollout(actions=True), thresholds())
+    assert result["decision"] == "STOP_ROLLOUT"
+    assert any(row["metric"] == "actions.unresolved_outcome_unknown" for row in result["breaches"])
+
+
+def test_enabled_actions_without_all_time_uncertainty_measurement_are_unverified():
+    value = snapshot()
+    result = evaluate(value, rollout(actions=True), thresholds())
+    assert result["decision"] == "STOP_ROLLOUT"
+    assert any(row["metric"] == "actions.unresolved_outcome_unknown" for row in result["breaches"])
+
+
+def test_action_window_counts_terminal_time_and_persistent_owner_uncertainty(tmp_path):
+    from services.coworker.models import Connection, ExternalAction
+
+    issuer = "https://identity.example.test/auth/v1"
+    member, outsider = (Principal(issuer, subject, 0) for subject in ("health-action-member", "health-action-outsider"))
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'action-health.sqlite3'}",
+        auth_issuer=issuer, environment="development", storage_backend="local",
+        local_storage_path=tmp_path / "objects", cohort_enforced=True,
+        cohort_account_ids=frozenset({member.account_id}), cohort_max_users=25,
+    )
+    upgrade(settings.database_url)
+    container = Container.create(settings)
+    now = utcnow()
+    try:
+        for principal in (member, outsider):
+            container.repository.ensure_account(principal)
+        with container.repository.sessions.begin() as db:
+            for index, principal in enumerate((member, outsider)):
+                db.add(Connection(id=f"conn-{index}", owner_id=principal.account_id, provider="google",
+                                  capability="email", subject="synthetic", email="fixture@example.test",
+                                  scopes=[], token_ciphertext="synthetic"))
+            db.flush()
+            rows = [
+                ("old-unknown", member, "outcome_unknown", -60, -50),
+                ("recent-unknown", member, "outcome_unknown", -60, -5),
+                ("recent-failed", member, "failed", -60, -5),
+                ("recent-success", member, "succeeded", -10, -5),
+                ("old-success", member, "succeeded", -60, -50),
+                ("future-success", member, "succeeded", -10, 5),
+                ("foreign-unknown", outsider, "outcome_unknown", -60, -50),
+            ]
+            for identifier, principal, state, created, finished in rows:
+                db.add(ExternalAction(id=identifier, owner_id=principal.account_id,
+                    connection_id="conn-0" if principal == member else "conn-1",
+                    idempotency_key=identifier, fingerprint="synthetic", kind="email",
+                    preview={}, preview_hash="synthetic", state=state,
+                    created_at=now + timedelta(minutes=created),
+                    finished_at=now + timedelta(minutes=finished),
+                    expires_at=now + timedelta(hours=1)))
+        value = collect_snapshot(settings, window_minutes=15, now=now)
+        assert value["actions"]["samples"] == 3
+        assert value["actions"]["failed_or_unknown"] == 2
+        assert value["actions"]["outcome_unknown"] == 1
+        assert value["actions"]["unresolved_outcome_unknown"] == 2
+        # Simulate a subsequent read of already reconciled synthetic rows; no send.
+        with container.repository.sessions.begin() as db:
+            for identifier in ("old-unknown", "recent-unknown"):
+                row = db.get(ExternalAction, identifier)
+                row.state = "succeeded"
+                row.finished_at = now - timedelta(minutes=1)
+        later = collect_snapshot(settings, window_minutes=15, now=now)
+        assert later["actions"]["unresolved_outcome_unknown"] == 0
+        assert later["actions"]["outcome_unknown"] == 0
+        assert later["actions"]["samples"] == 4
+    finally:
+        container.repository.sessions.kw["bind"].dispose()
