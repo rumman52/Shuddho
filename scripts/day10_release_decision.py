@@ -43,7 +43,7 @@ DIGEST = re.compile(r"^[0-9a-f]{64}$")
 # A PR/job/another repository link is not a reference to the exact CI run.
 # Allow the same repository's case-insensitive name and explicit run attempts.
 CI_RUN_URL = re.compile(
-    r"https://github\.com/(?i:rumman52/shuddho)/actions/runs/[1-9][0-9]*"
+    r"https://github\.com/(?i:rumman52/shuddho)/actions/runs/([1-9][0-9]*)"
     r"(?:/attempts/[1-9][0-9]*)?/?"
 )
 CELLS = {(workflow, language) for workflow in ("research_brief", "project_report_email") for language in ("bn", "en")}
@@ -999,6 +999,7 @@ def separate_pilot_authorization_ok(
     release: str, revision: str, digest: str, cohort_limit: object, *,
     rollout: dict, final_readbacks: object,
     cancellation: object, paused_schedule: object, owner_isolation: object,
+    schema: object, worker: object, model: object, quality: object,
     capacity: object = None, sli_evidence: object = None,
 ) -> bool:
     """Check two distinct, dated *claimed* owner decisions, never signer authenticity.
@@ -1035,13 +1036,19 @@ def separate_pilot_authorization_ok(
         return False
 
     # Both owner decisions must follow CI, the final golden/readback, and
-    # every required operated proof. Compare UTC instants, not text.
+    # every required operated proof, including the exact schema and worker
+    # receipts. The two live eval collectors emit generated_at (not a
+    # reviewer-created verified_at). Compare original UTC instants, not text.
     release_proofs = (ci, golden, rollback, final_readbacks,
-                      cancellation, paused_schedule, owner_isolation)
+                      cancellation, paused_schedule, owner_isolation, schema, worker)
     timestamps = [
         timestamp(row.get("verified_at")) if isinstance(row, dict) else None
         for row in release_proofs
     ]
+    timestamps.extend(
+        timestamp(row.get("generated_at")) if isinstance(row, dict) else None
+        for row in (model, quality)
+    )
     outer_stamp = timestamp(approval.get("verified_at"))
     if outer_stamp is None or any(stamp is None for stamp in timestamps):
         return False
@@ -1356,10 +1363,22 @@ def reviewed_sli_ok(
     if not isinstance(routes, dict) or not routes or not isinstance(deadlines, dict) or set(routes) != set(deadlines):
         return False
     def complete(row, gap_key="missing_collection_intervals"):
-        return (isinstance(row, dict) and row.get("counts_reconciled") is True
-                and row.get("coverage_complete") is True
-                and type(row.get("unknown")) is int and row["unknown"] == 0
-                and type(row.get(gap_key)) is int and row[gap_key] == 0)
+        if (not isinstance(row, dict) or row.get("counts_reconciled") is not True
+                or row.get("coverage_complete") is not True
+                or type(row.get("unknown")) is not int or row["unknown"] != 0
+                or type(row.get(gap_key)) is not int or row[gap_key] != 0):
+            return False
+        # Coverage may be complete for an empty or entirely excluded window,
+        # but it has no measurable SLI. Require actual eligible observations
+        # and the same numerator/denominator used by the source report.
+        if (any(type(row.get(key)) is not int or row[key] < 0
+                for key in ("eligible_good", "eligible_bad", "eligible"))
+                or row["eligible"] == 0
+                or row["eligible"] != row["eligible_good"] + row["eligible_bad"]
+                or type(row.get("ratio")) not in (int, float)):
+            return False
+        from scripts.core_agent_observability import ratio
+        return row["ratio"] == ratio(row["eligible_good"], row["eligible"])
     return (all(complete(row) for row in routes.values())
             and complete(availability.get("pooled"), "route_missing_interval_count_sum")
             and complete(report.get("admitted_run_completion"))
@@ -1430,6 +1449,11 @@ def native_release_governance_ok(ci: object, revision: str) -> bool:
     if not isinstance(controls, list) or len(controls) != len(expected):
         return False
     seen_kinds, seen_heads, seen_refs = set(), set(), set()
+    # An Actions run retains its original commit across retry attempts and
+    # canonical URL aliases. A claimed run cannot certify contradictory heads.
+    ci_url = ci.get("workflow_run_url")
+    main_run = CI_RUN_URL.fullmatch(ci_url) if isinstance(ci_url, str) else None
+    run_heads = {main_run.group(1): revision} if main_run else {}
     for row in controls:
         if not isinstance(row, dict) or set(row) != fields:
             return False
@@ -1458,6 +1482,9 @@ def native_release_governance_ok(ci: object, revision: str) -> bool:
                 or row["current_head_reviewed"] != (kind != "review_blocked")
                 or row["conversations_resolved"] != (kind != "thread_blocked")
                 or row["merge_state"] != ("eligible" if kind == "eligible" else "blocked")):
+            return False
+        run_id = CI_RUN_URL.fullmatch(row["workflow_run_url"]).group(1)
+        if run_heads.setdefault(run_id, head) != head:
             return False
         seen_kinds.add(kind)
         seen_heads.add((row["pr_number"], head))
@@ -1609,6 +1636,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         cancellation=artifacts.get("cancellation"),
         paused_schedule=artifacts.get("paused_schedule"),
         owner_isolation=artifacts.get("owner_isolation"),
+        schema=schema, worker=worker, model=model, quality=artifacts.get("quality"),
         capacity=capacity if capacity_qualified else None,
         sli_evidence=sli if sli_qualified else None,
     )

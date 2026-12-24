@@ -8,8 +8,8 @@ from sqlalchemy import and_, func, or_, select
 
 from services.coworker.automation_repository import AutomationRepository
 from services.coworker.models import (
-    AgentOutbox, AgentRun, Automation, AutomationOccurrence, AutomationRevision,
-    Notification, Outbox, Task, WorkerClaim, WorkerInstance,
+    AgentEvent, AgentOutbox, AgentRun, Automation, AutomationOccurrence, AutomationRevision,
+    Notification, Outbox, Task, TaskEvent, WorkerClaim, WorkerInstance,
 )
 from services.coworker.reviewed_skill_registry import WORKER_ACTIVE_STATES, WORKER_HEARTBEAT_TTL_SECONDS
 
@@ -59,6 +59,45 @@ def _dispatch_summary(db, resource, outbox_id, claim_type, *, owners, task_queue
         "p50_ms": nearest_rank(0.50),
         "p95_ms": nearest_rank(0.95),
     }
+
+
+def _admitted_completion_summary(db, resource, outbox_id, event, event_id, *, owners, cutoff, now):
+    """Classify retained durable admissions without inferring human acceptance."""
+    event_binding = [event_id == resource.id, event.sequence == resource.event_sequence]
+    if resource is AgentRun:
+        event_binding.append(event.owner_id == resource.owner_id)
+    statement = (
+        select(resource.created_at, resource.deadline_at, resource.state, event.state, event.created_at)
+        .select_from(resource)
+        .join(outbox_id.class_, outbox_id == resource.id)
+        .outerjoin(event, and_(*event_binding))
+        .where(resource.owner_id.in_(owners), resource.created_at >= cutoff, resource.created_at < now)
+    )
+    counts = dict.fromkeys((
+        "admissions", "completed_on_time", "completed_late", "failed", "cancelled",
+        "needs_input", "blocked", "overdue_active", "right_censored", "unverified", "invalid_clock",
+    ), 0)
+    terminal_other = {"failed", "cancelled", "needs_input"}
+    active = {"queued", "running"}
+    if resource is AgentRun:
+        terminal_other.add("blocked")
+        active.update({"planning", "awaiting_approval"})
+    for created, deadline, state, event_state, event_at in db.execute(statement):
+        counts["admissions"] += 1
+        created, deadline = _utc(created), _utc(deadline)
+        if deadline < created or (event_at is not None and not created <= _utc(event_at) <= now):
+            counts["invalid_clock"] += 1
+        elif event_at is None or event_state != state:
+            counts["unverified"] += 1
+        elif state == "completed":
+            counts["completed_on_time" if _utc(event_at) <= deadline else "completed_late"] += 1
+        elif state in terminal_other:
+            counts[state] += 1
+        elif state in active:
+            counts["overdue_active" if deadline <= now else "right_censored"] += 1
+        else:
+            counts["unverified"] += 1
+    return counts
 
 
 def _worker_summary(db, *, task_queue, now):
@@ -186,6 +225,14 @@ def collect_dispatch_observability(db, *, owners, task_queue: str, cutoff: datet
         "dispatch": {
             "tasks": _dispatch_summary(db, Task, Outbox.task_id, "task_dispatch", **scope),
             "agents": _dispatch_summary(db, AgentRun, AgentOutbox.run_id, "agent_dispatch", **scope),
+        },
+        "admitted_completion_ledger": {
+            "tasks": _admitted_completion_summary(
+                db, Task, Outbox.task_id, TaskEvent, TaskEvent.task_id, owners=owners, cutoff=cutoff, now=now,
+            ),
+            "agents": _admitted_completion_summary(
+                db, AgentRun, AgentOutbox.run_id, AgentEvent, AgentEvent.run_id, owners=owners, cutoff=cutoff, now=now,
+            ),
         },
         "workers": _worker_summary(db, task_queue=task_queue, now=now),
         "scheduled_ledger": _scheduled_ledger_summary(db, owners=owners, cutoff=cutoff, now=now),
