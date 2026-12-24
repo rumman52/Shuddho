@@ -20,7 +20,7 @@ Existing `scripts/cohort_release_gate.py` remains the **canonical** `GO_CONTROLL
 
 ## Machine handoff (read-only; does not perform a rollout)
 
-Create the rollout from `docs/cohort-rollout.template.json` in a secure location, **adjust `cohort.max_users` from its generic 25-user example to 5–10 and fill every capability named in `RUNTIME_CAPABILITY_KEYS`**; the generic template is not a ready-to-run Day 10 rollout. Then collect real JSON receipts in an access-controlled release directory. Every operated receipt for `--rollback`, `--cancellation`, `--paused-schedule`, `--owner-isolation`, `--worker`, and `--schema` must contain the actual `release_id`, `source_revision`, `rollout_manifest_sha256`, `status="passed"`, `evidence_ref` and timezone-aware `verified_at` for that release; the schema receipt additionally binds `migration_revision=api_revision=worker_revision`. Do not put credentials or sensitive data into receipts. Additional facts: rollback must list actual verified global/agent kill switches plus observed worker stop and restoration; cancellation requires a run ID and zero late side effects; paused schedule requires a schedule ID and zero executions while paused; owner isolation requires distinct synthetic owner references and an observed cross-owner denial. Each of the 20 recovery cases must have its *own* evidence reference. Final golden must identify the same provider model as the live planner. Its bounded, whitespace-free run ID must differ from the Day 9 batch ID and each of the 40 original case-attempt IDs. Its timezone-aware verification instant must be strictly later than the preserved Day 9 report's `generated_at`; the validator compares instants across offsets. This checks the claimed receipt chronology, not proof of when the real run executed. Operators must authenticate the distinct run and its actual execution evidence separately. The independent D holdout must contain a release-bound `custody_receipt` with independently controlled access and a negative developer-read check (the CLI cannot itself authenticate that claim).
+Create the rollout from `docs/cohort-rollout.template.json` in a secure location, **adjust `cohort.max_users` from its generic 25-user example to 5–10 and fill every capability named in `RUNTIME_CAPABILITY_KEYS`**; the generic template is not a ready-to-run Day 10 rollout. Then collect real JSON receipts in an access-controlled release directory. Every operated receipt for `--rollback`, `--cancellation`, `--paused-schedule`, `--owner-isolation`, `--worker`, and `--schema` must contain the actual `release_id`, `source_revision`, `rollout_manifest_sha256`, `status="passed"`, `evidence_ref` and timezone-aware `verified_at` for that release; the schema receipt additionally binds `migration_revision=api_revision=worker_revision`. Do not put credentials or sensitive data into receipts. Additional facts: rollback must list actual verified global/agent kill switches plus observed worker stop and restoration; cancellation requires a run ID and zero late side effects; paused schedule requires a schedule ID and zero executions while paused; owner isolation requires distinct synthetic owner references and an observed cross-owner denial. Each of the 20 recovery cases must have its *own* evidence reference. Final golden must identify the same provider model as the live planner. Its bounded, whitespace-free run ID must differ from the Day 9 batch ID and each of the 40 original case-attempt IDs. Record the actual distinct run's `attempt_started_at` and `attempt_finished_at` (timezone-aware), with start strictly after the preserved Day 9 report's `generated_at`, positive execution duration, and finish no later than `verified_at`; timestamps cannot be future-dated and are compared as UTC instants across offsets. The receipt must also contain the exact frozen `manifest_sha256`, `candidate_identity_sha256` (canonical digest of the preserved Day 9 runtime identity), and actual `provider_id` plus the existing `provider_model`; all must match the original candidate. A later verification timestamp is not sufficient for an earlier execution. These checks only establish consistency of the claimed receipt, not that the real run executed. Independently authenticate the original run timing and runtime evidence; do not retrofit these fields onto an old run. The independent D holdout must contain a release-bound `custody_receipt` with independently controlled access and a negative developer-read check (the CLI cannot itself authenticate that claim).
 
 For `--final-runtime-readbacks`, D/C must independently collect a fresh,
 authenticated API/worker/schema identity readback **after the original Day 9
@@ -140,6 +140,11 @@ uv run --extra coworker python scripts/day10_release_decision.py \
   --capacity-simulated-report /secure/pilot/simulated-report.json \
   --capacity-live-report /secure/pilot/live-provider-report.json \
   --capacity-operator-status /secure/pilot/post-load-staging-health.json \
+  --sli-report /secure/qualification/observed-sli-summary.json \
+  --sli-input /secure/qualification/observed-sli-counts.json \
+  --sli-definition /secure/qualification/reviewed-sli-definition.json \
+  --sli-source-receipt /secure/qualification/independent-source-receipt.json \
+  --sli-candidate-manifest /secure/qualification/sli-candidate-runtime.json \
   --staging /secure/release/staging-evidence.json \
   --model /secure/release/live-planner-eval.json \
   --quality /secure/release/live-curated-quality-eval.json \
@@ -174,6 +179,21 @@ a fresh comparison rather than rewriting old outputs. This is offline consistenc
 checking, not an independent attestation of actual provider costs, runtime settings
 or human reviews. Missing, blocked, stale or mismatched evidence remains NO-GO;
 never substitute synthetic tests for actual operated inputs. Keep all receipts private.
+
+### Revalidate original per-case generation identity and time budget
+
+The Day 10 reader checks every original Day 9 case-run receipt against the
+preserved candidate's provider, model, prompt/tool registries, reviewed skills,
+context budget and the first-run manifest's exact time ceiling. A successful
+draft must finish within the inclusive UTC wall-clock limit using the same
+helper as the original evaluator; even a one-microsecond overrun invalidates
+its first-run claim. Missing or mismatching per-case fields also invalidate
+readiness. An authentic failed or timed-out attempt stays in the 40-case
+denominator even if cleanup finishes after the deadline, never as an accepted
+draft. Existing source and holdout equality, reviewer chronology, immutable
+report and final candidate identity requirements remain in place.
+Independently authenticate original inputs and receipts outside this offline
+validator; an edited artifact cannot establish real generation or approval.
 
 ### Required measured pre-pilot capacity
 
@@ -279,3 +299,24 @@ observations block the pilot even when CI succeeds. The CLI cannot authenticate
 the operator or prove GitHub enforced the policy; actual administrator-reviewed
 evidence remains independently required. No native merge, rule modification,
 staging, or pilot activation is performed.
+
+
+### Required reviewed SLI observations
+
+Supply all five original SLI files produced using the schema-version 2
+candidate-bound procedure in [COWORKER_SLO.md](COWORKER_SLO.md), alongside the
+same rollout. Day 10 recomputes the report from bounded original reads, compares
+its canonical content, retains the raw report digest, and matches the runtime
+identity digest to the original Day 9 candidate. Missing or partial inputs,
+changed report contents, unreconciled counts, unknown observations, missing
+collection intervals, or a different runtime identity block pilot readiness.
+Owner approvals must follow independent verification of the observations.
+The downstream pilot access verifier requires the report artifact digest.
+
+Keep all three denominators and incident/exclusion counts separate. A shorter
+window, or a complete window with no eligible observations, cannot establish
+99.9% availability. The SLI result remains REPORT_ONLY, not activation,
+and the 30-day target is not an additional pre-pilot duration requirement.
+Original private reports remain authoritative for incomplete measurements.
+Do not fabricate reviewed references or authenticate reviewers through this
+offline tool; no telemetry is enabled by these commands.

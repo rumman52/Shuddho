@@ -525,7 +525,7 @@ def _pilot_cli_inputs(tmp_path, monkeypatch):
     write("plan", approved)
     operator = read("operator-status")
     operator.update(decision="STAGING_HEALTHY", environment="staging")
-    write("operator-status", operator)
+    write("operator-status", reviewed_pilot_health(operator, candidate, sha("rollout")))
     now = datetime.now(timezone.utc)
     frozen = now - timedelta(minutes=30)
     binding = {
@@ -622,3 +622,68 @@ def test_capacity_report_rejects_boolean_schema_version(tmp_path):
     p.write_text(json.dumps(value))
     with pytest.raises(CapacityQualificationError, match="schema_version"):
         load_report(p, "simulated", plan()["release_id"])
+
+
+def reviewed_pilot_health(operator, candidate, rollout_hash):
+    """Only synthetic fixtures; real receipts must preserve operated aggregates."""
+    from scripts.ruke_pilot_eval import canonical_sha256
+    from test_cohort_health_gate import snapshot, thresholds
+    observed = snapshot()
+    observed.update(generated_at=operator["generated_at"], cohort_members_configured=5,
+                    window_minutes=30)
+    observed["actions"]["unresolved_outcome_unknown"] = 0
+    limits = thresholds()
+    limits["window_minutes"] = 30
+    return {
+        **operator, "schema_version": 2, "source_revision": candidate["candidate_revision"],
+        "rollout_manifest_sha256": rollout_hash,
+        "candidate_identity_sha256": canonical_sha256(candidate["candidate_identity"]),
+        "snapshot": observed, "thresholds": limits,
+    }
+
+
+@pytest.mark.parametrize("variant", [
+    "label-only", "wrong-revision", "wrong-identity", "wrong-rollout",
+    "breach", "negative-count", "wrong-rate", "missing-threshold", "wrong-window",
+    "no-provider-samples", "unknown-latency", "no-task-samples",
+])
+def test_pre_pilot_health_recomputes_original_candidate_snapshot(tmp_path, monkeypatch, variant):
+    import hashlib
+    import json
+    capacity, paths, output = _pilot_cli_inputs(tmp_path, monkeypatch)
+    candidate = json.loads(paths["pilot-manifest"].read_text())
+    binding = json.loads(paths["pilot-binding"].read_text())
+    original = json.loads(paths["operator-status"].read_text())
+    if variant == "label-only":
+        operator = {k: original[k] for k in ("release_id", "decision", "environment", "generated_at", "breaches")}
+    else:
+        operator = reviewed_pilot_health(original, candidate, binding["artifact_sha256"]["rollout_manifest"])
+        if variant == "wrong-revision":
+            operator["source_revision"] = "f" * 40
+        elif variant == "wrong-identity":
+            operator["candidate_identity_sha256"] = "f" * 64
+        elif variant == "wrong-rollout":
+            operator["rollout_manifest_sha256"] = "f" * 64
+        elif variant == "breach":
+            operator["snapshot"]["active"]["oldest_work_age_seconds"] = 99999
+        elif variant == "negative-count":
+            operator["snapshot"]["storage"]["total_bytes"] = -1
+        elif variant == "wrong-rate":
+            operator["snapshot"]["tasks"]["failure_rate"] = 0
+        elif variant == "missing-threshold":
+            operator["thresholds"].pop("min_task_samples")
+        elif variant == "wrong-window":
+            operator["snapshot"]["window_minutes"] = 1
+        elif variant == "no-provider-samples":
+            operator["snapshot"]["provider"].update(samples=0, failed_or_unknown=0, failure_rate=None, p95_latency_ms=None)
+        elif variant == "unknown-latency":
+            operator["snapshot"]["provider"]["p95_latency_ms"] = None
+        elif variant == "no-task-samples":
+            operator["snapshot"]["tasks"].update(samples=0, completed=0, failed=0, needs_input=0, failure_rate=None)
+    paths["operator-status"].write_text(json.dumps(operator))
+    binding["artifact_sha256"]["operator_status"] = hashlib.sha256(paths["operator-status"].read_bytes()).hexdigest()
+    paths["pilot-binding"].write_text(json.dumps(binding))
+    with pytest.raises(SystemExit) as err:
+        capacity.main()
+    assert err.value.code == 1
+    assert not output.exists()
