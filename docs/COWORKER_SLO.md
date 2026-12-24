@@ -62,6 +62,56 @@ classification correctness, source coverage, actual deadlines/latencies,
 incident review, release binding and operated evidence still require Owner C/D
 verification. No SLO claim or release authorization is generated.
 
+### Derive request counts from independent ingress/client observations
+
+An aggregate request count cannot itself detect missing or late responses.
+Use the existing observability command's report-only ingress-count mode with
+private original source observations and the exact reviewed SLI definition:
+
+```bash
+uv run --frozen --extra coworker python -m scripts.core_agent_observability \
+  --sli-request-observations /secure/qualification/ingress-observations.json \
+  --sli-definition /secure/qualification/reviewed-sli-definition.json \
+  --sli-request-counts /secure/qualification/request-counts.json
+```
+
+The bounded original JSON object has exactly `schema_version: 1`,
+`release_id`, `revision`, `rollout_manifest_sha256`, `definition_sha256`,
+timezone-aware `window_start`, `window_end`, `observed_through` (capture
+through end or later, never future), and three source collections:
+
+- `coverage`: exact route keys from the reviewed definition, each containing
+  original nonnegative integer `missing_collection_intervals` and `incidents`.
+  An uncertain boundary or missing intervals cannot be certified complete.
+- `expected`: one opaque unique `request_sha256` for every independently
+  inventoried ingress/client attempt in the approved window, with
+  `route_class`, `started_at`, `classification` (eligible, excluded or unknown),
+  `exclusion` (null except an allowed reviewed reason), and the original
+  `classification_evidence_sha256`. Each retry is a separate request;
+  do not use application successes alone as the inventory.
+- `observed`: zero or one independently evidenced response/outcome per key,
+  with `request_sha256`, `outcome` (contract_correct, failed, unknown),
+  `observed_at`, and `evidence_sha256`. Contract-correct means the complete
+  reviewed response contract was met, not merely HTTP 200 or 202. An accepted
+  admission must have durable admission confirmation, not inferred completion.
+
+The definition's raw SHA, release and rollout must match, its approval must
+precede the observed window, and its original per-route deadlines are used.
+A correct response at/before deadline is good, late or failed is bad. Missing
+response beyond deadline is bad with complete collection; missing response
+before deadline or during incomplete collection stays unknown. Unknown
+eligibility/outcome is not success or an exclusion. Duplicate or unexpected
+keys, invalid chronology, and unapproved exclusions are rejected.
+The result's `request_availability` value uses the existing aggregate count
+schema with exact route totals; it omits source identifiers and retains the
+input/definition digests. Use that aggregate as one input to the distinct SLI
+report together with independently derived admitted-completion and scheduled
+timeliness counts. No target or qualification is issued by this reducer.
+Independently verify the source's complete coverage, actual classification,
+receipts and privacy approval; do not activate telemetry or operate services
+from this command. Missing upstream attempt records cannot be discovered by
+a local reducer without the independent boundary inventory.
+
 ### Bind the reviewed definition and actual source receipt
 
 For a candidate-specific operational review, supply the three additional

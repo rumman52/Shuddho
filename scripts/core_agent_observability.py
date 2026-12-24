@@ -1807,6 +1807,123 @@ def bind_sli_provenance(
 
 
 
+def reconcile_request_observations(value: dict, definition: dict, *, definition_sha256: str) -> dict:
+    """Produce route counts from independently reviewed ingress/client observations.
+
+    The expected inventory must come from the approved observation boundary,
+    including attempts without an observed response. This offline reducer does
+    not authenticate that inventory, collect telemetry, or issue qualification.
+    """
+    required = {"schema_version", "release_id", "revision", "rollout_manifest_sha256",
+                "definition_sha256", "window_start", "window_end", "observed_through",
+                "coverage", "expected", "observed"}
+    if (not isinstance(value, dict) or set(value) != required
+            or type(value["schema_version"]) is not int or value["schema_version"] != 1
+            or not isinstance(definition, dict)
+            or not isinstance(value["release_id"], str) or not value["release_id"].strip()
+            or not isinstance(value["revision"], str) or len(value["revision"]) != 40
+            or not all(c in "0123456789abcdef" for c in value["revision"])
+            or not _day8_digest(value["rollout_manifest_sha256"])
+            or not _day8_digest(definition_sha256) or value["definition_sha256"] != definition_sha256
+            or any(definition.get(key) != value[key] for key in ("release_id", "revision", "rollout_manifest_sha256"))):
+        raise ValueError("Ingress observations must bind the exact reviewed release, rollout and definition")
+
+    def stamp(raw):
+        if not isinstance(raw, str):
+            raise ValueError("Ingress source timestamps must be timezone-aware")
+        result = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if result.tzinfo is None:
+            raise ValueError("Ingress source timestamps must be timezone-aware")
+        return result.astimezone(timezone.utc)
+
+    start, end, through = (stamp(value[key]) for key in ("window_start", "window_end", "observed_through"))
+    if not stamp(definition.get("approved_at")) <= start < end <= through <= utcnow():
+        raise ValueError("Ingress definition must precede the window and observations must cover its end")
+    deadlines = definition.get("route_deadlines_ms")
+    coverage = value["coverage"]
+    if (not isinstance(deadlines, dict) or not deadlines or not set(deadlines) <= SLI_ROUTE_CLASSES
+            or any(type(ms) is not int or ms < 1 for ms in deadlines.values())
+            or not isinstance(coverage, dict) or set(coverage) != set(deadlines)):
+        raise ValueError("Ingress coverage must match the reviewed route deadlines")
+    by_route = {}
+    missing = dict.fromkeys(deadlines, 0)
+    for route in sorted(deadlines):
+        row = coverage[route]
+        if (not isinstance(row, dict) or set(row) != {"missing_collection_intervals", "incidents"}
+                or any(type(n) is not int or n < 0 for n in row.values())):
+            raise ValueError("Ingress coverage requires nonnegative incident and collection-gap counts")
+        by_route[route] = {**row, "eligible_good": 0, "eligible_bad": 0, "unknown": 0,
+                           "excluded": {}, "total_observed": 0}
+    if not isinstance(value["expected"], list) or not isinstance(value["observed"], list):
+        raise ValueError("Ingress expected and observed records must be lists")
+
+    expected = {}
+    for row in value["expected"]:
+        if (not isinstance(row, dict)
+                or set(row) != {"request_sha256", "route_class", "started_at", "classification",
+                                "exclusion", "classification_evidence_sha256"}
+                or not _day8_digest(row["request_sha256"]) or row["request_sha256"] in expected
+                or not isinstance(row["route_class"], str) or row["route_class"] not in deadlines
+                or row["classification"] not in ("eligible", "excluded", "unknown")
+                or not _day8_digest(row["classification_evidence_sha256"])):
+            raise ValueError("Invalid or duplicate ingress attempt or classification evidence")
+        at = stamp(row["started_at"])
+        if not start <= at < end:
+            raise ValueError("Expected ingress attempt is outside the measured request window")
+        exclusion = row["exclusion"]
+        if (row["classification"] == "excluded" and
+                (not isinstance(exclusion, str) or exclusion not in SLI_REQUEST_EXCLUSIONS)
+                or row["classification"] != "excluded" and exclusion is not None):
+            raise ValueError("Ingress exclusion must match the reviewed exclusion policy")
+        expected[row["request_sha256"]] = (row, at)
+
+    seen = {}
+    for row in value["observed"]:
+        if (not isinstance(row, dict) or set(row) != {"request_sha256", "outcome", "observed_at", "evidence_sha256"}
+                or not _day8_digest(row["request_sha256"]) or row["request_sha256"] not in expected
+                or row["request_sha256"] in seen or not _day8_digest(row["evidence_sha256"])
+                or row["outcome"] not in ("contract_correct", "failed", "unknown")):
+            raise ValueError("Invalid, duplicate or unexpected ingress response evidence")
+        at = stamp(row["observed_at"])
+        if not expected[row["request_sha256"]][1] <= at <= through:
+            raise ValueError("Ingress response chronology is invalid")
+        seen[row["request_sha256"]] = (row["outcome"], at)
+
+    for key, (row, at) in expected.items():
+        route = row["route_class"]
+        counts = by_route[route]
+        counts["total_observed"] += 1
+        response = seen.get(key)
+        if response is None:
+            missing[route] += 1
+        if row["classification"] == "excluded":
+            reason = row["exclusion"]
+            counts["excluded"][reason] = counts["excluded"].get(reason, 0) + 1
+            continue
+        if row["classification"] == "unknown":
+            bucket = "unknown"
+        else:
+            deadline = at + timedelta(milliseconds=deadlines[route])
+            if response is None:
+                bucket = "unknown" if counts["missing_collection_intervals"] or through < deadline else "eligible_bad"
+            elif response[0] == "unknown":
+                bucket = "unknown"
+            elif response[0] == "failed" or response[1] > deadline:
+                bucket = "eligible_bad"
+            else:
+                bucket = "eligible_good"
+        counts[bucket] += 1
+    # Compatible with existing SLI count objects but do not copy private
+    # inventory keys or response evidence into the aggregate artifact.
+    return {
+        "schema_version": 1, "qualification": "REPORT_ONLY",
+        **{key: value[key] for key in ("release_id", "revision", "rollout_manifest_sha256", "definition_sha256")},
+        "window_start": start.isoformat(), "window_end": end.isoformat(), "observed_through": through.isoformat(),
+        "enabled_route_classes": sorted(deadlines), "route_deadlines_ms": dict(deadlines),
+        "request_availability": by_route, "missing_response_observations": missing,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Export Phase 10 Core Agent observability and economics.")
     parser.add_argument("--window-minutes", type=int, default=60)
@@ -1821,7 +1938,33 @@ def main() -> int:
     parser.add_argument("--sli-definition", type=Path)
     parser.add_argument("--sli-source-receipt", type=Path)
     parser.add_argument("--sli-candidate-manifest", type=Path)
+    parser.add_argument("--sli-request-observations", type=Path)
+    parser.add_argument("--sli-request-counts", type=Path)
     args = parser.parse_args()
+    if args.sli_request_observations or args.sli_request_counts:
+        if (not args.sli_request_observations or not args.sli_request_counts or not args.sli_definition
+                or any((args.sli_input, args.sli_report, args.sli_rollout, args.sli_source_receipt,
+                        args.sli_candidate_manifest, args.day8_baseline, args.day8_candidate,
+                        args.day8_report, args.json_output, args.prom_output))):
+            parser.error("Ingress counts mode requires original observations, reviewed definition and count output only")
+        from scripts.ruke_pilot_eval import _read_evidence_bytes, strict_json_loads
+        try:
+            raw, _ = _read_evidence_bytes(args.sli_request_observations, max_bytes=2_000_000)
+            definition_raw, _ = _read_evidence_bytes(args.sli_definition, max_bytes=2_000_000)
+            report = reconcile_request_observations(
+                strict_json_loads(raw.decode("utf-8")), strict_json_loads(definition_raw.decode("utf-8")),
+                definition_sha256=hashlib.sha256(definition_raw).hexdigest(),
+            )
+            report["input_sha256"] = hashlib.sha256(raw).hexdigest()
+        except (ValueError, OSError, OverflowError):
+            parser.error("Invalid private ingress observations or reviewed definition")
+        try:
+            atomic_write(args.sli_request_counts, json.dumps(report, indent=2, sort_keys=True) + "\n",
+                         overwrite=False)
+        except FileExistsError:
+            parser.error("Ingress count output already exists; preserve original evidence")
+        print(json.dumps({"qualification": "REPORT_ONLY", "request_counts": str(args.sli_request_counts)}))
+        return 0
     provenance_paths = (args.sli_rollout, args.sli_definition, args.sli_source_receipt)
     if args.sli_input or args.sli_report or any(provenance_paths) or args.sli_candidate_manifest:
         if not args.sli_input or not args.sli_report or any((

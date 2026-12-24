@@ -1864,6 +1864,166 @@ def test_day8_missing_first_run_identity_does_not_report_attempt_error_rates():
         assert evidence["any_error_rate"] is None
 
 
+def _ingress_measurements():
+    def expected(key, route, at, classification="eligible", exclusion=None):
+        return {"request_sha256": key * 64, "route_class": route,
+                "started_at": at, "classification": classification,
+                "exclusion": exclusion, "classification_evidence_sha256": "f" * 64}
+
+    def observation(key, outcome, at):
+        return {"request_sha256": key * 64, "outcome": outcome,
+                "observed_at": at, "evidence_sha256": "e" * 64}
+
+    definition = {"release_id": "candidate", "revision": "a" * 40,
+                  "rollout_manifest_sha256": "b" * 64,
+                  "approved_at": "2026-08-31T23:59:59Z",
+                  "route_deadlines_ms": {"writing_review": 1000, "coworker_read_admission": 2000}}
+    value = {
+        "schema_version": 1, "release_id": "candidate", "revision": "a" * 40,
+        "rollout_manifest_sha256": "b" * 64, "definition_sha256": "c" * 64,
+        "window_start": "2026-09-01T00:00:00Z", "window_end": "2026-09-01T00:01:00Z",
+        "observed_through": "2026-09-01T00:01:01Z",
+        "coverage": {
+            "writing_review": {"missing_collection_intervals": 0, "incidents": 1},
+            "coworker_read_admission": {"missing_collection_intervals": 1, "incidents": 0},
+        },
+        "expected": [
+            expected("1", "writing_review", "2026-09-01T00:00:00Z"),
+            expected("2", "writing_review", "2026-09-01T00:00:01Z"),
+            expected("3", "writing_review", "2026-09-01T00:00:02Z"),
+            expected("4", "writing_review", "2026-09-01T00:00:03Z", "excluded", "expected_negative_test"),
+            expected("5", "writing_review", "2026-09-01T00:00:04Z", "unknown"),
+            expected("6", "coworker_read_admission", "2026-09-01T00:00:59.500Z"),
+            expected("7", "coworker_read_admission", "2026-09-01T00:00:10Z"),
+            expected("8", "coworker_read_admission", "2026-09-01T00:00:11Z"),
+            expected("9", "coworker_read_admission", "2026-09-01T00:00:12Z"),
+        ],
+        "observed": [
+            observation("1", "contract_correct", "2026-09-01T06:00:01+06:00"),
+            observation("3", "contract_correct", "2026-09-01T00:00:03.001Z"),
+            observation("4", "failed", "2026-09-01T00:00:03.500Z"),
+            observation("5", "contract_correct", "2026-09-01T00:00:04.500Z"),
+            observation("8", "failed", "2026-09-01T00:00:11.500Z"),
+            observation("9", "contract_correct", "2026-09-01T00:00:13Z"),
+        ],
+    }
+    return value, definition
+
+
+def test_ingress_request_counts_reconcile_missing_late_unknown_and_excluded():
+    from scripts.core_agent_observability import reconcile_request_observations, summarize_sli_evidence
+    value, definition = _ingress_measurements()
+    result = reconcile_request_observations(value, definition, definition_sha256="c" * 64)
+    assert result["qualification"] == "REPORT_ONLY"
+    assert result["request_availability"] == {
+        "writing_review": {"eligible_good": 1, "eligible_bad": 2, "unknown": 1,
+                           "excluded": {"expected_negative_test": 1}, "missing_collection_intervals": 0,
+                           "incidents": 1, "total_observed": 5},
+        "coworker_read_admission": {"eligible_good": 1, "eligible_bad": 1, "unknown": 2,
+                                    "excluded": {}, "missing_collection_intervals": 1,
+                                    "incidents": 0, "total_observed": 4},
+    }
+    assert result["missing_response_observations"] == {"writing_review": 1, "coworker_read_admission": 2}
+    assert "expected" not in result and "observed" not in result
+    # Compatible with the existing aggregate SLI summary without any new gate.
+    sli = _sli_fixture()
+    sli["request_availability"] = result["request_availability"]
+    assert summarize_sli_evidence(sli)["request_availability"]["pooled"]["ratio"] is None
+
+
+@pytest.mark.parametrize("mutation", ["duplicate-request", "duplicate-response", "unknown-key", "wrong-route",
+                                      "out-of-window", "early-response", "after-cutoff", "unapproved-exclusion",
+                                      "unknown-excluded", "missing-evidence", "definition-mismatch", "wrong-revision",
+                                      "late-definition", "missing-coverage", "future-cutoff", "unknown-outcome"])
+def test_ingress_request_reconciliation_rejects_inconsistent_source(mutation):
+    from scripts.core_agent_observability import reconcile_request_observations
+    value, definition = _ingress_measurements()
+    if mutation == "duplicate-request":
+        value["expected"][1]["request_sha256"] = value["expected"][0]["request_sha256"]
+    elif mutation == "duplicate-response":
+        value["observed"].append(dict(value["observed"][0]))
+    elif mutation == "unknown-key":
+        value["observed"][0]["request_sha256"] = "a" * 64
+    elif mutation == "wrong-route":
+        value["expected"][0]["route_class"] = "artifact_access"
+    elif mutation == "out-of-window":
+        value["expected"][0]["started_at"] = value["window_end"]
+    elif mutation == "early-response":
+        value["observed"][0]["observed_at"] = "2026-08-31T23:59:59Z"
+    elif mutation == "after-cutoff":
+        value["observed"][0]["observed_at"] = "2026-09-01T00:01:02Z"
+    elif mutation == "unapproved-exclusion":
+        value["expected"][3]["exclusion"] = "provider_error"
+    elif mutation == "unknown-excluded":
+        value["expected"][4]["exclusion"] = "not_admitted"
+    elif mutation == "missing-evidence":
+        value["expected"][3]["classification_evidence_sha256"] = None
+    elif mutation == "definition-mismatch":
+        value["definition_sha256"] = "d" * 64
+    elif mutation == "wrong-revision":
+        definition["revision"] = "b" * 40
+    elif mutation == "late-definition":
+        definition["approved_at"] = value["window_end"]
+    elif mutation == "missing-coverage":
+        value["coverage"].pop("coworker_read_admission")
+    elif mutation == "future-cutoff":
+        value["observed_through"] = "2999-01-01T00:00:00Z"
+    elif mutation == "unknown-outcome":
+        value["observed"][0]["outcome"] = "http_200"
+    with pytest.raises(ValueError):
+        reconcile_request_observations(value, definition, definition_sha256="c" * 64)
+
+
+def test_ingress_request_counts_cli_binds_original_bytes_and_preserves_output(tmp_path, monkeypatch):
+    from scripts import core_agent_observability as obs
+    import hashlib
+    import sys
+
+    value, definition = _ingress_measurements()
+    source, reviewed, target = (tmp_path / name for name in ("source.json", "definition.json", "counts.json"))
+    reviewed.write_text(json.dumps(definition), encoding="utf-8")
+    value["definition_sha256"] = hashlib.sha256(reviewed.read_bytes()).hexdigest()
+    source.write_text(json.dumps(value), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["observability", "--sli-request-observations", str(source),
+        "--sli-definition", str(reviewed), "--sli-request-counts", str(target)])
+    assert obs.main() == 0
+    original = target.read_bytes()
+    result = json.loads(original)
+    assert result["input_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert result["definition_sha256"] == hashlib.sha256(reviewed.read_bytes()).hexdigest()
+    assert b"request_sha256" not in original and b"evidence_sha256" not in original
+    with pytest.raises(SystemExit):
+        obs.main()
+    assert target.read_bytes() == original
+
+
+def test_ingress_missing_past_deadline_is_bad_but_right_censored_is_unknown():
+    from scripts.core_agent_observability import reconcile_request_observations
+
+    value, definition = _ingress_measurements()
+    value["coverage"]["coworker_read_admission"]["missing_collection_intervals"] = 0
+    result = reconcile_request_observations(value, definition, definition_sha256="c" * 64)
+    counts = result["request_availability"]["coworker_read_admission"]
+    assert counts["eligible_bad"] == 2 and counts["unknown"] == 1
+    value["observed"].append({"request_sha256": "7" * 64, "outcome": "unknown",
+                              "observed_at": "2026-09-01T00:00:12Z", "evidence_sha256": "e" * 64})
+    result = reconcile_request_observations(value, definition, definition_sha256="c" * 64)
+    counts = result["request_availability"]["coworker_read_admission"]
+    assert counts["eligible_bad"] == 1 and counts["unknown"] == 2
+
+
+def test_ingress_count_cli_rejects_mixed_modes(tmp_path, monkeypatch):
+    from scripts import core_agent_observability as obs
+    import sys
+    output = tmp_path / "unused.json"
+    monkeypatch.setattr(sys, "argv", ["observability", "--sli-request-observations", str(tmp_path / "source.json"),
+        "--sli-definition", str(tmp_path / "definition.json"), "--sli-request-counts", str(output),
+        "--sli-report", str(tmp_path / "report.json")])
+    with pytest.raises(SystemExit):
+        obs.main()
+    assert not output.exists()
+
+
 def _sli_fixture():
     def counts(good, bad, *, excluded=0, unknown=0, gaps=0, incidents=0):
         return {
