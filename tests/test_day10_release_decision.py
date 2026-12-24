@@ -2510,6 +2510,52 @@ def _synthetic_sli(first):
     return {"report": report, "verified_at": "2026-09-02T00:01:00Z"}
 
 
+@pytest.mark.parametrize("metric", ["writing_review", "coworker_read_admission",
+                                     "admitted_run_completion", "scheduled_timeliness"])
+def test_day10_sli_rejects_zero_eligible_denominator_even_when_counts_reconcile(monkeypatch, metric):
+    from test_core_agent_observability import _sli_fixture
+    from scripts.core_agent_observability import summarize_sli_evidence
+
+    rollout, artifacts = evidence()
+    evidence_sli = _synthetic_sli(artifacts["day9_first_run"])
+    counts = _sli_fixture()
+    counts.update(revision=REV, rollout_manifest_sha256=HASH, window_end="2026-09-02T00:00:00Z")
+    is_route = metric in counts["request_availability"]
+    row = counts["request_availability"][metric] if is_route else counts[metric]
+    row.update(eligible_good=0, eligible_bad=0, total_observed=sum(row["excluded"].values()))
+    report = summarize_sli_evidence(counts)
+    measured = report["request_availability"]["by_route"][metric] if is_route else report[metric]
+    assert measured["counts_reconciled"] is True and measured["coverage_complete"] is True
+    assert measured["eligible"] == 0 and measured["ratio"] is None
+    report.update(provenance=evidence_sli["report"]["provenance"], input_sha256="1" * 64)
+    artifacts["sli_evidence"] = {"report": report, "verified_at": evidence_sli["verified_at"]}
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "reviewed_candidate_sli_evidence" in result["blockers"]
+
+
+@pytest.mark.parametrize("mutation", ["missing-ratio", "wrong-ratio", "wrong-denominator",
+                                      "boolean-count", "negative-count"])
+def test_day10_sli_review_requires_consistent_measured_ratio(monkeypatch, mutation):
+    rollout, artifacts = evidence()
+    evidence_sli = _synthetic_sli(artifacts["day9_first_run"])
+    row = evidence_sli["report"]["admitted_run_completion"]
+    if mutation == "missing-ratio":
+        row["ratio"] = None
+    elif mutation == "wrong-ratio":
+        row["ratio"] = 1
+    elif mutation == "wrong-denominator":
+        row["eligible"] += 1
+    elif mutation == "boolean-count":
+        row["eligible_bad"] = True
+    elif mutation == "negative-count":
+        row["eligible_good"] = -1
+    artifacts["sli_evidence"] = evidence_sli
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "reviewed_candidate_sli_evidence" in result["blockers"]
+
+
 def test_day10_sli_keeps_short_window_target_unmeasured(monkeypatch):
     rollout, artifacts = evidence()
     artifacts["sli_evidence"] = _synthetic_sli(artifacts["day9_first_run"])
