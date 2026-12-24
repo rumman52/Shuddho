@@ -2727,7 +2727,7 @@ def test_day10_qualified_native_evidence_digest_is_preserved(monkeypatch):
     assert result["pilot_activated"] is False
 
 
-@pytest.mark.parametrize("variant", ["missing", "wrong-identity", "legacy", "unknown", "missing-interval"])
+@pytest.mark.parametrize("variant", ["missing", "wrong-identity", "legacy", "unknown", "missing-interval", "missing-ingress-digest", "missing-admitted-digest", "missing-admitted-policy"])
 def test_day10_requires_reviewed_candidate_sli_measurements(monkeypatch, variant):
     rollout, artifacts = evidence()
     if variant == "missing":
@@ -2741,6 +2741,12 @@ def test_day10_requires_reviewed_candidate_sli_measurements(monkeypatch, variant
             report["provenance"]["candidate_identity_status"] = "UNVERIFIED"
         elif variant == "unknown":
             report["admitted_run_completion"]["coverage_complete"] = False
+        elif variant == "missing-ingress-digest":
+            report["provenance"].pop("request_observations_sha256")
+        elif variant == "missing-admitted-digest":
+            report["provenance"].pop("admitted_observations_sha256")
+        elif variant == "missing-admitted-policy":
+            report["provenance"].pop("admitted_policy_sha256")
         else:
             report["scheduled_timeliness"]["missing_collection_intervals"] = 1
     result = decision(monkeypatch, rollout, artifacts)
@@ -2764,6 +2770,9 @@ def _synthetic_sli(first):
         "candidate_manifest_sha256": "5" * 64,
         "candidate_identity_status": "MATCHED_FROZEN_CANDIDATE",
         "candidate_identity_sha256": day10.canonical_sha256(first["candidate_identity"]),
+        "request_observations_sha256": "6" * 64,
+        "admitted_observations_sha256": "7" * 64,
+        "admitted_policy_sha256": "8" * 64,
     }
     report["input_sha256"] = "1" * 64
     return {"report": report, "verified_at": "2026-09-02T00:01:00Z"}
@@ -2822,20 +2831,34 @@ def test_day10_sli_keeps_short_window_target_unmeasured(monkeypatch):
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     sli = result["scorecard"]["sli_observations"]
     assert sli["qualification"] == "REPORT_ONLY"
+    assert result["scorecard"]["sli_request_observations_sha256"] == sli["provenance"]["request_observations_sha256"]
+    assert result["scorecard"]["sli_admitted_observations_sha256"] == sli["provenance"]["admitted_observations_sha256"]
+    assert result["scorecard"]["sli_admitted_policy_sha256"] == sli["provenance"]["admitted_policy_sha256"]
     assert sli["full_request_window"] is False
     assert sli["request_availability"]["pooled"]["target_met"] is None
     assert sli["admitted_run_completion"]["eligible"] == 5
     assert sli["scheduled_timeliness"]["eligible"] == 2
 
 
-@pytest.mark.parametrize("variant", ["valid", "report-tampered", "raw-tampered", "missing-receipt"])
+@pytest.mark.parametrize("variant", ["valid", "report-tampered", "raw-tampered", "missing-receipt", "missing-ingress", "rewritten-ingress", "changed-ingress", "missing-admitted", "missing-policy", "rewritten-admitted", "rewritten-policy"])
 def test_day10_cli_reads_original_sli_files(tmp_path, monkeypatch, capsys, variant):
     from test_core_agent_observability import _bound_sli_inputs
     from scripts.core_agent_observability import main as export_sli
-    paths = _bound_sli_inputs(tmp_path, monkeypatch, with_candidate=True)
+    paths = _bound_sli_inputs(tmp_path, monkeypatch, with_candidate=True, with_ingress=True, with_admitted=True)
     assert export_sli() == 0
     capsys.readouterr()
-    if variant == "report-tampered":
+    if variant in ("rewritten-admitted", "rewritten-policy"):
+        source = paths["admitted-source" if variant == "rewritten-admitted" else "admitted-policy"]
+        source.write_text(json.dumps(json.loads(source.read_text()), indent=2))
+    elif variant == "rewritten-ingress":
+        source = paths["ingress-source"]
+        source.write_text(json.dumps(json.loads(source.read_text()), indent=2))
+    elif variant == "changed-ingress":
+        source = paths["ingress-source"]
+        rows = json.loads(source.read_text())
+        rows["expected"].pop()
+        source.write_text(json.dumps(rows))
+    elif variant == "report-tampered":
         report = json.loads(paths["report"].read_text())
         report["scheduled_timeliness"]["eligible_good"] += 1
         paths["report"].write_text(json.dumps(report))
@@ -2848,8 +2871,12 @@ def test_day10_cli_reads_original_sli_files(tmp_path, monkeypatch, capsys, varia
         return {"decision": "SOURCE_ONLY", "scorecard": {}}
     monkeypatch.setattr(day10, "decide", captured)
     args = ["--rollout", str(paths["rollout"]), "--source-revision", REV]
-    for key in ("input", "report", "definition", "source-receipt", "candidate-manifest"):
-        if variant == "missing-receipt" and key == "source-receipt":
+    for key in ("input", "report", "definition", "source-receipt", "candidate-manifest", "ingress-source",
+                "admitted-source", "admitted-policy"):
+        if (variant == "missing-receipt" and key == "source-receipt"
+                or variant == "missing-ingress" and key == "ingress-source"
+                or variant == "missing-admitted" and key == "admitted-source"
+                or variant == "missing-policy" and key == "admitted-policy"):
             continue
         args.extend(["--sli-" + key, str(paths[key])])
     assert day10.main(args) == 1
@@ -2858,6 +2885,42 @@ def test_day10_cli_reads_original_sli_files(tmp_path, monkeypatch, capsys, varia
         assert value["scorecard"]["sli_report_artifact_sha256"] == hashlib.sha256(paths["report"].read_bytes()).hexdigest()
     else:
         assert "SLI" in value["blockers"][0]
+
+
+def test_day10_legacy_sli_report_without_original_ingress_is_not_release_evidence(tmp_path, monkeypatch, capsys):
+    from test_core_agent_observability import _bound_sli_inputs
+    from scripts.core_agent_observability import main as export_sli
+    paths = _bound_sli_inputs(tmp_path, monkeypatch, with_candidate=True)
+    assert export_sli() == 0
+    capsys.readouterr()
+
+    def captured(rollout, rollout_hash, *, revision, artifacts):
+        pytest.fail("Aggregate-only SLI was passed to the final decision")
+
+    monkeypatch.setattr(day10, "decide", captured)
+    args = ["--rollout", str(paths["rollout"]), "--source-revision", REV]
+    for key in ("input", "report", "definition", "source-receipt", "candidate-manifest"):
+        args.extend(["--sli-" + key, str(paths[key])])
+    assert day10.main(args) == 1
+    assert "SLI" in json.loads(capsys.readouterr().out)["blockers"][0]
+
+
+def test_day10_ingress_only_report_cannot_establish_admitted_completion(tmp_path, monkeypatch, capsys):
+    from test_core_agent_observability import _bound_sli_inputs
+    from scripts.core_agent_observability import main as export_sli
+    paths = _bound_sli_inputs(tmp_path, monkeypatch, with_candidate=True, with_ingress=True)
+    assert export_sli() == 0
+    capsys.readouterr()
+
+    def captured(rollout, rollout_hash, *, revision, artifacts):
+        pytest.fail("SLI without original admissions reached the final decision")
+
+    monkeypatch.setattr(day10, "decide", captured)
+    args = ["--rollout", str(paths["rollout"]), "--source-revision", REV]
+    for key in ("input", "report", "definition", "source-receipt", "candidate-manifest", "ingress-source"):
+        args.extend(["--sli-" + key, str(paths[key])])
+    assert day10.main(args) == 1
+    assert "SLI" in json.loads(capsys.readouterr().out)["blockers"][0]
 
 
 def test_day10_owner_signoffs_must_follow_sli_review(monkeypatch):
