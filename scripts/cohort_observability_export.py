@@ -112,6 +112,24 @@ def render_openmetrics(result: dict) -> str:
         ):
             add(sample(f"shuddho_coworker_cohort_{prefix}_dispatch_{field}", help_text, values.get(field)))
 
+    completion = snapshot.get("admitted_completion_ledger", {})
+    for kind, prefix in (("tasks", "task"), ("agents", "agent")):
+        values = completion.get(kind, {})
+        for field, help_text in (
+            ("admissions", "Retained cohort outbox-backed admissions in the observation window."),
+            ("completed_on_time", "Admissions with matching completed event at or before the durable deadline."),
+            ("completed_late", "Admissions with matching completed event after the durable deadline."),
+            ("failed", "Admissions with a matching failed terminal event."),
+            ("cancelled", "Admissions with a matching cancelled terminal event."),
+            ("needs_input", "Admissions with a matching needs-input terminal event; not successful deliverables."),
+            ("blocked", "Admissions with a matching blocked terminal event."),
+            ("overdue_active", "Verified active admissions whose durable deadline is at or before observation time."),
+            ("right_censored", "Verified active admissions whose durable deadline has not elapsed."),
+            ("unverified", "Admissions with missing or mismatched state event evidence or unrecognized state."),
+            ("invalid_clock", "Admissions with invalid deadline or event chronology."),
+        ):
+            add(sample(f"shuddho_coworker_cohort_{prefix}_completion_ledger_{field}", help_text, values.get(field)))
+
     scheduled = snapshot.get("scheduled_ledger", {})
     for field, help_text in (
         ("observed_rows", "Durable automation occurrence records due in the observation window; excludes unseen firings."),
