@@ -203,3 +203,82 @@ def test_scheduled_ledger_metrics_distinguish_missing_and_observed_zero(db):
     output = render_openmetrics(sample)
     assert "shuddho_coworker_cohort_scheduled_ledger_observed_rows 0" in output
     assert "shuddho_coworker_cohort_scheduled_ledger_run_p95_ms NaN" in output
+
+
+@pytest.mark.parametrize("agent", [False, True], ids=["tasks", "agents"])
+def test_admitted_completion_ledger_reconciles_original_events_and_deadlines(db, agent):
+    from services.coworker.models import AgentEvent, TaskEvent
+
+    created = NOW - timedelta(minutes=5)
+    deadline = NOW - timedelta(minutes=1)
+
+    def add(ident, state, at, *, due=deadline, event_state=None, event_owner="member",
+            owner="member", start=created, outbox=True):
+        admission(db, ident, start, owner=owner, agent=agent, outbox=outbox)
+        row = db.get(AgentRun if agent else Task, ident)
+        row.state, row.deadline_at, row.event_sequence = state, due, 2
+        # Updated-at is not the completion event. Deliberately move it past
+        # the deadline: later row updates must not erase an on-time outcome.
+        row.updated_at = NOW
+        if at is not None:
+            common = dict(sequence=2, state=event_state or state, phase="fixture",
+                          message="private fixture", created_at=at)
+            db.add(AgentEvent(run_id=ident, owner_id=event_owner, **common) if agent
+                   else TaskEvent(task_id=ident, **common))
+        db.flush()
+
+    add("on-deadline", "completed", deadline)
+    add("late", "completed", deadline + timedelta(microseconds=1))
+    add("failed", "failed", created + timedelta(seconds=1))
+    add("cancelled", "cancelled", created + timedelta(seconds=2))
+    add("needs-input", "needs_input", created + timedelta(seconds=3))
+    if agent:
+        add("blocked", "blocked", created + timedelta(seconds=4))
+    add("overdue", "running", created + timedelta(seconds=5))
+    add("not-due", "queued", created, due=NOW + timedelta(seconds=1))
+    add("missing-event", "completed", None)
+    add("mismatched-state", "completed", created, event_state="running")
+    add("unknown-state", "unexpected", created)
+    add("early-event", "completed", created - timedelta(microseconds=1))
+    add("future-event", "completed", NOW + timedelta(microseconds=1))
+    add("invalid-deadline", "completed", created, due=created - timedelta(microseconds=1))
+    if agent:
+        add("wrong-owner", "completed", created, event_owner="outsider")
+    add("foreign", "completed", created, owner="outsider", event_owner="outsider")
+    add("inline", "completed", created, outbox=False)
+    add("at-start", "completed", CUTOFF, start=CUTOFF)
+    add("before-start", "completed", CUTOFF, start=CUTOFF - timedelta(microseconds=1))
+    add("at-end", "completed", NOW, start=NOW, due=NOW)
+    # A preceding event is not a substitute for the authoritative latest
+    # sequence. One admission must never count twice after retry.
+    previous = dict(sequence=1, state="running", phase="fixture", message="fixture", created_at=created)
+    db.add(AgentEvent(run_id="on-deadline", owner_id="member", **previous) if agent
+           else TaskEvent(task_id="on-deadline", **previous))
+    stale = dict(previous, state="completed")
+    db.add(AgentEvent(run_id="missing-event", owner_id="member", **stale) if agent
+           else TaskEvent(task_id="missing-event", **stale))
+    db.flush()
+
+    measured = collect(db)["admitted_completion_ledger"]["agents" if agent else "tasks"]
+    assert measured == {
+        "admissions": 16 if agent else 14,
+        "completed_on_time": 2, "completed_late": 1, "failed": 1,
+        "cancelled": 1, "needs_input": 1, "blocked": 1 if agent else 0,
+        "overdue_active": 1, "right_censored": 1,
+        "unverified": 4 if agent else 3, "invalid_clock": 3,
+    }
+    assert measured["admissions"] == sum(value for key, value in measured.items() if key != "admissions")
+
+
+def test_completion_ledger_export_retains_unknown_for_legacy_reports(db):
+    from scripts.cohort_observability_export import render_openmetrics
+    from test_cohort_observability_export import result
+
+    sample = result()
+    assert "shuddho_coworker_cohort_task_completion_ledger_admissions NaN" in render_openmetrics(sample)
+    measured = collect(db)["admitted_completion_ledger"]
+    sample["snapshot"]["admitted_completion_ledger"] = measured
+    output = render_openmetrics(sample)
+    assert "shuddho_coworker_cohort_task_completion_ledger_admissions 0" in output
+    assert "shuddho_coworker_cohort_agent_completion_ledger_right_censored 0" in output
+    assert "private fixture" not in output and "member-workspace" not in output

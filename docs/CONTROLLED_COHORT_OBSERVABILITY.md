@@ -99,3 +99,32 @@ An independently reviewed expected-occurrence inventory, approved deadlines
 and pause/exclusion policy, incident and missing-interval accounting are still
 required by the SLO contract. No schedule, notification, provider call, or
 cohort is modified by the collector.
+
+
+## Admitted completion diagnostics
+
+The existing collector also exports
+`shuddho_coworker_cohort_{task,agent}_completion_ledger_*` separately from
+dispatch lag, observed terminal failure rates, and scheduled admission. The
+cohort-scoped denominator is retained outbox-backed Task/Agent admissions
+created in [cutoff, snapshot time); inline children and other owners are not
+counted. The current state event must match the durable event sequence and
+state, and for Agent events also the owner. Older events cannot substitute for
+a missing or mismatched current event. The terminal event timestamp, not the
+mutable row updated-at field, is compared with the durable admission deadline.
+
+Each admission belongs to exactly one category: completed on time (inclusive
+deadline), completed late, failed, cancelled, needs input, blocked, overdue
+active, right-censored active, unverified binding/state or invalid clocks.
+Events after observation time or before admission and deadlines before
+admission are invalid; active admissions whose deadline has elapsed are
+overdue, not dropped. Missing historical exports emit NaN; an observed empty
+ledger has zero counts. Only aggregate counts are exported.
+
+These are private **supporting diagnostics**, not a qualified completion SLI:
+retention can remove rows, a completed event does not prove a human-accepted
+deliverable, and a durable deadline does not prove the independently frozen SLI
+definition. The approved ingress/admission inventory, frozen deadlines,
+reviewed outcome and exclusion policy, incidents, missing intervals and
+independent source verification are still required. Do not use the counts to
+claim 99.9% availability or to activate a cohort.

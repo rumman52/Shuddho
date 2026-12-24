@@ -1,0 +1,7 @@
+# CW-20 matched comparator time evidence
+
+- Rukh-05 Pass B.4: competitor identity declared the frozen time limit but original competitor output rows could omit observed attempt timestamps or exceed the limit while entering the blinded packet. A complete comparative summary could replay the older receipt without actual per-case timing.
+- Base refreshed to 148c3e180640cd915af2069142b65c19d455fa18, branch work/rukh05-comparator-case-timing. Independent of candidate-side timing patch.
+- Require successful competitor status, original start/finish times within the inclusive exact UTC wall-clock ceiling, start at/after the comparator run and finish before packet creation. Schema-4 private sidecar retains per-case timing and the final comparison reconstructs/rechecks it. No timing/identity leakage into the public blind packet. Legacy receipts remain unchanged, archival only.
+- TDD: missing original start and microsecond-overrun reproduced in RED. Regression includes reversed time, failure-status draft, pre-run and post-packet attempts, timezone offset at exact ceiling, tampered private timing and absent timing on final readback.
+- Source/local qualification only; no independent heldout corpus, actual competitor run, model call, heldout revision, deployment or pilot activation. D must authenticate original timing outside this checkout; preserve genuine failures and do not relabel unavailable comparison access.
