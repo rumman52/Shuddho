@@ -234,3 +234,48 @@ The earlier Coworker Playwright regression waited for the `What are we working o
 This document and the handoff script are **source changes**, not proof that Day 10's operational release criteria have been achieved.
 
 The release decision additionally checks that the canonical rollout cohort maximum is **5–10**, the authenticated API enforces membership and reports a matching cap, and the separate authorization cap equals the exact rollout cap. A not-yet-activated rollout may have zero configured members; the manual operator must validate the actual 5–10 account list at admission time.
+
+### Strict native release governance is an additional final-decision requirement
+
+The final CI JSON now includes `native_governance`, an independently
+authenticated, private read-only observation receipt. A green protected
+`main-ci` audit alone cannot satisfy strict release governance. Keep native
+policy evidence, exact-head CI, and pilot authorization separate. Never attempt
+or force a prohibited merge to collect these observations.
+
+Supply a schema-version 1 receipt with `policy: "release"`,
+`repository: "rumman52/Shuddho"`, exact `source_revision`, positive
+`rule_id`, distinct `reviewer_id` / `developer_id`,
+`independent_review: true`, a private `evidence_ref`,
+`policy_observed_at` and `verified_at`. The `policy_snapshot` object has
+exactly `branch` (protected main, including `commit.sha`),
+`inventory` (complete unique ruleset listing), and `details` (corresponding
+full details with matching IDs and target/enforcement/source metadata).
+`policy_snapshot_sha256` is the canonical JSON SHA-256 of that object.
+The existing strict release policy auditor recomputes the result against these
+observations; it must identify the recorded rule ID.
+
+Supply exactly four independent normalized read-only control observations,
+one of each `kind`: `eligible`, `required_check_blocked`,
+`review_blocked`, and `thread_blocked`. Each uses the same
+`repository`, `base_ref: "main"`, exact `base_sha`, distinct
+PR/head pair (`pr_number`, `head_sha`), the matching
+`policy_snapshot_sha256`, and a private distinct `evidence_ref`.
+Record the three native required `checks` conclusions, `checks_head_sha`
+equal to the observed PR head, a canonical `workflow_run_url`,
+`current_head_reviewed`, `conversations_resolved`,
+`merge_state` (normalized eligible/blocked),
+`read_only: true`, `merge_attempted: false` and `observed_at`.
+The positive control needs all three checks successful, review and resolved
+threads; each negative control records the named blocking condition while
+other conditions are satisfied. Use actual independently observed PR
+eligibility and current-head review/check data, not predictions or fabricated
+receipts. Observations follow policy capture, then independent review, then
+the outer CI receipt verification; the latter precedes both pilot signoffs.
+
+The decision recomputes these consistency requirements and records the
+canonical `native_governance_sha256` in its scorecard. Missing/mismatched
+observations block the pilot even when CI succeeds. The CLI cannot authenticate
+the operator or prove GitHub enforced the policy; actual administrator-reviewed
+evidence remains independently required. No native merge, rule modification,
+staging, or pilot activation is performed.

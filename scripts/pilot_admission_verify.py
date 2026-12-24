@@ -18,7 +18,8 @@ import httpx
 
 from scripts.cohort_release_gate import validate_rollout
 from scripts.release_contract import pilot_canonical_only_capabilities_disabled
-from scripts.day10_release_decision import pilot_authorization_terms, read_json, read_json_with_sha
+from scripts.core_agent_observability import DAY8_PROFILES
+from scripts.day10_release_decision import DIGEST, pilot_authorization_terms, read_json_with_sha
 from scripts.ruke_pilot_eval import _read_evidence_bytes, canonical_sha256, immutable_write, strict_json_loads
 from scripts.staging_api_exercise import env_secret, require_https_base
 from scripts.staging_release_freeze import (
@@ -48,13 +49,15 @@ def require_pilot_authorization_claim(claim: object, rollout: dict) -> None:
         raise PilotVerificationFailure("Day 10 pilot authorization terms are absent, invalid, or expired.")
 
 
-def _require_release_decision_snapshot(rollout_path: Path, decision_path: Path, revision: str) -> tuple[dict, str, dict, str]:
+def _require_release_decision_snapshot(
+    rollout_path: Path, decision_path: Path, revision: str,
+) -> tuple[dict, str, dict, str, str]:
     """Check the exact released digest and canonical GO, without claiming human authentication."""
     if not SHA40.fullmatch(revision):
         raise PilotVerificationFailure("Expected an exact 40-character source revision.")
     # Bind the admitted rollout and its decision SHA to one descriptor read.
     rollout, digest = read_json_with_sha(rollout_path)
-    decision = read_json(decision_path)
+    decision, decision_digest = read_json_with_sha(decision_path)
     if not isinstance(rollout, dict) or not isinstance(decision, dict):
         raise PilotVerificationFailure("Expected rollout and decision JSON objects.")
     rollout_failures = validate_rollout(rollout, max_cohort_users=10)
@@ -79,12 +82,25 @@ def _require_release_decision_snapshot(rollout_path: Path, decision_path: Path, 
     skill_digest = decision.get("reviewed_skills_sha256")
     if not isinstance(skill_digest, str) or re.fullmatch(r"[0-9a-f]{64}", skill_digest) is None:
         raise PilotVerificationFailure("Day 10 reviewed skill digest is absent or invalid.")
-    return rollout, digest, claim, skill_digest
+    # Current Day 10 CLI receipts record the measured profile and hashes of
+    # the original Day 8/9 evidence and final runtime readbacks. Older READY
+    # summaries cannot substitute for that handoff. The operator must still
+    # authenticate the original evidence and the independent approvals.
+    scorecard = decision.get("scorecard")
+    profile = scorecard.get("day8_selected_profile") if isinstance(scorecard, dict) else None
+    if (type(decision.get("schema_version")) is not int or decision["schema_version"] != 1
+            or not isinstance(profile, str) or profile not in DAY8_PROFILES
+            or not all(isinstance(scorecard.get(field), str) and DIGEST.fullmatch(scorecard[field])
+                       for field in ("day8_freeze_sha256", "day8_development_artifact_sha256",
+                                     "day9_first_run_artifact_sha256",
+                                     "final_runtime_readbacks_artifact_sha256"))):
+        raise PilotVerificationFailure("Day 10 measured release scorecard is absent or invalid.")
+    return rollout, digest, claim, skill_digest, decision_digest
 
 
 def require_release_decision(rollout_path: Path, decision_path: Path, revision: str) -> tuple[dict, str]:
     """Compatibility entrypoint: verify the exact decision and current pilot terms."""
-    rollout, digest, _, _ = _require_release_decision_snapshot(rollout_path, decision_path, revision)
+    rollout, digest, _, _, _ = _require_release_decision_snapshot(rollout_path, decision_path, revision)
     return rollout, digest
 
 
@@ -212,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        rollout, digest, claim, expected_skill_digest = _require_release_decision_snapshot(args.rollout, args.decision, args.source_revision)
+        rollout, digest, claim, expected_skill_digest, decision_digest = _require_release_decision_snapshot(args.rollout, args.decision, args.source_revision)
         member_tokens = load_member_tokens(args.member_tokens_file)
         settings = Settings.from_env()
         denied_token = env_secret("SHUDDHO_PILOT_NONMEMBER_TOKEN")
@@ -238,6 +254,7 @@ def main(argv: list[str] | None = None) -> int:
             "release_id": rollout["release_id"],
             "source_revision": args.source_revision,
             "rollout_manifest_sha256": digest,
+            "day10_decision_sha256": decision_digest,
             "members_checked": len(member_tokens),
             "members_http_200": len(member_tokens),
             "runtime_manifest_verified": True,
