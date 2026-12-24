@@ -177,6 +177,14 @@ After qualification, capacity review should decide the next bounded stage from m
 Do not hard-code a 25 → 100 or 25 → 1000 expansion before those measurements exist.
 
 
+The file readers and in-memory qualification functions use the same plan
+and measurement validators. All entrypoints reject malformed or foreign
+release/kind reports, nonfinite/negative measurements, impossible terminal
+counts or provider counts, and thresholds substituted outside the approved
+plan. Genuine threshold failures still produce negative qualification reports;
+a malformed input is not evidence and cannot qualify. This does not
+authenticate the operator or permit any capacity activation.
+
 ## Dynamic post-scale requalification
 
 The original qualification path starts after the fixed `cohort-25` canary reaches `final_stage_reached`.
