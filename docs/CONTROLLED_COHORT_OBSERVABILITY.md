@@ -38,10 +38,10 @@ The text export includes stable, low-cardinality numeric metrics for:
 - model attempt samples, failed/unknown count, failure ratio, p95 latency, conservative token accounting and in-flight reservations;
 - Agent samples/failures/failure ratio;
 - Research samples/failures/failure ratio;
-- consequential action samples/failures/unknown outcomes/failure ratio;
+- consequential action samples/failures/unknown outcomes/failure ratio in the terminal completion window, and `shuddho_coworker_cohort_actions_unresolved_outcome_unknown` for all currently unresolved provider outcomes within the configured cohort;
 - aggregate cohort storage bytes.
 
-When a ratio has no measured samples, the metric value is `NaN` rather than inventing a healthy zero.
+When a ratio has no measured samples, or an old snapshot lacks the all-time unresolved-action measurement, the metric value is `NaN` rather than inventing a healthy zero.
 
 The metrics intentionally contain **no labels**. This keeps cardinality fixed and prevents release IDs or user-derived values from leaking into the metrics surface. Release identity belongs in the operator JSON and deployment metadata.
 
