@@ -588,3 +588,72 @@ def test_action_window_counts_terminal_time_and_persistent_owner_uncertainty(tmp
         assert later["actions"]["samples"] == 4
     finally:
         container.repository.sessions.kw["bind"].dispose()
+
+
+def test_health_window_excludes_end_and_later_outcomes_without_losing_reserved_budget(tmp_path):
+    from sqlalchemy import select
+    from services.coworker.models import AgentRun, Workspace
+
+    issuer = "https://identity.example.test/auth/v1"
+    member = Principal(issuer, "health-window-member", 0)
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'window-health.sqlite3'}",
+        auth_issuer=issuer, environment="development", storage_backend="local",
+        local_storage_path=tmp_path / "objects", cohort_enforced=True,
+        cohort_account_ids=frozenset({member.account_id}), cohort_max_users=25,
+    )
+    upgrade(settings.database_url)
+    container = Container.create(settings)
+    now = utcnow()
+    cutoff = now - timedelta(minutes=15)
+    try:
+        container.repository.ensure_account(member)
+        with container.repository.sessions.begin() as db:
+            workspace = db.scalar(select(Workspace).where(Workspace.owner_id == member.account_id))
+            rows = [
+                ("before", cutoff - timedelta(microseconds=1), "completed", 100, 1000),
+                ("lower-bound", cutoff, "failed", 11, 10),
+                ("inside", now - timedelta(seconds=1), "completed", 22, 20),
+                ("upper-bound", now, "completed", 33, 999),
+                ("after", now + timedelta(microseconds=1), "failed", 44, 888),
+            ]
+            for identifier, at, state, charged, latency in rows:
+                common = dict(owner_id=member.account_id, workspace_id=workspace.id,
+                              idempotency_key=identifier, fingerprint="a" * 64, output_language="en",
+                              created_at=cutoff - timedelta(minutes=1), updated_at=at,
+                              deadline_at=now + timedelta(minutes=5), state=state)
+                db.add(Task(id=identifier, instruction="Synthetic task.", notes="",
+                            workflow_version="work_research_reviewed_v2", **common))
+                db.add(AgentRun(id="agent-" + identifier, goal="Synthetic run.", **common))
+                db.flush()
+                db.add(ModelAttempt(task_id=identifier, attempt=1, owner_id=member.account_id,
+                                    day=now.date().isoformat(), reserved_tokens=charged,
+                                    charged_tokens=charged, state=state, model="synthetic",
+                                    latency_ms=latency, created_at=at))
+            for index, (at, charged) in enumerate((
+                (now - timedelta(seconds=1), 55), (now, 66),
+                (now + timedelta(seconds=1), 77),
+            ), start=2):
+                db.add(ModelAttempt(task_id="inside", attempt=index, owner_id=member.account_id,
+                                    day=now.date().isoformat(), reserved_tokens=charged,
+                                    charged_tokens=charged, state="reserved", model="synthetic",
+                                    latency_ms=None, created_at=at))
+        value = collect_snapshot(settings, window_minutes=15, now=now)
+        assert value["tasks"]["samples"] == 2
+        assert value["tasks"]["completed"] == value["tasks"]["failed"] == 1
+        assert value["research"] == {"samples": 2, "failed": 1, "failure_rate": 0.5}
+        assert value["agents"]["samples"] == 2
+        assert value["agents"]["completed"] == value["agents"]["failed"] == 1
+        provider = value["provider"]
+        assert provider["samples"] == 2 and provider["failed_or_unknown"] == 1
+        assert provider["p95_latency_ms"] == 20
+        # Preserve conservative budget pressure from every charge/reservation
+        # observed at or after cutoff, including concurrent post-window writes.
+        assert provider["window_tokens"] == 308
+        assert provider["reserved_attempts"] == 3
+        assert provider["post_window_tokens"] == 220
+        assert provider["post_window_reserved_attempts"] == 2
+        decision = evaluate(value, rollout(), {**thresholds(), "max_window_tokens": 300})
+        assert any(row["metric"] == "provider.window_tokens" for row in decision["breaches"])
+    finally:
+        container.repository.sessions.kw["bind"].dispose()
