@@ -103,6 +103,64 @@ def test_capacity_gate_qualifies_measured_reserve():
     assert value["generated_at"] == "2026-09-22T08:45:00+00:00"
 
 
+@pytest.mark.parametrize("field,value", [
+    ("release_id", "different-release"), ("kind", "live_provider"),
+    ("schema_version", True), ("submitted", 0), ("completed", 201),
+    ("failed", -1), ("rejected", -1), ("duration_seconds", 0),
+    ("submit_p95_ms", -1), ("total_tokens", -1), ("provider_failed", 1),
+])
+def test_in_memory_capacity_requires_same_report_validation_as_file_reader(tmp_path, field, value):
+    import json
+    from scripts.cohort_capacity_qualification import load_report
+
+    simulated = report("simulated")
+    simulated[field] = value
+    p = tmp_path / "bad-report.json"
+    p.write_text(json.dumps(simulated))
+    with pytest.raises(CapacityQualificationError):
+        load_report(p, "simulated", plan()["release_id"])
+    with pytest.raises(CapacityQualificationError):
+        evaluate_report(simulated, plan()["simulated"], kind="simulated", plan=plan())
+    with pytest.raises(CapacityQualificationError):
+        qualify(capacity_plan=plan(), progression=progression(), simulated=simulated,
+                live=report("live_provider"), operator_status=status(),
+                now=datetime(2026, 9, 22, 8, 45, tzinfo=timezone.utc))
+
+
+def test_in_memory_capacity_rejects_malformed_approved_plan():
+    approved = plan()
+    approved["simulated"]["max_rejection_rate"] = 1.1
+    with pytest.raises(CapacityQualificationError):
+        qualify(capacity_plan=approved, progression=progression(), simulated=report("simulated"),
+                live=report("live_provider"), operator_status=status(),
+                now=datetime(2026, 9, 22, 8, 45, tzinfo=timezone.utc))
+
+
+def test_in_memory_capacity_cannot_substitute_unreviewed_thresholds():
+    approved = plan()
+    changed = dict(approved["simulated"], min_success_rate=0.0)
+    simulated = report("simulated")
+    simulated.update(completed=190, failed=10)
+    with pytest.raises(CapacityQualificationError, match="reviewed plan"):
+        evaluate_report(simulated, changed, kind="simulated", plan=approved)
+
+
+def test_frozen_pilot_rejects_foreign_in_memory_load_report(tmp_path, monkeypatch):
+    import json
+    from scripts.cohort_capacity_qualification import qualify_frozen_pilot
+    _, paths, _ = _pilot_cli_inputs(tmp_path, monkeypatch)
+    read = lambda key: json.loads(paths[key].read_text())
+    simulated = read("simulated-report")
+    simulated["release_id"] = "unrelated-release"
+    binding = read("pilot-binding")
+    with pytest.raises(CapacityQualificationError, match="release_id"):
+        qualify_frozen_pilot(capacity_plan=read("plan"), rollout=read("rollout"),
+                             manifest=read("pilot-manifest"), binding=binding,
+                             simulated=simulated, live=read("live-report"),
+                             operator_status=read("operator-status"),
+                             artifact_sha256=binding["artifact_sha256"])
+
+
 def test_capacity_gate_requires_final_stage_to_be_fully_earned():
     value = progression()
     value["reasons"] = ["insufficient_provider_samples"]
@@ -294,6 +352,151 @@ def test_capacity_gate_rejects_future_post_load_health():
             operator_status=operator,
             now=datetime(2026, 9, 22, 8, 45, tzinfo=timezone.utc),
         )
+
+
+def _capacity_measurements():
+    def t(second):
+        return f"2026-09-22T08:00:{second:02d}Z"
+
+    def provider(key, state, latency, tokens):
+        return dict(attempt_sha256=key * 64, state=state, latency_ms=latency, charged_tokens=tokens)
+
+    def task(key, account, start, response, terminal, outcome, queue_age, attempts):
+        return dict(task_sha256=key * 64, account_sha256=account * 64, offered_at=t(start),
+                    submit_finished_at=t(response) if response is not None else None,
+                    terminal_at=t(terminal) if terminal is not None else None, outcome=outcome,
+                    max_queue_age_ms=queue_age, provider_attempts=attempts)
+
+    return {
+        "schema_version": 1, "release_id": "coworker-cohort-001", "kind": "live_provider",
+        "window_start": t(0), "window_end": "2026-09-22T08:01:00Z",
+        "tasks": [
+            task("1", "a", 0, 1, 10, "completed", 2000, [provider("5", "completed", 1000, 100)]),
+            task("2", "b", 5, 7, 15, "completed", 3000,
+                 [provider("6", "failed", 500, 50), provider("7", "completed", 2000, 150)]),
+            task("3", "a", 10, 11, 11, "rejected", None, []),
+            task("4", "b", 20, 21, None, "pending", 39000, [provider("8", "reserved", None, 70)]),
+        ],
+    }
+
+
+def test_capacity_report_derives_from_original_measurements():
+    from scripts.cohort_capacity_qualification import derive_report, REPORT_KEYS
+
+    result = derive_report(_capacity_measurements())
+    assert set(result) == REPORT_KEYS
+    assert result == {
+        "schema_version": 1, "release_id": "coworker-cohort-001", "kind": "live_provider",
+        "generated_at": "2026-09-22T08:01:00+00:00", "duration_seconds": 60,
+        "accounts": 2, "offered_concurrency": 2, "submitted": 4, "completed": 2,
+        "failed": 0, "rejected": 1, "submit_p95_ms": 2000, "submit_p99_ms": 2000,
+        "completion_p95_ms": 10000, "completion_p99_ms": 10000,
+        "max_queue_age_seconds": 39, "provider_samples": 3, "provider_failed": 1,
+        "provider_p95_latency_ms": 2000, "total_tokens": 370,
+    }
+    # Pending and rejected submissions remain in the success denominator, and
+    # a reserved retry is conservatively charged without counting it as a sample.
+    failures = evaluate_report(result, plan()["live_provider"], kind="live_provider", plan=plan())
+    assert "success_rate" in {row["metric"] for row in failures}
+    assert "provider_failure_rate" in {row["metric"] for row in failures}
+
+
+@pytest.mark.parametrize("mutation", ["duplicate-task", "duplicate-provider", "out-of-window",
+                                      "reversed-terminal", "rejected-provider", "missing-tokens",
+                                      "negative-queue", "invalid-account", "simulated-provider",
+                                      "future-window", "invalid-status", "invalid-provider-state"])
+def test_capacity_measurement_receipts_reject_invalid_source(mutation):
+    from scripts.cohort_capacity_qualification import derive_report
+
+    value = _capacity_measurements()
+    tasks = value["tasks"]
+    if mutation == "duplicate-task":
+        tasks[1]["task_sha256"] = tasks[0]["task_sha256"]
+    elif mutation == "duplicate-provider":
+        tasks[1]["provider_attempts"][0]["attempt_sha256"] = tasks[0]["provider_attempts"][0]["attempt_sha256"]
+    elif mutation == "out-of-window":
+        tasks[0]["offered_at"] = "2026-09-22T07:59:59Z"
+    elif mutation == "reversed-terminal":
+        tasks[0]["terminal_at"] = tasks[0]["offered_at"]
+    elif mutation == "rejected-provider":
+        tasks[2]["provider_attempts"] = tasks[0]["provider_attempts"]
+    elif mutation == "missing-tokens":
+        tasks[0]["provider_attempts"][0]["charged_tokens"] = None
+    elif mutation == "negative-queue":
+        tasks[0]["max_queue_age_ms"] = -1
+    elif mutation == "invalid-account":
+        tasks[0]["account_sha256"] = "private-account-id"
+    elif mutation == "simulated-provider":
+        value["kind"] = "simulated"
+    elif mutation == "future-window":
+        value["window_end"] = "2999-01-01T00:00:00Z"
+    elif mutation == "invalid-status":
+        tasks[0]["outcome"] = "apparently-completed"
+    elif mutation == "invalid-provider-state":
+        tasks[0]["provider_attempts"][0]["state"] = "invalid"
+    with pytest.raises(CapacityQualificationError):
+        derive_report(value)
+
+
+def test_capacity_report_does_not_infer_missing_latency_or_queue_age():
+    from scripts.cohort_capacity_qualification import derive_report
+    value = _capacity_measurements()
+    value["tasks"][3].update(outcome="unknown", submit_finished_at=None, max_queue_age_ms=None)
+    value["tasks"][1]["provider_attempts"][0]["latency_ms"] = None
+    result = derive_report(value)
+    assert result["submitted"] == 4 and result["completed"] == 2
+    assert result["submit_p95_ms"] is None and result["submit_p99_ms"] is None
+    assert result["max_queue_age_seconds"] is None
+    assert result["provider_p95_latency_ms"] is None
+    assert result["total_tokens"] == 370
+
+
+def test_capacity_measurement_cli_binds_actual_bytes_and_preserves_report(tmp_path, monkeypatch, capsys):
+    import hashlib
+    import json
+    import sys
+    from scripts import cohort_capacity_qualification as capacity
+
+    source = tmp_path / "original-private-load.json"
+    target = tmp_path / "derived-report.json"
+    source.write_text(json.dumps(_capacity_measurements()), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["capacity", "--measurements", str(source), "--output", str(target)])
+    capacity.main()
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["status"] == "REPORT_ONLY"
+    assert receipt["measurement_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert receipt["report_sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
+    original = target.read_bytes()
+    assert capacity.load_report(target, "live_provider", "coworker-cohort-001")["submitted"] == 4
+    assert b"account_sha256" not in original and b"task_sha256" not in original
+    with pytest.raises(SystemExit):
+        capacity.main()
+    assert target.read_bytes() == original
+
+
+def test_capacity_derived_simulated_report_uses_no_live_provider_evidence():
+    from scripts.cohort_capacity_qualification import derive_report
+    value = _capacity_measurements()
+    value["kind"] = "simulated"
+    for row in value["tasks"]:
+        row["provider_attempts"] = []
+    value["tasks"][0]["outcome"] = "cancelled"
+    value["tasks"][1]["outcome"] = "failed"
+    result = derive_report(value)
+    assert result["submitted"] == 4 and result["completed"] == 0 and result["failed"] == 1
+    assert result["rejected"] == 1 and result["provider_samples"] == 0 and result["total_tokens"] == 0
+    assert result["completion_p95_ms"] is None and result["provider_p95_latency_ms"] is None
+
+
+def test_capacity_measurement_mode_cannot_be_combined_with_qualification(tmp_path, monkeypatch):
+    import sys
+    from scripts import cohort_capacity_qualification as capacity
+    target = tmp_path / "unused.json"
+    monkeypatch.setattr(sys, "argv", ["capacity", "--measurements", str(tmp_path / "input.json"),
+                                     "--plan", str(tmp_path / "plan.json"), "--output", str(target)])
+    with pytest.raises(SystemExit):
+        capacity.main()
+    assert not target.exists()
 
 
 def _capacity_cli_inputs(tmp_path, monkeypatch):
