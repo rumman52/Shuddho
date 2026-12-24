@@ -375,7 +375,7 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
         "api_source_revision": REV, "worker_source_revision": REV,
         "api_build_digest": api["build_digest"], "worker_build_digest": worker["build_digest"],
         "alembic_revision": schema["migration_revision"], "provider_id": "deepseek",
-        "model_id": "model-r", "prompt_registry_sha256": "3" * 64,
+        "model_id": "model-r", "task_queue": "synthetic-rukh-staging", "prompt_registry_sha256": "3" * 64,
         "tool_registry_sha256": "4" * 64, "context_budget_bytes": 12_288,
         "reviewed_skills_sha256": day10.canonical_sha256(api["reviewed_skills"]),
         "runtime_capabilities": dict(capabilities),
@@ -384,6 +384,7 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
     common = {
         "release_id": RELEASE, "alembic_revision": identity["alembic_revision"],
         "provider_id": identity["provider_id"], "model_id": identity["model_id"],
+        "task_queue": identity["task_queue"],
         "prompt_registry_sha256": identity["prompt_registry_sha256"],
         "tool_registry_sha256": identity["tool_registry_sha256"],
         "reviewed_skills_sha256": identity["reviewed_skills_sha256"],
@@ -2913,3 +2914,36 @@ def test_final_signoff_requires_valid_original_live_suite_generation_time(monkey
     assert result["decision"] == "STAGING_ONLY"
     assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]
     assert result["pilot_authorization_claim"] is None
+
+
+def test_final_runtime_cannot_qualify_legacy_queue_less_identity():
+    rollout, artifacts = evidence()
+    first = artifacts["day9_first_run"]
+    final = artifacts["final_runtime_readbacks"]
+    first["candidate_identity"].pop("task_queue", None)
+    for role in ("api", "worker"):
+        original = first["candidate_readbacks"][role]
+        original.pop("task_queue", None)
+        original["readback_sha256"] = day10.canonical_sha256({
+            k: v for k, v in original.items() if k != "readback_sha256"
+        })
+        first["candidate_identity"][f"{role}_readback_sha256"] = original["readback_sha256"]
+    final["readbacks"] = deepcopy(first["candidate_readbacks"])
+    assert not day10.final_runtime_matches_frozen_day9(
+        first, final, artifacts["api"], artifacts["worker"], artifacts["schema"],
+        artifacts["model"], artifacts["quality"], rollout["capabilities"], RELEASE, REV, HASH,
+    )
+
+
+@pytest.mark.parametrize("role", ["api", "worker"])
+def test_final_observed_queue_drift_is_not_qualifying(monkeypatch, role):
+    rollout, artifacts = evidence()
+    row = artifacts["final_runtime_readbacks"]["readbacks"][role]
+    row["task_queue"] = "synthetic-other-queue"
+    row["readback_sha256"] = day10.canonical_sha256({
+        k: v for k, v in row.items() if k != "readback_sha256"
+    })
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "final_runtime_matches_frozen_day9_identity" in result["blockers"]
+    assert result["pilot_activated"] is False

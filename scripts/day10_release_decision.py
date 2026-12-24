@@ -916,8 +916,8 @@ def final_runtime_matches_frozen_day9(
             or DIGEST.fullmatch(reference[7:]) is None):
         return False
     try:
-        validate_candidate_readbacks(first, first.get("candidate_readbacks"))
-        validate_candidate_readbacks(first, final.get("readbacks"))
+        validate_candidate_readbacks(first, first.get("candidate_readbacks"), require_task_queue=True)
+        validate_candidate_readbacks(first, final.get("readbacks"), require_task_queue=True)
         identity = first["candidate_identity"]
         # Existing live planner/quality collectors explicitly use DeepSeek.
         return (
