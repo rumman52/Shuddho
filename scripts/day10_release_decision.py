@@ -471,6 +471,13 @@ def golden_ok(value: object, release: str, revision: str, digest: str) -> bool:
             and isinstance(value.get("run_id"), str) and bool(value["run_id"].strip())
             and value["run_id"] == value["run_id"].strip()
             and len(value["run_id"]) <= 128
+            and ordered_times(value, "attempt_started_at", "attempt_finished_at", "verified_at",
+                              strict_after=frozenset({0}))
+            and isinstance(value.get("manifest_sha256"), str)
+            and DIGEST.fullmatch(value["manifest_sha256"]) is not None
+            and isinstance(value.get("candidate_identity_sha256"), str)
+            and DIGEST.fullmatch(value["candidate_identity_sha256"]) is not None
+            and nonempty_text(value.get("provider_id"))
             and type(value.get("turns")) is int and value["turns"] >= 2
             and value.get("cancellation_checked") is True
             and value.get("owner_isolation_checked") is True)
@@ -486,7 +493,22 @@ def separate_final_rerun_ok(
         return False
     report_at = timestamp(first_run.get("generated_at"))
     golden_at = timestamp(golden.get("verified_at"))
-    if report_at is None or golden_at is None or golden_at <= report_at:
+    # A receipt can be reviewed after Day 9 even if its execution would
+    # actually predate the original report. Require the source execution
+    # interval and exact frozen runtime claim, not just later verification.
+    started_at = timestamp(golden.get("attempt_started_at"))
+    identity = first_run.get("candidate_identity")
+    if (report_at is None or golden_at is None or golden_at <= report_at
+            or started_at is None or started_at <= report_at
+            or not isinstance(identity, dict)
+            or golden["manifest_sha256"] != first_run.get("manifest_sha256")
+            or golden["provider_id"] != identity.get("provider_id")
+            or golden.get("provider_model") != identity.get("model_id")):
+        return False
+    try:
+        if golden["candidate_identity_sha256"] != canonical_sha256(identity):
+            return False
+    except (TypeError, ValueError, OverflowError):
         return False
     batch_id = first_run.get("run_id")
     if (not isinstance(batch_id, str) or not batch_id.strip()
