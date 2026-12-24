@@ -56,6 +56,174 @@ def result(*, decision="CONTINUE_COHORT", breaches=None):
     }
 
 
+def _admitted_measurements():
+    definition = {"release_id": "candidate", "revision": "a" * 40,
+                  "rollout_manifest_sha256": "b" * 64, "approved_at": "2026-08-31T23:59:58Z"}
+    policy = {**definition, "schema_version": 1, "definition_sha256": "c" * 64,
+              "approved_at": "2026-08-31T23:59:59Z",
+              "workflows": {"a" * 64: {"deadline_ms": 2000, "accepted_states": ["completed"]},
+                            "b" * 64: {"deadline_ms": 3000, "accepted_states": ["completed", "needs_input"]}}}
+
+    def expected(key, entry, deadline=None, workflow="a", state="admitted", exclusion=None):
+        return dict(admission_sha256=key * 64, entry_at=entry, deadline_at=deadline,
+                    workflow_sha256=workflow * 64 if workflow is not None else None,
+                    admission_state=state, exclusion=exclusion, evidence_sha256="f" * 64)
+
+    def observation(key, state, at, review="accepted"):
+        return dict(admission_sha256=key * 64, state=state, observed_at=at, review=review,
+                    review_evidence_sha256="e" * 64 if review != "unreviewed" else None,
+                    reviewed_at=at if review != "unreviewed" else None, evidence_sha256="d" * 64)
+
+    def t(second):
+        return f"2026-09-01T00:00:{second:02d}Z"
+
+    value = {
+        "schema_version": 1, "release_id": "candidate", "revision": "a" * 40,
+        "rollout_manifest_sha256": "b" * 64, "definition_sha256": "c" * 64,
+        "policy_sha256": "d" * 64, "window_start": t(0), "window_end": "2026-09-01T00:01:00Z",
+        "observed_through": "2026-09-01T00:01:01Z",
+        "coverage": {"missing_collection_intervals": 0, "incidents": 1},
+        "expected": [
+            expected("1", t(0), t(2)), expected("2", t(1), t(3)),
+            expected("3", t(2), t(4)), expected("4", t(3), t(5)),
+            expected("5", t(4), t(7), workflow="b"), expected("6", t(5), t(7)),
+            expected("7", t(59), "2026-09-01T00:01:02Z", workflow="b"),
+            expected("8", t(6), workflow=None, state="not_admitted", exclusion="not_admitted"),
+            expected("9", t(7), t(9), exclusion="load_test"),
+            expected("a", t(8), workflow=None, state="unknown"),
+            expected("b", t(9), t(11)), expected("c", t(10), t(12)),
+        ],
+        "observed": [
+            observation("1", "completed", "2026-09-01T06:00:02+06:00"),
+            observation("3", "completed", "2026-09-01T00:00:04.001Z"),
+            observation("4", "completed", t(4), review="unreviewed"),
+            observation("5", "needs_input", t(7)),
+            observation("6", "cancelled", t(6), review="rejected"),
+            observation("9", "completed", t(8)),
+            observation("b", "failed", t(10), review="unreviewed"),
+            observation("c", "needs_input", t(11), review="rejected"),
+        ],
+    }
+    return value, definition, policy
+
+
+def test_admitted_sli_counts_keep_missing_late_review_and_exclusions_separate():
+    from scripts.cohort_observability_export import reconcile_admitted_observations
+
+    value, definition, policy = _admitted_measurements()
+    report = reconcile_admitted_observations(value, definition, policy,
+                                             definition_sha256="c" * 64, policy_sha256="d" * 64)
+    assert report["qualification"] == "REPORT_ONLY"
+    assert report["admitted_run_completion"] == {
+        "eligible_good": 2, "eligible_bad": 5, "unknown": 3,
+        "excluded": {"not_admitted": 1, "load_test": 1},
+        "missing_collection_intervals": 0, "incidents": 1, "total_observed": 12,
+    }
+    assert report["missing_admitted_observations"] == 2
+    assert "expected" not in report and "observed" not in report
+    value["coverage"]["missing_collection_intervals"] = 1
+    report = reconcile_admitted_observations(value, definition, policy,
+                                             definition_sha256="c" * 64, policy_sha256="d" * 64)
+    assert report["admitted_run_completion"]["eligible_bad"] == 4
+    assert report["admitted_run_completion"]["unknown"] == 4
+
+
+@pytest.mark.parametrize("mutation", [
+    "duplicate-admission", "duplicate-terminal", "unknown-run", "outside-window",
+    "wrong-deadline", "unknown-workflow", "not-admitted-terminal", "invalid-exclusion",
+    "admitted-excluded-as-not-admitted", "missing-review", "accepted-unapproved-state",
+    "accepted-failure", "before-admission", "after-cutoff", "naive-deadline", "review-before-terminal",
+    "wrong-policy-sha", "wrong-policy-release", "late-policy-approval", "future-observation",
+])
+def test_admitted_sli_rejects_invalid_original_receipts(mutation):
+    from scripts.cohort_observability_export import reconcile_admitted_observations
+
+    value, definition, policy = _admitted_measurements()
+    rows, events = value["expected"], value["observed"]
+    if mutation == "duplicate-admission":
+        rows[1]["admission_sha256"] = rows[0]["admission_sha256"]
+    elif mutation == "duplicate-terminal":
+        events.append(dict(events[0]))
+    elif mutation == "unknown-run":
+        events[0]["admission_sha256"] = "0" * 64
+    elif mutation == "outside-window":
+        rows[0]["entry_at"] = value["window_end"]
+    elif mutation == "wrong-deadline":
+        rows[0]["deadline_at"] = "2026-09-01T00:00:03Z"
+    elif mutation == "unknown-workflow":
+        rows[0]["workflow_sha256"] = "c" * 64
+    elif mutation == "not-admitted-terminal":
+        events[0]["admission_sha256"] = rows[7]["admission_sha256"]
+    elif mutation == "invalid-exclusion":
+        rows[8]["exclusion"] = "timeout"
+    elif mutation == "admitted-excluded-as-not-admitted":
+        rows[0]["exclusion"] = "not_admitted"
+    elif mutation == "missing-review":
+        events[0]["review_evidence_sha256"] = None
+    elif mutation == "accepted-unapproved-state":
+        events[0]["state"] = "needs_input"
+    elif mutation == "accepted-failure":
+        events[0]["state"] = "failed"
+    elif mutation == "before-admission":
+        events[0]["observed_at"] = "2026-08-31T23:59:59Z"
+    elif mutation == "after-cutoff":
+        events[0]["observed_at"] = "2026-09-01T00:01:02Z"
+    elif mutation == "naive-deadline":
+        rows[0]["deadline_at"] = "2026-09-01T00:00:02"
+    elif mutation == "review-before-terminal":
+        events[0]["reviewed_at"] = "2026-09-01T00:00:01Z"
+    elif mutation == "wrong-policy-sha":
+        value["policy_sha256"] = "a" * 64
+    elif mutation == "wrong-policy-release":
+        policy["revision"] = "c" * 40
+    elif mutation == "late-policy-approval":
+        policy["approved_at"] = value["window_end"]
+    elif mutation == "future-observation":
+        value["observed_through"] = "2999-01-01T00:00:00Z"
+    with pytest.raises(ValueError):
+        reconcile_admitted_observations(value, definition, policy,
+                                        definition_sha256="c" * 64, policy_sha256="d" * 64)
+
+
+def test_admitted_sli_cli_preserves_output_and_binds_original_inputs(tmp_path, monkeypatch):
+    import hashlib
+    import sys
+    from scripts import cohort_observability_export as obs
+
+    value, definition, policy = _admitted_measurements()
+    original, reviewed, frozen, output = (tmp_path / name for name in ("source.json", "definition.json", "policy.json", "counts.json"))
+    reviewed.write_text(json.dumps(definition), encoding="utf-8")
+    value["definition_sha256"] = policy["definition_sha256"] = hashlib.sha256(reviewed.read_bytes()).hexdigest()
+    frozen.write_text(json.dumps(policy), encoding="utf-8")
+    value["policy_sha256"] = hashlib.sha256(frozen.read_bytes()).hexdigest()
+    original.write_text(json.dumps(value), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["export", "--admission-observations", str(original),
+        "--admission-definition", str(reviewed), "--admission-policy", str(frozen),
+        "--admission-counts", str(output)])
+    obs.main()
+    raw = output.read_bytes()
+    report = json.loads(raw)
+    assert report["input_sha256"] == hashlib.sha256(original.read_bytes()).hexdigest()
+    assert report["definition_sha256"] == value["definition_sha256"]
+    assert report["policy_sha256"] == value["policy_sha256"]
+    assert b"admission_sha256" not in raw and b"workflow_sha256" not in raw
+    with pytest.raises(SystemExit):
+        obs.main()
+    assert output.read_bytes() == raw
+
+
+def test_admitted_sli_count_mode_rejects_live_health_inputs(tmp_path, monkeypatch):
+    import sys
+    from scripts import cohort_observability_export as obs
+    output = tmp_path / "unused.json"
+    monkeypatch.setattr(sys, "argv", ["export", "--admission-observations", "source.json",
+        "--admission-definition", "definition.json", "--admission-policy", "policy.json",
+        "--admission-counts", str(output), "--rollout", "rollout.json"])
+    with pytest.raises(SystemExit):
+        obs.main()
+    assert not output.exists()
+
+
 def test_openmetrics_export_is_sanitized_and_complete():
     text = render_openmetrics(result())
     assert text.startswith("# HELP shuddho_coworker_cohort_continue")

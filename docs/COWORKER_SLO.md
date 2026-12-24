@@ -14,6 +14,68 @@ Report exact integers: eligible_good, eligible_bad, each exclusion reason, unkno
 
 Measure per route class and pooled: writing/review, enabled coworker read/admission, owner-authorized artifact access. Freeze the actual route allowlist and deadlines from the exact release with Owner C; disabled capabilities are not added to the denominator. Report eligible counts, p50/p95/p99 end-to-end, status/error class counts, and the window completeness. Also report distinct, non-substitutable SLIs: accepted durable task completion within the frozen workflow deadline, queue wait from admission to first claim, scheduled occurrence timeliness under approved schedule/pause semantics, and restore/recovery RTO/RPO. Cancelled/needs-input/blocked jobs must have explicit outcome accounting; never call them successful deliverables unless the task contract defines that outcome as useful and a reviewer confirms it.
 
+### Derive admitted-run completion counts from an independent inventory
+
+The existing cohort observability exporter also supports a private, offline
+admitted-completion count mode. Unlike retained outbox diagnostics, the
+expected inventory must account for independently inventoried admissions even
+when no terminal row survives, and for non-admissions and approved test
+exclusions. This does not read or modify a live database:
+
+```bash
+uv run --frozen --extra coworker python -m scripts.cohort_observability_export \
+  --admission-observations /secure/qualification/admission-observations.json \
+  --admission-definition /secure/qualification/reviewed-sli-definition.json \
+  --admission-policy /secure/qualification/reviewed-workflow-deadlines.json \
+  --admission-counts /secure/qualification/admission-counts.json
+```
+
+The independently reviewed policy has exactly `schema_version: 1`,
+`release_id`, `revision`, `rollout_manifest_sha256`, `definition_sha256`,
+`approved_at`, and `workflows`. Each workflow key is an opaque SHA-256 of the
+reviewed workflow identity; its rule contains positive integer `deadline_ms`
+and a unique, nonempty list of `accepted_states`: completed, needs_input,
+blocked or cancelled only where that specific outcome is explicitly useful
+under the approved workflow contract. Failure and unknown can never be
+accepted states. Policy approval must follow definition approval and precede
+the observation window.
+
+The bounded private observation object has exactly `schema_version: 1`,
+the same release, revision, rollout and definition digests, `policy_sha256`,
+`window_start`, `window_end`, `observed_through`, and:
+
+- `coverage` with original nonnegative `missing_collection_intervals` and
+  `incidents` counts.
+- `expected`: each unique opaque `admission_sha256` has `entry_at`,
+  `admission_state` (admitted, not_admitted, unknown),
+  `workflow_sha256`, `deadline_at`, `exclusion` and `evidence_sha256`.
+  An admitted entry must be the original durable admission instant inside the
+  measured window, deadline equal to that instant plus reviewed workflow
+  deadline. Only evidenced allowed test/load exclusions apply to admitted
+  work. Non-admissions must use the not_admitted exclusion and have no
+  deadline/workflow; unknown admission state has no exclusion or deadline.
+- `observed`: each unique matching admitted key has actual terminal
+  `state` (completed, failed, cancelled, needs_input, blocked, unknown),
+  `observed_at`, original `evidence_sha256`, `review` (accepted, rejected,
+  unreviewed), `reviewed_at` and `review_evidence_sha256`. Accepted/rejected
+  require independently authenticated review at/after the terminal instant;
+  unreviewed has null review time/evidence. Acceptance requires the reviewed
+  policy to permit the observed state.
+
+An on-time reviewed useful outcome is good; late, unsuccessful or rejected
+terminal work is bad. A completed event without the required review stays
+unknown; missing admitted events after deadline are bad only with complete
+collection, otherwise unknown (including right-censored work). Explicit
+unknown outcomes/admissions are never successes or exclusions. Duplicate,
+unbound, mismatched deadline or impossible chronology is invalid. The private
+non-overwrite output retains raw input, definition and policy digests but
+omits opaque source identities and yields the exact aggregate
+`admitted_run_completion` count object for the existing SLI report.
+It never authenticates upstream coverage or human review, performs load,
+makes a target decision, or qualifies a cohort. Independently validate
+inventory completeness, original durable deadlines and actual reviews before
+binding the full release evidence.
+
 ## Evidence and privacy
 
 Use the existing `scripts/core_agent_observability.py` exports for task/model/tool economics and `scripts/cohort_health_gate.py` for health and STOP signals; neither run counts nor health samples prove request availability. Collect request-level measurements only from an independently approved ingress or monitoring source with missing-interval detection. Retain sanitized aggregate counts and provenance: release ID, revision, rollout digest, UTC window, metric/version, route class, status class, counts/latencies, receipt SHA and operator reference. Do not collect prompts, source content, URLs with query strings, account identifiers, raw tokens or personal message contents. The private evidence directory, region, consent, retention and deletion require separate approval; PostHog capture remains disabled until #584 is resolved. A missing source or incomplete coverage blocks any observed SLO claim.
