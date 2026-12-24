@@ -282,7 +282,9 @@ def comparison_bundle(cases=None, frozen=None):
     ]
     competitor_outputs = [
         {"case_id": row["case_id"], "output": {"answer": "competitor-" + row["case_id"]},
-         "manifest_sha256": manifest_digest}
+         "manifest_sha256": manifest_digest,
+         "attempt_status": "succeeded", "attempt_started_at": "2026-11-12T00:04:00Z",
+         "attempt_finished_at": "2026-11-12T00:05:00Z"}
         for row in cases
     ]
     competitor_identity = comparator()
@@ -1375,6 +1377,63 @@ def test_blind_comparative_disagreement_requires_independent_adjudicator():
         compare_with_blind(cases, frozen, comparator(), judgments, [resolution, resolution], bundle=bundle)
 
 
+@pytest.mark.parametrize("variant", ["missing", "overrun", "before-run", "reversed", "failed", "after-packet"])
+def test_blind_comparator_requires_actual_bounded_attempt_times(variant):
+    bundle = comparison_bundle()
+    rows = deepcopy(bundle["competitor_outputs"])
+    for row in rows:
+        row.update(attempt_status="succeeded", attempt_started_at="2026-11-12T00:04:00Z",
+                   attempt_finished_at="2026-11-12T00:05:00Z")
+    if variant == "missing":
+        rows[0].pop("attempt_started_at")
+    elif variant == "overrun":
+        rows[0]["attempt_finished_at"] = "2026-11-12T00:05:00.000001Z"
+    elif variant == "before-run":
+        rows[0].update(attempt_started_at="2026-11-11T23:59:00Z",
+                       attempt_finished_at="2026-11-12T00:00:00Z")
+    elif variant == "reversed":
+        rows[0]["attempt_finished_at"] = "2026-11-12T00:03:00Z"
+    elif variant == "failed":
+        rows[0]["attempt_status"] = "timed_out"
+    elif variant == "after-packet":
+        rows[0].update(attempt_started_at="2026-11-12T00:08:30Z",
+                       attempt_finished_at="2026-11-12T00:09:30Z")
+    with pytest.raises(EvidenceError, match="competitor.*attempt|competitor.*time"):
+        prepare_blind(tasks(), manifest(), bundle["candidate"], rows,
+                      blinding_key=BLIND_KEY, manifest_sha256=bundle["manifest_sha256"],
+                      competitor_identity=bundle["competitor_identity"],
+                      candidate_outputs_sha256=bundle["candidate_outputs_sha256"],
+                      competitor_outputs_sha256=bundle["competitor_outputs_sha256"],
+                      packet_prepared_at="2026-11-12T00:09:00Z")
+
+
+def test_comparator_attempt_is_private_and_legacy_completed_comparison_is_not_current():
+    bundle = comparison_bundle()
+    assert bundle["receipt"]["case_bindings"][0]["competitor_attempt"]["attempt_finished_at"]
+    assert all("competitor_attempt" not in row for row in bundle["packet"])
+    report = compare_with_blind(tasks(), manifest(), comparator(), blind_votes(bundle=bundle), bundle=bundle)
+    assert comparison_evidence_recorded(report)
+    report["case_results"][0].pop("competitor_attempt")
+    assert not comparison_evidence_recorded(report)
+
+
+def test_compared_timing_exact_ceiling_accepts_timezone_offsets_and_rejects_tampered_receipt():
+    bundle = comparison_bundle()
+    rows = deepcopy(bundle["competitor_outputs"])
+    rows[0]["attempt_started_at"] = "2026-11-12T06:04:00+06:00"
+    packet, receipt = prepare_blind(
+        tasks(), manifest(), bundle["candidate"], rows,
+        blinding_key=BLIND_KEY, manifest_sha256=bundle["manifest_sha256"],
+        competitor_identity=bundle["competitor_identity"],
+        candidate_outputs_sha256=bundle["candidate_outputs_sha256"],
+        competitor_outputs_sha256=bundle["competitor_outputs_sha256"],
+        packet_prepared_at="2026-11-12T00:09:00Z",
+    )
+    assert blind_packet_matches_receipt(packet, receipt)
+    receipt["case_bindings"][0]["competitor_attempt"]["attempt_finished_at"] = "2026-11-12T00:05:00.000001Z"
+    assert not blind_packet_matches_receipt(packet, receipt)
+
+
 def test_packet_has_both_positions_without_product_labels():
     bundle = comparison_bundle()
     packet = bundle["packet"]
@@ -2374,7 +2433,9 @@ def test_blind_packet_binds_exact_response_hashes_and_private_mapping_receipt():
     ]
     competitor_outputs = [
         {"case_id": row["case_id"], "output": {"answer": "competitor-" + row["case_id"]},
-         "manifest_sha256": digest}
+         "manifest_sha256": digest,
+         "attempt_status": "succeeded", "attempt_started_at": "2026-11-12T00:04:00Z",
+         "attempt_finished_at": "2026-11-12T00:05:00Z"}
         for row in tasks()
     ]
     competitor_identity = comparator()
@@ -2393,7 +2454,7 @@ def test_blind_packet_binds_exact_response_hashes_and_private_mapping_receipt():
         "case_id", "position", "response_a", "response_b",
         "response_a_sha256", "response_b_sha256",
     }
-    assert receipt["schema_version"] == 3
+    assert receipt["schema_version"] == 4
     assert isinstance(receipt.get("packet_prepared_at"), str) and receipt["packet_prepared_at"]
     assert receipt["manifest_sha256"] == digest
     assert receipt["candidate_outputs_sha256"] == "b" * 64
@@ -2520,7 +2581,9 @@ def test_prepare_blind_rejects_missing_or_nonobject_competitor_responses():
     ]
     competitor_outputs = [
         {"case_id": row["case_id"], "output": {"answer": "competitor"},
-         "manifest_sha256": digest}
+         "manifest_sha256": digest,
+         "attempt_status": "succeeded", "attempt_started_at": "2026-11-12T00:04:00Z",
+         "attempt_finished_at": "2026-11-12T00:05:00Z"}
         for row in tasks()
     ]
     competitor_identity = comparator()
@@ -2575,7 +2638,9 @@ def test_prepare_blind_cli_writes_separate_exact_packet_and_private_receipt(
     ]
     competitor_rows = [
         {"case_id": case["case_id"], "output": {"answer": "competitor-" + case["case_id"]},
-         "manifest_sha256": manifest_digest}
+         "manifest_sha256": manifest_digest,
+         "attempt_status": "succeeded", "attempt_started_at": "2026-11-12T00:04:00Z",
+         "attempt_finished_at": "2026-11-12T00:05:00Z"}
         for case in cases
     ]
     candidate_path = external_dir / "candidate-outputs.jsonl"
