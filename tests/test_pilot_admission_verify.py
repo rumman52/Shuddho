@@ -62,6 +62,7 @@ def ready_files(tmp_path: Path, monkeypatch):
             "sli_request_observations_sha256": "6" * 64,
             "sli_admitted_observations_sha256": "7" * 64,
             "sli_admitted_policy_sha256": "8" * 64,
+            "editor_readback_sha256": "6" * 64,
         },
         "decision": "READY_FOR_OWNER_CONTROLLED_PILOT",
         "canonical_decision": "GO_CONTROLLED_COHORT",
@@ -721,6 +722,8 @@ def test_pilot_live_evidence_is_strict_bounded_and_streamed(target, variant):
     ("sli_request_observations_sha256", "invalid"),
     ("sli_admitted_observations_sha256", None),
     ("sli_admitted_policy_sha256", "invalid"),
+    ("editor_readback_sha256", None),
+    ("editor_readback_sha256", "short"),
 ])
 def test_pilot_requires_current_measured_release_scorecard(tmp_path, monkeypatch, field, value):
     rollout, decision_path, decision = ready_files(tmp_path, monkeypatch)
