@@ -29,7 +29,7 @@ const FLAGS = new Set([
 function configuration() {
   const args = process.argv.slice(2);
   if (args.length === 1 && args[0] === "--help") {
-    console.log("Read-only by default: GET /health and GET /version. Options: --inspect-components, --via-frontend (production revision match), --allow-synthetic-analysis, --allow-provider-inference (requires both analysis flag and SHUDDHO_PROVIDER_SMOKE_AUTHORIZED=YES), --require-deepseek (requires provider inference). No arbitrary API targets.");
+    console.log("Read-only by default: GET /health and GET /version. Options: --inspect-components, --via-frontend (production editor build and proxy revision match), --allow-synthetic-analysis, --allow-provider-inference (requires both analysis flag and SHUDDHO_PROVIDER_SMOKE_AUTHORIZED=YES), --require-deepseek (requires provider inference). No arbitrary API targets.");
     process.exit(0);
   }
   if (args.some(arg => !FLAGS.has(arg)) || new Set(args).size !== args.length) {
@@ -73,6 +73,7 @@ async function request({backend, origin}, method, route, payload) {
     redirect: "manual",
     signal: AbortSignal.timeout(route === "/health" || (method === "POST" && payload?.options?.includeLLM) ? 65000 : 10000),
   };
+  if (route === "/shuddho-rollout-manifest.json") options.cache = "no-store";
   if (payload !== undefined) {
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(payload);
@@ -114,14 +115,41 @@ async function readIdentity(config) {
   return { health, revision: version.commit.toLowerCase() };
 }
 
+async function readEditorIdentity(config, revision) {
+  // This is the manifest emitted by the actual web-editor build. The
+  // backend proxy can be current while the deployed UI is still stale.
+  const manifest = await request({ ...config, backend: PRODUCTION_FRONTEND },
+    "GET", "/shuddho-rollout-manifest.json");
+  const expected = ["schema_version", "app", "source_revision",
+    "coworker_enabled", "microsoft_actions_enabled"];
+  if (Object.keys(manifest).length !== expected.length ||
+      !expected.every(key => Object.hasOwn(manifest, key)) ||
+      manifest.schema_version !== 1 || manifest.app !== "shuddho-web-editor" ||
+      typeof manifest.source_revision !== "string" || !SHA.test(manifest.source_revision) ||
+      typeof manifest.coworker_enabled !== "boolean" ||
+      typeof manifest.microsoft_actions_enabled !== "boolean") {
+    throw new Error("frontend build manifest is invalid");
+  }
+  if (manifest.source_revision.toLowerCase() !== revision) {
+    throw new Error("frontend build/backend revision mismatch");
+  }
+  return {
+    revision: manifest.source_revision.toLowerCase(),
+    coworkerEnabled: manifest.coworker_enabled,
+    microsoftActionsEnabled: manifest.microsoft_actions_enabled,
+  };
+}
+
 async function main() {
   const config = configuration();
   const { health, revision } = await readIdentity(config);
   let target = config;
+  let editor = null;
   if (config.viaFrontend) {
     target = { ...config, backend: PRODUCTION_FRONTEND + "/backend" };
     const proxied = await readIdentity(target);
     if (proxied.revision !== revision) throw new Error("frontend proxy/backend revision mismatch");
+    editor = await readEditorIdentity(config, revision);
   }
 
   if (config.selected.has("--inspect-components")) {
@@ -167,6 +195,10 @@ async function main() {
     status: "passed",
     source_revision: revision,
     frontend_proxy_verified: config.viaFrontend,
+    frontend_manifest_verified: editor !== null,
+    frontend_source_revision: editor?.revision ?? null,
+    frontend_coworker_enabled: editor?.coworkerEnabled ?? null,
+    frontend_microsoft_actions_enabled: editor?.microsoftActionsEnabled ?? null,
     provider_verified: providerVerified,
     analysis_status: health.degraded_reasons.length || DEGRADED_ANALYSIS_PROFILES.has(health.analysis_profile)
       ? "degraded"

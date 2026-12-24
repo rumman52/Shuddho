@@ -1,0 +1,9 @@
+# CW-20 final pilot signoff evidence chronology
+
+- Objective: Rukh-05 Pass B.6 requires both independent Founder and Owner C decisions to follow the evidence supporting the exact release. Previously the Day 10 signoff gate compared CI, final golden/readbacks, rollback, cancellation, pause, owner isolation, capacity and SLI dates, but omitted the worker/schema receipt dates and live planner/quality report generation dates.
+- Base: `249d44198bd2bd8882f8780cc79d8a17bd0e47c9`; branch `work/rukh05-final-signoff-evidence-chronology`.
+- Reuse the existing Day 10 authorization gate and its timezone-aware, nonfuture timestamp validation. Compare worker/schema `verified_at` and the original collectors' `generated_at` for both required live suites against each signoff. Do not substitute a new reviewer timestamp for a missing original generation time. Equal instants are accepted, and invalid or missing evidence cannot authorize a pilot.
+- Files: `scripts/day10_release_decision.py`, `tests/test_day10_release_decision.py` and this task note. No new gate, provider calls, staged/production mutation, or change to the approval authority.
+- TDD: 16 new synthetic false-ready regressions reproduced before implementation; all 16 passed after the fix. Eight chronology scenarios cover both signers independently and a renewed eligible signature; eight cover invalid/missing/timezone-naive/future evaluator generation dates.
+- Existing required checks and exact-release bindings are preserved. Independent authentication of original reports and signed receipts, genuine operated staging, and release authority remain outstanding.
+- Repository verification: frozen-dependency broad selected qualification suite, 1,659 passed with zero failures/errors/skips; all 12 mandatory module gates passed. No live provider or hosted qualification was claimed.

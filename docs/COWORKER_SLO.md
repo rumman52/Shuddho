@@ -113,7 +113,13 @@ Counts reconcile independently before pooling; unknown, missing intervals,
 unreconciled counts or zero denominator suppress the affected ratio. The
 request target and integer error budget are evaluated only for a full 30-day
 window with complete eligible counts, using exact integer comparison. Shorter
-windows can show descriptive ratios, never a target decision. Pooled incident
+windows can show descriptive ratios, never a target decision. Final Day 10
+review requires a strictly positive eligible denominator and a consistent
+measured ratio for every declared request class, pooled request counts,
+admitted-run completion, and scheduled timeliness. An empty or entirely
+excluded interval can have reconciled counts and no missing collection
+intervals, but it does not provide a measurable SLI and cannot satisfy the
+final review gate. Pooled incident
 and missing-interval sums represent route incidences, **not** distinct incidents
 or time intervals. No target is inferred for completion or scheduled timeliness.
 The command hashes the actual input bytes, refuses to overwrite an existing

@@ -49,7 +49,7 @@ def _synthetic_canonical_suite(kind):
             row.update(skill_id=case["skill_id"], task_type=case["expected_task_type"],
                        facts_total=len(case["required_terms"]), facts_matched=len(case["required_terms"]))
         rows.append(row)
-    return {**proof(), "provider_model": "model-r", "mode": "live-runtime-v3" if kind == "model" else "live",
+    return {**proof(), "generated_at": NOW, "provider_model": "model-r", "mode": "live-runtime-v3" if kind == "model" else "live",
             "fixture_sha256": hashlib.sha256(raw).hexdigest(), "cases": len(rows),
             "evaluated_cases": len(rows), "results": rows}
 
@@ -119,6 +119,7 @@ def _synthetic_pilot_capacity(rollout, first):
         "capacity_plan": "1" * 64, "rollout_manifest": HASH,
         "simulated_report": "2" * 64, "live_report": "3" * 64,
         "operator_status": "4" * 64, "candidate_manifest": first["manifest_sha256"],
+        "simulated_measurements": "6" * 64, "live_measurements": "7" * 64,
     }
     binding = {
         "schema_version": 1, "release_id": RELEASE, "source_revision": REV,
@@ -430,7 +431,21 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
     artifacts["final_runtime_readbacks"] = {
         **proof(), "evidence_ref": "sha256:" + "8" * 64,
         "readbacks": deepcopy(readbacks),
+        "editor_readback": {
+            **proof(), "verified_at": (day10.timestamp(RESTORED) + timedelta(seconds=30)).isoformat(),
+            "evidence_ref": "sha256:" + "9" * 64,
+            "schema_version": 1, "frontend_origin": "https://rukhai.vercel.app",
+            "backend_path": "/backend", "deployment_reference": "synthetic:editor-deployment",
+            "backend_deployment_reference": "synthetic:correlated-backend",
+            "api_build_digest": api["build_digest"],
+            "manifest": {"schema_version": 1, "app": "shuddho-web-editor",
+                         "source_revision": REV, "coworker_enabled": True,
+                         "microsoft_actions_enabled": False},
+            "proxy_runtime": deepcopy({k: v for k, v in api.items() if k != "build_digest"}),
+        },
     }
+    for scenario in recovery["scenarios"]:
+        scenario["candidate_readbacks"] = deepcopy(readbacks)
     # Day 9 embeds the same original recovery object in its first-run report
     # and exports a separate Day 10 recovery file.
     artifacts["day9_first_run"]["day10_recovery"] = deepcopy(recovery)
@@ -452,6 +467,102 @@ def decision(monkeypatch, rollout=None, artifacts=None):
         rollout, artifacts = evidence()
     monkeypatch.setattr(day10, "evaluate_release", lambda *a, **k: {"decision": "GO_CONTROLLED_COHORT"})
     return day10.decide(rollout, HASH, revision=REV, artifacts=artifacts)
+
+
+@pytest.mark.parametrize("mutation", [
+    "missing", "worker-build", "api-provider", "schema", "capability-alias",
+    "registry", "invalid-digest",
+])
+def test_final_recovery_requires_each_original_candidate_readback(monkeypatch, mutation):
+    rollout, artifacts = evidence()
+    row = artifacts["recovery"]["scenarios"][10]
+    reads = row["candidate_readbacks"]
+    if mutation == "missing":
+        row.pop("candidate_readbacks")
+    elif mutation == "worker-build":
+        reads["worker"]["build_digest"] = "sha256:" + "9" * 64
+    elif mutation == "api-provider":
+        reads["api"]["provider_id"] = "gemma"
+    elif mutation == "schema":
+        reads["schema"]["migration_revision"] = "0070"
+    elif mutation == "capability-alias":
+        reads["worker"]["runtime_capabilities"]["coworker"] = 1
+    elif mutation == "registry":
+        reads["api"]["reviewed_skills_sha256"] = "9" * 64
+    else:
+        reads["worker"]["readback_sha256"] = "9" * 64
+    # Make the two editable receipt copies agree; frozen identity still rules.
+    artifacts["day9_first_run"]["day10_recovery"] = deepcopy(artifacts["recovery"])
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "twenty_operated_recovery_scenarios" in result["blockers"]
+    assert result["scorecard"]["recovery_passed"] is None
+    assert result["pilot_activated"] is False
+
+
+@pytest.mark.parametrize("variant", [
+    "missing", "stale-editor", "wrong-app", "unknown-field", "coworker-off",
+    "microsoft-unapproved", "wrong-origin", "wrong-path", "proxy-revision",
+    "proxy-environment", "proxy-flag", "proxy-provider", "proxy-registry",
+    "wrong-image", "missing-deployment", "wrong-release", "no-receipt",
+    "early-observation", "late-observation",
+])
+def test_editor_readback_is_required_and_bound_to_final_candidate(monkeypatch, variant):
+    rollout, artifacts = evidence()
+    final = artifacts["final_runtime_readbacks"]
+    editor = final["editor_readback"]
+    if variant == "missing":
+        del final["editor_readback"]
+    elif variant == "stale-editor":
+        editor["manifest"]["source_revision"] = "b" * 40
+    elif variant == "wrong-app":
+        editor["manifest"]["app"] = "other"
+    elif variant == "unknown-field":
+        editor["manifest"]["extra"] = True
+    elif variant == "coworker-off":
+        editor["manifest"]["coworker_enabled"] = False
+    elif variant == "microsoft-unapproved":
+        editor["manifest"]["microsoft_actions_enabled"] = True
+    elif variant == "wrong-origin":
+        editor["frontend_origin"] = "https://other.example.test"
+    elif variant == "wrong-path":
+        editor["backend_path"] = "/"
+    elif variant == "proxy-revision":
+        editor["proxy_runtime"]["source_revision"] = "b" * 40
+    elif variant == "proxy-environment":
+        editor["proxy_runtime"]["environment"] = "staging"
+    elif variant == "proxy-flag":
+        editor["proxy_runtime"]["capabilities"]["coworker"] = 1
+    elif variant == "proxy-provider":
+        editor["proxy_runtime"]["action_providers"] = ["microsoft"]
+    elif variant == "proxy-registry":
+        editor["proxy_runtime"]["reviewed_skills"] = {}
+    elif variant == "wrong-image":
+        editor["api_build_digest"] = "sha256:" + "3" * 64
+    elif variant == "missing-deployment":
+        editor["backend_deployment_reference"] = ""
+    elif variant == "wrong-release":
+        editor["release_id"] = "other"
+    elif variant == "no-receipt":
+        editor["evidence_ref"] = "not-a-digest"
+    elif variant == "early-observation":
+        editor["verified_at"] = STARTED
+    else:
+        editor["verified_at"] = (day10.timestamp(NOW) + timedelta(seconds=1)).isoformat()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "final_editor_matches_frozen_candidate" in result["blockers"]
+    assert result["scorecard"]["editor_readback_sha256"] is None
+    assert result["pilot_activated"] is False
+
+
+def test_editor_readback_digest_retained_for_current_pilot_decision(monkeypatch):
+    rollout, artifacts = evidence()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert result["scorecard"]["editor_readback_sha256"] == day10.canonical_sha256(
+        artifacts["final_runtime_readbacks"]["editor_readback"])
+    assert result["pilot_activated"] is False
 
 
 def test_not_a_production_activation_even_when_qualified(monkeypatch):
@@ -1844,8 +1955,9 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     frozen = {"corpus_sha256": "b" * 64, "source_set_sha256": "c" * 64,
               "time_limit_seconds": 60, "candidate_product_version": "synthetic",
               "release_id": RELEASE, "rollout_manifest_sha256": HASH}
+    competitor_start = (datetime.fromisoformat(STARTED) - timedelta(seconds=90)).isoformat()
     competitor = {"product": "synthetic", "product_version": "test", "model": "test",
-                  "run_started_at": STARTED, "source_set_sha256": "c" * 64,
+                  "run_started_at": competitor_start, "source_set_sha256": "c" * 64,
                   "time_limit_seconds": 60, "release_id": RELEASE,
                   "rollout_manifest_sha256": HASH, "manifest_sha256": first["manifest_sha256"]}
     key = b"m" * 32
@@ -1859,8 +1971,8 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     competitor_outputs = [
         {"case_id": case["case_id"], "output": {"answer": "competitor-" + case["case_id"]},
          "manifest_sha256": first["manifest_sha256"],
-         "attempt_status": "succeeded", "attempt_started_at": STARTED,
-         "attempt_finished_at": (datetime.fromisoformat(STARTED) + timedelta(seconds=60)).isoformat()}
+         "attempt_status": "succeeded", "attempt_started_at": competitor_start,
+         "attempt_finished_at": (datetime.fromisoformat(competitor_start) + timedelta(seconds=60)).isoformat()}
         for case in cases
     ]
     def output_digest(value):
@@ -1877,7 +1989,7 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
         competitor_outputs_sha256=competitor_file_sha256,
     )
     if "packet_prepared_at" in packet_receipt:
-        packet_receipt["packet_prepared_at"] = NOW
+        packet_receipt["packet_prepared_at"] = STARTED
     packet_sha256 = packet_receipt["packet_sha256"]
     packet_receipt_sha256 = hashlib.sha256((
         json.dumps(packet_receipt, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
@@ -1896,7 +2008,7 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
             for reviewer in ("D1", "D2"):
                 votes.append({"case_id": cid, "position": order, "reviewer_id": reviewer,
                               "preference": preference, "evidence_note": "Synthetic comparative rationale",
-                              "reviewed_at": datetime.now(timezone.utc).isoformat(),
+                              "reviewed_at": STOPPED,
                               "rubric": {side: {"scores": dict.fromkeys(RUBRIC, 2),
                                                 "source_supported": True} for side in ("A", "B")},
                               "packet_sha256": packet_sha256,
@@ -1983,7 +2095,7 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
         "packet_sha256": contested["packet_sha256"],
         "response_a_sha256": contested["response_a_sha256"],
         "response_b_sha256": contested["response_b_sha256"],
-        "adjudicated_at": datetime.now(timezone.utc).isoformat(),
+        "adjudicated_at": RESTORED,
     }
     first["comparison"] = compare(
         cases, frozen, competitor, contested_votes, [adjudication], blinding_key=key,
@@ -1995,6 +2107,19 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     )
     assert decision(monkeypatch, rollout, artifacts)["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     original_contested_comparison = deepcopy(first["comparison"])
+    # Both an original blinded vote and a contested-case resolution must
+    # exist when the immutable first-run report is generated.
+    late_review = deepcopy(original_comparison)
+    late_review["case_results"][0]["judgments"][0]["reviewed_at"] = NOW
+    late_adjudication = deepcopy(original_contested_comparison)
+    late_adjudication["case_results"][0]["adjudication"]["adjudicated_at"] = NOW
+    late_results = []
+    for late in (late_review, late_adjudication):
+        first["comparison"] = late
+        late_results.append(decision(monkeypatch, rollout, artifacts)["blockers"])
+    first["comparison"] = original_contested_comparison
+    assert all("day9_original_evidence_gate" in blockers for blockers in late_results), late_results
+
     early_adjudication = deepcopy(original_contested_comparison)
     early_adjudication["case_results"][0]["adjudication"]["adjudicated_at"] = max(
         vote["reviewed_at"] for vote in early_adjudication["case_results"][0]["judgments"]
@@ -2458,13 +2583,22 @@ def test_final_release_rejects_capacity_not_bound_to_exact_candidate(monkeypatch
     assert "measured_pre_pilot_capacity" in result["blockers"]
 
 
-@pytest.mark.parametrize("tampered", [False, True, "stale"])
+@pytest.mark.parametrize("tampered", [False, True, "stale", "original-changed", "original-missing", "original-metric-mismatch"])
 def test_day10_cli_recomputes_actual_capacity_snapshot(tmp_path, monkeypatch, capsys, tampered):
     from test_cohort_capacity_qualification import _pilot_cli_inputs
-    capacity, paths, compiled = _pilot_cli_inputs(tmp_path, monkeypatch)
+    capacity, paths, compiled = _pilot_cli_inputs(tmp_path, monkeypatch, raw=True)
     capacity.main()
     capsys.readouterr()
-    if tampered == "stale":
+    if tampered in ("original-changed", "original-metric-mismatch"):
+        source = json.loads(paths["live-measurements"].read_text())
+        if tampered == "original-changed":
+            source["tasks"][0]["task_sha256"] = "f" * 64
+        else:
+            source["tasks"][0]["provider_attempts"][0]["charged_tokens"] += 10000
+        paths["live-measurements"].write_text(json.dumps(source))
+    elif tampered == "original-missing":
+        paths["live-measurements"].unlink()
+    elif tampered == "stale":
         class LaterDatetime(datetime):
             @classmethod
             def now(cls, tz=None):
@@ -2477,6 +2611,9 @@ def test_day10_cli_recomputes_actual_capacity_snapshot(tmp_path, monkeypatch, ca
 
     def captured(rollout, rollout_hash, *, revision, artifacts):
         assert artifacts["pilot_capacity"]["decision"] == "ELIGIBLE_FOR_PILOT_CAPACITY_REVIEW"
+        for kind in ("simulated", "live"):
+            assert artifacts["pilot_capacity"]["artifact_sha256"][kind + "_measurements"] == hashlib.sha256(
+                paths[kind + "-measurements"].read_bytes()).hexdigest()
         return {"decision": "SOURCE_ONLY", "scorecard": {}}
 
     monkeypatch.setattr(day10, "decide", captured)
@@ -2487,6 +2624,8 @@ def test_day10_cli_recomputes_actual_capacity_snapshot(tmp_path, monkeypatch, ca
             "--capacity-binding", str(paths["pilot-binding"]),
             "--capacity-simulated-report", str(paths["simulated-report"]),
             "--capacity-live-report", str(paths["live-report"]),
+            "--capacity-simulated-measurements", str(paths["simulated-measurements"]),
+            "--capacity-live-measurements", str(paths["live-measurements"]),
             "--capacity-operator-status", str(paths["operator-status"])]
     assert day10.main(args) == 1
     value = json.loads(capsys.readouterr().out)
@@ -2494,6 +2633,36 @@ def test_day10_cli_recomputes_actual_capacity_snapshot(tmp_path, monkeypatch, ca
         assert "capacity" in value["blockers"][0].lower()
     else:
         assert value["scorecard"]["pilot_capacity_artifact_sha256"] == hashlib.sha256(compiled.read_bytes()).hexdigest()
+
+
+def test_day10_cli_rejects_legacy_capacity_without_raw_sources(tmp_path, monkeypatch, capsys):
+    from test_cohort_capacity_qualification import _pilot_cli_inputs
+    capacity, paths, compiled = _pilot_cli_inputs(tmp_path, monkeypatch)
+    capacity.main()
+    capsys.readouterr()
+
+    def captured(rollout, rollout_hash, *, revision, artifacts):
+        assert artifacts["pilot_capacity"] is None
+        return {"decision": "SOURCE_ONLY", "scorecard": {}}
+
+    monkeypatch.setattr(day10, "decide", captured)
+    args = ["--rollout", str(paths["rollout"]), "--source-revision", REV,
+            "--pilot-capacity", str(compiled), "--capacity-plan", str(paths["plan"]),
+            "--capacity-manifest", str(paths["pilot-manifest"]),
+            "--capacity-binding", str(paths["pilot-binding"]),
+            "--capacity-simulated-report", str(paths["simulated-report"]),
+            "--capacity-live-report", str(paths["live-report"]),
+            "--capacity-operator-status", str(paths["operator-status"])]
+    assert day10.main(args) == 1
+
+
+@pytest.mark.parametrize("field", ["simulated_measurements", "live_measurements"])
+def test_day10_rejects_capacity_without_original_measurement_bindings(monkeypatch, field):
+    rollout, artifacts = evidence()
+    del artifacts["pilot_capacity"]["artifact_sha256"][field]
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "measured_pre_pilot_capacity" in result["blockers"]
 
 
 def test_pilot_owner_signoffs_must_follow_capacity_review(monkeypatch):
@@ -2554,6 +2723,45 @@ def test_day10_native_release_controls_required(monkeypatch, variant):
     assert "strict_native_release_governance" in result["blockers"]
 
 
+@pytest.mark.parametrize("variant", ["same-url", "attempt-url", "case-alias", "outer-ci", "outer-ci-attempt"])
+def test_native_governance_rejects_one_ci_run_claimed_for_different_heads(monkeypatch, variant):
+    rollout, artifacts = evidence()
+    ci = artifacts["ci"]
+    controls = ci["native_governance"]["controls"]
+    first_url = controls[0]["workflow_run_url"]
+    assert controls[0]["head_sha"] != controls[1]["head_sha"]
+    if variant == "same-url":
+        controls[1]["workflow_run_url"] = first_url
+    elif variant == "attempt-url":
+        controls[1]["workflow_run_url"] = first_url + "/attempts/2/"
+    elif variant == "case-alias":
+        controls[1]["workflow_run_url"] = first_url.replace("rumman52/Shuddho", "RUMMAN52/shuddho")
+    elif variant == "outer-ci":
+        controls[0]["workflow_run_url"] = ci["workflow_run_url"]
+    else:
+        controls[0]["workflow_run_url"] = ci["workflow_run_url"] + "/attempts/3"
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "strict_native_release_governance" in result["blockers"]
+    assert result["pilot_activated"] is False
+
+
+def test_native_governance_keeps_consistent_run_identity_across_attempt_urls(monkeypatch):
+    rollout, artifacts = evidence()
+    ci = artifacts["ci"]
+    controls = ci["native_governance"]["controls"]
+    # Separate PR review states may share an exact commit and its check run.
+    # Retry URLs must not create a second identity for that same run/head.
+    controls[2].update(
+        head_sha=controls[0]["head_sha"], checks_head_sha=controls[0]["head_sha"],
+        workflow_run_url=controls[0]["workflow_run_url"] + "/attempts/2/",
+    )
+    ci["workflow_run_url"] += "/attempts/3"
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert result["pilot_activated"] is False
+
+
 def test_day10_qualified_native_evidence_digest_is_preserved(monkeypatch):
     rollout, artifacts = evidence()
     result = decision(monkeypatch, rollout, artifacts)
@@ -2563,7 +2771,7 @@ def test_day10_qualified_native_evidence_digest_is_preserved(monkeypatch):
     assert result["pilot_activated"] is False
 
 
-@pytest.mark.parametrize("variant", ["missing", "wrong-identity", "legacy", "unknown", "missing-interval"])
+@pytest.mark.parametrize("variant", ["missing", "wrong-identity", "legacy", "unknown", "missing-interval", "missing-ingress-digest", "missing-admitted-digest", "missing-admitted-policy"])
 def test_day10_requires_reviewed_candidate_sli_measurements(monkeypatch, variant):
     rollout, artifacts = evidence()
     if variant == "missing":
@@ -2577,6 +2785,12 @@ def test_day10_requires_reviewed_candidate_sli_measurements(monkeypatch, variant
             report["provenance"]["candidate_identity_status"] = "UNVERIFIED"
         elif variant == "unknown":
             report["admitted_run_completion"]["coverage_complete"] = False
+        elif variant == "missing-ingress-digest":
+            report["provenance"].pop("request_observations_sha256")
+        elif variant == "missing-admitted-digest":
+            report["provenance"].pop("admitted_observations_sha256")
+        elif variant == "missing-admitted-policy":
+            report["provenance"].pop("admitted_policy_sha256")
         else:
             report["scheduled_timeliness"]["missing_collection_intervals"] = 1
     result = decision(monkeypatch, rollout, artifacts)
@@ -2600,9 +2814,58 @@ def _synthetic_sli(first):
         "candidate_manifest_sha256": "5" * 64,
         "candidate_identity_status": "MATCHED_FROZEN_CANDIDATE",
         "candidate_identity_sha256": day10.canonical_sha256(first["candidate_identity"]),
+        "request_observations_sha256": "6" * 64,
+        "admitted_observations_sha256": "7" * 64,
+        "admitted_policy_sha256": "8" * 64,
     }
     report["input_sha256"] = "1" * 64
     return {"report": report, "verified_at": "2026-09-02T00:01:00Z"}
+
+
+@pytest.mark.parametrize("metric", ["writing_review", "coworker_read_admission",
+                                     "admitted_run_completion", "scheduled_timeliness"])
+def test_day10_sli_rejects_zero_eligible_denominator_even_when_counts_reconcile(monkeypatch, metric):
+    from test_core_agent_observability import _sli_fixture
+    from scripts.core_agent_observability import summarize_sli_evidence
+
+    rollout, artifacts = evidence()
+    evidence_sli = _synthetic_sli(artifacts["day9_first_run"])
+    counts = _sli_fixture()
+    counts.update(revision=REV, rollout_manifest_sha256=HASH, window_end="2026-09-02T00:00:00Z")
+    is_route = metric in counts["request_availability"]
+    row = counts["request_availability"][metric] if is_route else counts[metric]
+    row.update(eligible_good=0, eligible_bad=0, total_observed=sum(row["excluded"].values()))
+    report = summarize_sli_evidence(counts)
+    measured = report["request_availability"]["by_route"][metric] if is_route else report[metric]
+    assert measured["counts_reconciled"] is True and measured["coverage_complete"] is True
+    assert measured["eligible"] == 0 and measured["ratio"] is None
+    report.update(provenance=evidence_sli["report"]["provenance"], input_sha256="1" * 64)
+    artifacts["sli_evidence"] = {"report": report, "verified_at": evidence_sli["verified_at"]}
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "reviewed_candidate_sli_evidence" in result["blockers"]
+
+
+@pytest.mark.parametrize("mutation", ["missing-ratio", "wrong-ratio", "wrong-denominator",
+                                      "boolean-count", "negative-count"])
+def test_day10_sli_review_requires_consistent_measured_ratio(monkeypatch, mutation):
+    rollout, artifacts = evidence()
+    evidence_sli = _synthetic_sli(artifacts["day9_first_run"])
+    row = evidence_sli["report"]["admitted_run_completion"]
+    if mutation == "missing-ratio":
+        row["ratio"] = None
+    elif mutation == "wrong-ratio":
+        row["ratio"] = 1
+    elif mutation == "wrong-denominator":
+        row["eligible"] += 1
+    elif mutation == "boolean-count":
+        row["eligible_bad"] = True
+    elif mutation == "negative-count":
+        row["eligible_good"] = -1
+    artifacts["sli_evidence"] = evidence_sli
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "reviewed_candidate_sli_evidence" in result["blockers"]
 
 
 def test_day10_sli_keeps_short_window_target_unmeasured(monkeypatch):
@@ -2612,20 +2875,34 @@ def test_day10_sli_keeps_short_window_target_unmeasured(monkeypatch):
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     sli = result["scorecard"]["sli_observations"]
     assert sli["qualification"] == "REPORT_ONLY"
+    assert result["scorecard"]["sli_request_observations_sha256"] == sli["provenance"]["request_observations_sha256"]
+    assert result["scorecard"]["sli_admitted_observations_sha256"] == sli["provenance"]["admitted_observations_sha256"]
+    assert result["scorecard"]["sli_admitted_policy_sha256"] == sli["provenance"]["admitted_policy_sha256"]
     assert sli["full_request_window"] is False
     assert sli["request_availability"]["pooled"]["target_met"] is None
     assert sli["admitted_run_completion"]["eligible"] == 5
     assert sli["scheduled_timeliness"]["eligible"] == 2
 
 
-@pytest.mark.parametrize("variant", ["valid", "report-tampered", "raw-tampered", "missing-receipt"])
+@pytest.mark.parametrize("variant", ["valid", "report-tampered", "raw-tampered", "missing-receipt", "missing-ingress", "rewritten-ingress", "changed-ingress", "missing-admitted", "missing-policy", "rewritten-admitted", "rewritten-policy"])
 def test_day10_cli_reads_original_sli_files(tmp_path, monkeypatch, capsys, variant):
     from test_core_agent_observability import _bound_sli_inputs
     from scripts.core_agent_observability import main as export_sli
-    paths = _bound_sli_inputs(tmp_path, monkeypatch, with_candidate=True)
+    paths = _bound_sli_inputs(tmp_path, monkeypatch, with_candidate=True, with_ingress=True, with_admitted=True)
     assert export_sli() == 0
     capsys.readouterr()
-    if variant == "report-tampered":
+    if variant in ("rewritten-admitted", "rewritten-policy"):
+        source = paths["admitted-source" if variant == "rewritten-admitted" else "admitted-policy"]
+        source.write_text(json.dumps(json.loads(source.read_text()), indent=2))
+    elif variant == "rewritten-ingress":
+        source = paths["ingress-source"]
+        source.write_text(json.dumps(json.loads(source.read_text()), indent=2))
+    elif variant == "changed-ingress":
+        source = paths["ingress-source"]
+        rows = json.loads(source.read_text())
+        rows["expected"].pop()
+        source.write_text(json.dumps(rows))
+    elif variant == "report-tampered":
         report = json.loads(paths["report"].read_text())
         report["scheduled_timeliness"]["eligible_good"] += 1
         paths["report"].write_text(json.dumps(report))
@@ -2638,8 +2915,12 @@ def test_day10_cli_reads_original_sli_files(tmp_path, monkeypatch, capsys, varia
         return {"decision": "SOURCE_ONLY", "scorecard": {}}
     monkeypatch.setattr(day10, "decide", captured)
     args = ["--rollout", str(paths["rollout"]), "--source-revision", REV]
-    for key in ("input", "report", "definition", "source-receipt", "candidate-manifest"):
-        if variant == "missing-receipt" and key == "source-receipt":
+    for key in ("input", "report", "definition", "source-receipt", "candidate-manifest", "ingress-source",
+                "admitted-source", "admitted-policy"):
+        if (variant == "missing-receipt" and key == "source-receipt"
+                or variant == "missing-ingress" and key == "ingress-source"
+                or variant == "missing-admitted" and key == "admitted-source"
+                or variant == "missing-policy" and key == "admitted-policy"):
             continue
         args.extend(["--sli-" + key, str(paths[key])])
     assert day10.main(args) == 1
@@ -2648,6 +2929,42 @@ def test_day10_cli_reads_original_sli_files(tmp_path, monkeypatch, capsys, varia
         assert value["scorecard"]["sli_report_artifact_sha256"] == hashlib.sha256(paths["report"].read_bytes()).hexdigest()
     else:
         assert "SLI" in value["blockers"][0]
+
+
+def test_day10_legacy_sli_report_without_original_ingress_is_not_release_evidence(tmp_path, monkeypatch, capsys):
+    from test_core_agent_observability import _bound_sli_inputs
+    from scripts.core_agent_observability import main as export_sli
+    paths = _bound_sli_inputs(tmp_path, monkeypatch, with_candidate=True)
+    assert export_sli() == 0
+    capsys.readouterr()
+
+    def captured(rollout, rollout_hash, *, revision, artifacts):
+        pytest.fail("Aggregate-only SLI was passed to the final decision")
+
+    monkeypatch.setattr(day10, "decide", captured)
+    args = ["--rollout", str(paths["rollout"]), "--source-revision", REV]
+    for key in ("input", "report", "definition", "source-receipt", "candidate-manifest"):
+        args.extend(["--sli-" + key, str(paths[key])])
+    assert day10.main(args) == 1
+    assert "SLI" in json.loads(capsys.readouterr().out)["blockers"][0]
+
+
+def test_day10_ingress_only_report_cannot_establish_admitted_completion(tmp_path, monkeypatch, capsys):
+    from test_core_agent_observability import _bound_sli_inputs
+    from scripts.core_agent_observability import main as export_sli
+    paths = _bound_sli_inputs(tmp_path, monkeypatch, with_candidate=True, with_ingress=True)
+    assert export_sli() == 0
+    capsys.readouterr()
+
+    def captured(rollout, rollout_hash, *, revision, artifacts):
+        pytest.fail("SLI without original admissions reached the final decision")
+
+    monkeypatch.setattr(day10, "decide", captured)
+    args = ["--rollout", str(paths["rollout"]), "--source-revision", REV]
+    for key in ("input", "report", "definition", "source-receipt", "candidate-manifest", "ingress-source"):
+        args.extend(["--sli-" + key, str(paths[key])])
+    assert day10.main(args) == 1
+    assert "SLI" in json.loads(capsys.readouterr().out)["blockers"][0]
 
 
 def test_day10_owner_signoffs_must_follow_sli_review(monkeypatch):
@@ -2711,3 +3028,40 @@ def test_final_golden_execution_cutoff_compares_instants_across_timezones(monkey
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     assert result["pilot_activated"] is False
+
+
+@pytest.mark.parametrize("late_artifact,field", [
+    ("schema", "verified_at"), ("worker", "verified_at"),
+    ("model", "generated_at"), ("quality", "generated_at"),
+])
+@pytest.mark.parametrize("signer", ["founder_decision", "owner_c_decision"])
+def test_final_signoff_must_follow_runtime_and_live_suite_evidence(monkeypatch, late_artifact, field, signer):
+    rollout, artifacts = evidence()
+    earlier = (datetime.fromisoformat(NOW) - timedelta(seconds=1)).isoformat()
+    for key in ("ci", "golden", "final_runtime_readbacks", "schema", "worker", *day10.PROOFS):
+        artifacts[key]["verified_at"] = earlier
+    for key in ("model", "quality"):
+        artifacts[key]["generated_at"] = earlier
+    artifacts[late_artifact][field] = NOW
+    artifacts["approval"][signer]["verified_at"] = earlier
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "STAGING_ONLY"
+    assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]
+    assert result["pilot_authorization_claim"] is None
+    assert result["pilot_activated"] is False
+    artifacts["approval"][signer]["verified_at"] = NOW
+    assert decision(monkeypatch, rollout, artifacts)["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+
+
+@pytest.mark.parametrize("kind", ["model", "quality"])
+@pytest.mark.parametrize("stamp", [None, "bad-date", "2026-11-12T00:00:00", "2999-01-01T00:00:00Z"])
+def test_final_signoff_requires_valid_original_live_suite_generation_time(monkeypatch, kind, stamp):
+    rollout, artifacts = evidence()
+    if stamp is None:
+        artifacts[kind].pop("generated_at")
+    else:
+        artifacts[kind]["generated_at"] = stamp
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "STAGING_ONLY"
+    assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]
+    assert result["pilot_authorization_claim"] is None

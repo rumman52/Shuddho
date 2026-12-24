@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+from datetime import datetime
 
 from scripts import _live_evaluation_evidence as measured
 
@@ -12,14 +12,9 @@ class ModelEvidenceError(RuntimeError):
 
 def _parse_time(value: str, label: str) -> datetime:
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        raise ModelEvidenceError(
-            f"{label} must be an ISO-8601 timestamp."
-        ) from None
-    if parsed.tzinfo is None:
-        raise ModelEvidenceError(f"{label} must include a timezone.")
-    return parsed.astimezone(timezone.utc)
+        return measured.generation_timestamp(value, label)
+    except ValueError as error:
+        raise ModelEvidenceError(str(error)) from None
 
 
 def _sha256(value, label: str) -> str:
