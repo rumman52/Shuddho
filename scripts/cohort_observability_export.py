@@ -112,6 +112,28 @@ def render_openmetrics(result: dict) -> str:
         ):
             add(sample(f"shuddho_coworker_cohort_{prefix}_dispatch_{field}", help_text, values.get(field)))
 
+    scheduled = snapshot.get("scheduled_ledger", {})
+    for field, help_text in (
+        ("observed_rows", "Durable automation occurrence records due in the observation window; excludes unseen firings."),
+        ("time_triggered", "Observed occurrences bound to immutable time schedule revisions."),
+        ("non_time_triggered", "Observed occurrences of other recognized trigger kinds."),
+        ("unclassified", "Observed occurrences without verified schedule lineage."),
+        ("run_samples", "Time-triggered records with valid linked Agent admission timestamps."),
+        ("reminder_samples", "Time-triggered records with valid linked reminder enqueue timestamps."),
+        ("invalid_binding", "Time-triggered records with inconsistent or missing admission/notification binding."),
+        ("invalid_clock", "Time-triggered records with invalid admission chronology."),
+        ("skipped", "Observed time-triggered skipped records, not a qualified exclusion."),
+        ("blocked", "Observed time-triggered blocked records."),
+        ("buffered", "Observed time-triggered buffered records."),
+        ("accepting", "Observed time-triggered records still accepting."),
+        ("other_state", "Observed time-triggered records with an unclassified state."),
+        ("run_p50_ms", "Observed median due-to-Agent-admission delay in milliseconds."),
+        ("run_p95_ms", "Observed p95 due-to-Agent-admission delay in milliseconds."),
+        ("reminder_p50_ms", "Observed median due-to-reminder-enqueue delay, not delivery, in milliseconds."),
+        ("reminder_p95_ms", "Observed p95 due-to-reminder-enqueue delay, not delivery, in milliseconds."),
+    ):
+        add(sample(f"shuddho_coworker_cohort_scheduled_ledger_{field}", help_text, scheduled.get(field)))
+
     workers = snapshot.get("workers", {})
     for field, help_text in (
         ("active_rows", "Active worker inventory rows on the configured queue."),
