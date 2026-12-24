@@ -1636,14 +1636,110 @@ def _sli_request_target(summary: dict, *, full_window: bool) -> dict:
     }
 
 
+def _schedule_timestamp(raw: object) -> datetime:
+    if not isinstance(raw, str):
+        raise ValueError("Scheduled inventory timestamps must be timezone-aware")
+    parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError("Scheduled inventory timestamps must be timezone-aware")
+    return parsed.astimezone(timezone.utc)
+
+
+def reconcile_scheduled_inventory(inventory: dict, counts: dict, *, start: datetime, end: datetime) -> dict:
+    """Reconcile an independent expected occurrence list to observed durable outcomes.
+
+    A missing ledger row is never evidence that no occurrence was due. No
+    identifiers or source records are copied into this aggregate report.
+    """
+    kinds = {"run_admission": "admitted", "reminder_enqueue": "enqueued"}
+    exclusions = SLI_WORK_EXCLUSIONS["scheduled_timeliness"]
+    if (not isinstance(inventory, dict)
+            or set(inventory) != {"deadline_ms", "observed_through", "expected", "observed"}):
+        raise ValueError("Unexpected scheduled occurrence inventory schema")
+    deadlines = inventory["deadline_ms"]
+    if (not isinstance(deadlines, dict) or set(deadlines) != set(kinds)
+            or any(type(ms) is not int or ms < 1 for ms in deadlines.values())):
+        raise ValueError("Scheduled inventory requires reviewed positive deadlines")
+    through = _schedule_timestamp(inventory["observed_through"])
+    if not end <= through <= utcnow():
+        raise ValueError("Scheduled observations must cover the window and not be future-dated")
+    expected, observed = inventory["expected"], inventory["observed"]
+    if not isinstance(expected, list) or not isinstance(observed, list):
+        raise ValueError("Scheduled inventory expected and observed rows must be lists")
+    by_key = {}
+    for row in expected:
+        if (not isinstance(row, dict)
+                or set(row) != {"occurrence_sha256", "kind", "due_at", "exclusion", "exclusion_evidence_sha256"}
+                or not _day8_digest(row["occurrence_sha256"])
+                or row["occurrence_sha256"] in by_key
+                or not isinstance(row["kind"], str) or row["kind"] not in kinds):
+            raise ValueError("Invalid or duplicate expected occurrence")
+        due = _schedule_timestamp(row["due_at"])
+        if not start <= due < end:
+            raise ValueError("Expected occurrence must be inside the measured due window")
+        exclusion, evidence = row["exclusion"], row["exclusion_evidence_sha256"]
+        if (exclusion is None and evidence is not None
+                or exclusion is not None and (not isinstance(exclusion, str)
+                    or exclusion not in exclusions or not _day8_digest(evidence))):
+            raise ValueError("Scheduled exclusion requires reviewed original evidence")
+        by_key[row["occurrence_sha256"]] = (row, due)
+
+    seen = {}
+    for row in observed:
+        if (not isinstance(row, dict)
+                or set(row) != {"occurrence_sha256", "outcome", "observed_at"}
+                or not _day8_digest(row["occurrence_sha256"])
+                or row["occurrence_sha256"] not in by_key or row["occurrence_sha256"] in seen):
+            raise ValueError("Unknown or duplicate observed occurrence")
+        expect, due = by_key[row["occurrence_sha256"]]
+        outcome = row["outcome"]
+        stamp = _schedule_timestamp(row["observed_at"])
+        if (outcome not in (kinds[expect["kind"]], "failed", "unknown")
+                or not due <= stamp <= through):
+            raise ValueError("Scheduled observation kind or chronology is invalid")
+        if expect["exclusion"] == "approved_paused_occurrence":
+            raise ValueError("An observed paused occurrence cannot be excluded as an approved pause")
+        seen[row["occurrence_sha256"]] = (outcome, stamp)
+
+    classified = {"eligible_good": 0, "eligible_bad": 0, "unknown": 0}
+    excluded = dict.fromkeys(exclusions, 0)
+    missing = 0
+    for key, (row, due) in by_key.items():
+        if row["exclusion"] is not None:
+            excluded[row["exclusion"]] += 1
+            continue
+        deadline = due + timedelta(milliseconds=deadlines[row["kind"]])
+        event = seen.get(key)
+        if event is None:
+            missing += 1
+            bucket = "unknown" if counts["missing_collection_intervals"] or through < deadline else "eligible_bad"
+        elif event[0] == "unknown":
+            bucket = "unknown"
+        elif event[0] == "failed" or event[1] > deadline:
+            bucket = "eligible_bad"
+        else:
+            bucket = "eligible_good"
+        classified[bucket] += 1
+    if (any(counts[key] != total for key, total in classified.items())
+            or counts["total_observed"] != len(expected)
+            or any(counts["excluded"].get(key, 0) != total for key, total in excluded.items())):
+        raise ValueError("Scheduled counts differ from the independently expected occurrence inventory")
+    return {"status": "RECONCILED_EXPECTED_OCCURRENCES", "expected_occurrences": len(expected),
+            "observed_occurrences": len(observed), "missing_observations": missing,
+            "observed_through": through.isoformat(), "deadline_ms": dict(deadlines)}
+
+
 def summarize_sli_evidence(value: dict) -> dict:
     """Report separately classified, aggregate observations; never issue release clearance."""
     identity = ("revision", "rollout_manifest_sha256", "definition_sha256", "source_evidence_sha256")
     required = {*identity, "schema_version", "window_start", "window_end",
                 "enabled_route_classes", "request_availability", "admitted_run_completion",
                 "scheduled_timeliness"}
-    if (not isinstance(value, dict) or set(value) != required
-            or type(value["schema_version"]) is not int or value["schema_version"] != 1):
+    if (not isinstance(value, dict) or type(value.get("schema_version")) is not int
+            or value["schema_version"] not in (1, 2)):
+        raise ValueError("Unexpected SLI evidence schema")
+    with_inventory = value["schema_version"] == 2
+    if set(value) != required | ({"scheduled_inventory"} if with_inventory else set()):
         raise ValueError("Unexpected SLI evidence schema")
     revision = value["revision"]
     if (not isinstance(revision, str) or len(revision) != 40
@@ -1691,8 +1787,11 @@ def summarize_sli_evidence(value: dict) -> dict:
         k: _sli_count_summary(value[k], exclusions=allowed)
         for k, allowed in SLI_WORK_EXCLUSIONS.items()
     }
+    schedule = (reconcile_scheduled_inventory(value["scheduled_inventory"], value["scheduled_timeliness"],
+                                              start=start, end=end) if with_inventory else None)
     return {
-        "schema_version": 1, **{k: value[k] for k in identity},
+        "schema_version": value["schema_version"], **{k: value[k] for k in identity},
+        **({"scheduled_inventory": schedule} if schedule is not None else {}),
         "window_start": start.isoformat(), "window_end": end.isoformat(),
         "full_request_window": full_window, "qualification": "REPORT_ONLY",
         "request_availability": {
@@ -1744,6 +1843,8 @@ def bind_sli_provenance(
                 or any(type(flag) is not bool for flag in capabilities.values())
                 or capabilities != identity["runtime_capabilities"]):
             raise ValueError("SLI rollout capabilities differ from the frozen candidate")
+        if value.get("schema_version") != 2:
+            raise ValueError("Candidate-bound SLI evidence requires independent scheduled occurrence reconciliation")
         version = 2
         candidate_fields = {"candidate_manifest_sha256": candidate_manifest_sha256}
     for artifact in (definition, receipt):
@@ -1760,7 +1861,8 @@ def bind_sli_provenance(
         "rollback_owner_ref", "owner_c_review_ref",
     )
     base = {"schema_version", "release_id", "revision", "rollout_manifest_sha256", *candidate_fields}
-    if (set(definition) != base | {"approved_at", "route_deadlines_ms", *definition_refs}
+    scheduled_fields = {"scheduled_deadlines_ms"} if value.get("schema_version") == 2 else set()
+    if (set(definition) != base | {"approved_at", "route_deadlines_ms", *definition_refs, *scheduled_fields}
             or any(not isinstance(definition[k], str) or not definition[k].strip()
                    for k in definition_refs)):
         raise ValueError("SLI definition requires reviewed scope and operations ownership")
@@ -1768,6 +1870,12 @@ def bind_sli_provenance(
     if (not isinstance(deadlines, dict) or set(deadlines) != set(value["enabled_route_classes"])
             or any(type(ms) is not int or ms < 1 for ms in deadlines.values())):
         raise ValueError("SLI definition must cover exactly the reviewed route deadlines")
+    if scheduled_fields:
+        schedule_deadlines = definition["scheduled_deadlines_ms"]
+        if (not isinstance(schedule_deadlines, dict)
+                or any(type(ms) is not int for ms in schedule_deadlines.values())
+                or schedule_deadlines != value["scheduled_inventory"]["deadline_ms"]):
+            raise ValueError("Scheduled inventory deadlines differ from the reviewed definition")
     if (set(receipt) != base | {
             "definition_sha256", "window_start", "window_end", "aggregate_sha256",
             "source_ref", "verified_at", "independently_verified",
@@ -1792,6 +1900,8 @@ def bind_sli_provenance(
     if not (timestamp(definition["approved_at"]) <= timestamp(value["window_start"])
             < timestamp(value["window_end"]) <= timestamp(receipt["verified_at"]) <= utcnow()):
         raise ValueError("SLI definition must precede collection; review must follow the observation")
+    if scheduled_fields and timestamp(receipt["verified_at"]) < timestamp(value["scheduled_inventory"]["observed_through"]):
+        raise ValueError("SLI review must follow scheduled observation cutoff")
     # Do not copy private evidence references into the summary.
     return {
         "status": "MATCHED_REVIEWED_RECEIPTS",
@@ -1805,6 +1915,123 @@ def bind_sli_provenance(
            if version == 2 else {}),
     }
 
+
+
+def reconcile_request_observations(value: dict, definition: dict, *, definition_sha256: str) -> dict:
+    """Produce route counts from independently reviewed ingress/client observations.
+
+    The expected inventory must come from the approved observation boundary,
+    including attempts without an observed response. This offline reducer does
+    not authenticate that inventory, collect telemetry, or issue qualification.
+    """
+    required = {"schema_version", "release_id", "revision", "rollout_manifest_sha256",
+                "definition_sha256", "window_start", "window_end", "observed_through",
+                "coverage", "expected", "observed"}
+    if (not isinstance(value, dict) or set(value) != required
+            or type(value["schema_version"]) is not int or value["schema_version"] != 1
+            or not isinstance(definition, dict)
+            or not isinstance(value["release_id"], str) or not value["release_id"].strip()
+            or not isinstance(value["revision"], str) or len(value["revision"]) != 40
+            or not all(c in "0123456789abcdef" for c in value["revision"])
+            or not _day8_digest(value["rollout_manifest_sha256"])
+            or not _day8_digest(definition_sha256) or value["definition_sha256"] != definition_sha256
+            or any(definition.get(key) != value[key] for key in ("release_id", "revision", "rollout_manifest_sha256"))):
+        raise ValueError("Ingress observations must bind the exact reviewed release, rollout and definition")
+
+    def stamp(raw):
+        if not isinstance(raw, str):
+            raise ValueError("Ingress source timestamps must be timezone-aware")
+        result = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if result.tzinfo is None:
+            raise ValueError("Ingress source timestamps must be timezone-aware")
+        return result.astimezone(timezone.utc)
+
+    start, end, through = (stamp(value[key]) for key in ("window_start", "window_end", "observed_through"))
+    if not stamp(definition.get("approved_at")) <= start < end <= through <= utcnow():
+        raise ValueError("Ingress definition must precede the window and observations must cover its end")
+    deadlines = definition.get("route_deadlines_ms")
+    coverage = value["coverage"]
+    if (not isinstance(deadlines, dict) or not deadlines or not set(deadlines) <= SLI_ROUTE_CLASSES
+            or any(type(ms) is not int or ms < 1 for ms in deadlines.values())
+            or not isinstance(coverage, dict) or set(coverage) != set(deadlines)):
+        raise ValueError("Ingress coverage must match the reviewed route deadlines")
+    by_route = {}
+    missing = dict.fromkeys(deadlines, 0)
+    for route in sorted(deadlines):
+        row = coverage[route]
+        if (not isinstance(row, dict) or set(row) != {"missing_collection_intervals", "incidents"}
+                or any(type(n) is not int or n < 0 for n in row.values())):
+            raise ValueError("Ingress coverage requires nonnegative incident and collection-gap counts")
+        by_route[route] = {**row, "eligible_good": 0, "eligible_bad": 0, "unknown": 0,
+                           "excluded": {}, "total_observed": 0}
+    if not isinstance(value["expected"], list) or not isinstance(value["observed"], list):
+        raise ValueError("Ingress expected and observed records must be lists")
+
+    expected = {}
+    for row in value["expected"]:
+        if (not isinstance(row, dict)
+                or set(row) != {"request_sha256", "route_class", "started_at", "classification",
+                                "exclusion", "classification_evidence_sha256"}
+                or not _day8_digest(row["request_sha256"]) or row["request_sha256"] in expected
+                or not isinstance(row["route_class"], str) or row["route_class"] not in deadlines
+                or row["classification"] not in ("eligible", "excluded", "unknown")
+                or not _day8_digest(row["classification_evidence_sha256"])):
+            raise ValueError("Invalid or duplicate ingress attempt or classification evidence")
+        at = stamp(row["started_at"])
+        if not start <= at < end:
+            raise ValueError("Expected ingress attempt is outside the measured request window")
+        exclusion = row["exclusion"]
+        if (row["classification"] == "excluded" and
+                (not isinstance(exclusion, str) or exclusion not in SLI_REQUEST_EXCLUSIONS)
+                or row["classification"] != "excluded" and exclusion is not None):
+            raise ValueError("Ingress exclusion must match the reviewed exclusion policy")
+        expected[row["request_sha256"]] = (row, at)
+
+    seen = {}
+    for row in value["observed"]:
+        if (not isinstance(row, dict) or set(row) != {"request_sha256", "outcome", "observed_at", "evidence_sha256"}
+                or not _day8_digest(row["request_sha256"]) or row["request_sha256"] not in expected
+                or row["request_sha256"] in seen or not _day8_digest(row["evidence_sha256"])
+                or row["outcome"] not in ("contract_correct", "failed", "unknown")):
+            raise ValueError("Invalid, duplicate or unexpected ingress response evidence")
+        at = stamp(row["observed_at"])
+        if not expected[row["request_sha256"]][1] <= at <= through:
+            raise ValueError("Ingress response chronology is invalid")
+        seen[row["request_sha256"]] = (row["outcome"], at)
+
+    for key, (row, at) in expected.items():
+        route = row["route_class"]
+        counts = by_route[route]
+        counts["total_observed"] += 1
+        response = seen.get(key)
+        if response is None:
+            missing[route] += 1
+        if row["classification"] == "excluded":
+            reason = row["exclusion"]
+            counts["excluded"][reason] = counts["excluded"].get(reason, 0) + 1
+            continue
+        if row["classification"] == "unknown":
+            bucket = "unknown"
+        else:
+            deadline = at + timedelta(milliseconds=deadlines[route])
+            if response is None:
+                bucket = "unknown" if counts["missing_collection_intervals"] or through < deadline else "eligible_bad"
+            elif response[0] == "unknown":
+                bucket = "unknown"
+            elif response[0] == "failed" or response[1] > deadline:
+                bucket = "eligible_bad"
+            else:
+                bucket = "eligible_good"
+        counts[bucket] += 1
+    # Compatible with existing SLI count objects but do not copy private
+    # inventory keys or response evidence into the aggregate artifact.
+    return {
+        "schema_version": 1, "qualification": "REPORT_ONLY",
+        **{key: value[key] for key in ("release_id", "revision", "rollout_manifest_sha256", "definition_sha256")},
+        "window_start": start.isoformat(), "window_end": end.isoformat(), "observed_through": through.isoformat(),
+        "enabled_route_classes": sorted(deadlines), "route_deadlines_ms": dict(deadlines),
+        "request_availability": by_route, "missing_response_observations": missing,
+    }
 
 
 def main() -> int:
@@ -1821,7 +2048,33 @@ def main() -> int:
     parser.add_argument("--sli-definition", type=Path)
     parser.add_argument("--sli-source-receipt", type=Path)
     parser.add_argument("--sli-candidate-manifest", type=Path)
+    parser.add_argument("--sli-request-observations", type=Path)
+    parser.add_argument("--sli-request-counts", type=Path)
     args = parser.parse_args()
+    if args.sli_request_observations or args.sli_request_counts:
+        if (not args.sli_request_observations or not args.sli_request_counts or not args.sli_definition
+                or any((args.sli_input, args.sli_report, args.sli_rollout, args.sli_source_receipt,
+                        args.sli_candidate_manifest, args.day8_baseline, args.day8_candidate,
+                        args.day8_report, args.json_output, args.prom_output))):
+            parser.error("Ingress counts mode requires original observations, reviewed definition and count output only")
+        from scripts.ruke_pilot_eval import _read_evidence_bytes, strict_json_loads
+        try:
+            raw, _ = _read_evidence_bytes(args.sli_request_observations, max_bytes=2_000_000)
+            definition_raw, _ = _read_evidence_bytes(args.sli_definition, max_bytes=2_000_000)
+            report = reconcile_request_observations(
+                strict_json_loads(raw.decode("utf-8")), strict_json_loads(definition_raw.decode("utf-8")),
+                definition_sha256=hashlib.sha256(definition_raw).hexdigest(),
+            )
+            report["input_sha256"] = hashlib.sha256(raw).hexdigest()
+        except (ValueError, OSError, OverflowError):
+            parser.error("Invalid private ingress observations or reviewed definition")
+        try:
+            atomic_write(args.sli_request_counts, json.dumps(report, indent=2, sort_keys=True) + "\n",
+                         overwrite=False)
+        except FileExistsError:
+            parser.error("Ingress count output already exists; preserve original evidence")
+        print(json.dumps({"qualification": "REPORT_ONLY", "request_counts": str(args.sli_request_counts)}))
+        return 0
     provenance_paths = (args.sli_rollout, args.sli_definition, args.sli_source_receipt)
     if args.sli_input or args.sli_report or any(provenance_paths) or args.sli_candidate_manifest:
         if not args.sli_input or not args.sli_report or any((

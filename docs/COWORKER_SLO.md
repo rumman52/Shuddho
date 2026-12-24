@@ -124,6 +124,56 @@ classification correctness, source coverage, actual deadlines/latencies,
 incident review, release binding and operated evidence still require Owner C/D
 verification. No SLO claim or release authorization is generated.
 
+### Derive request counts from independent ingress/client observations
+
+An aggregate request count cannot itself detect missing or late responses.
+Use the existing observability command's report-only ingress-count mode with
+private original source observations and the exact reviewed SLI definition:
+
+```bash
+uv run --frozen --extra coworker python -m scripts.core_agent_observability \
+  --sli-request-observations /secure/qualification/ingress-observations.json \
+  --sli-definition /secure/qualification/reviewed-sli-definition.json \
+  --sli-request-counts /secure/qualification/request-counts.json
+```
+
+The bounded original JSON object has exactly `schema_version: 1`,
+`release_id`, `revision`, `rollout_manifest_sha256`, `definition_sha256`,
+timezone-aware `window_start`, `window_end`, `observed_through` (capture
+through end or later, never future), and three source collections:
+
+- `coverage`: exact route keys from the reviewed definition, each containing
+  original nonnegative integer `missing_collection_intervals` and `incidents`.
+  An uncertain boundary or missing intervals cannot be certified complete.
+- `expected`: one opaque unique `request_sha256` for every independently
+  inventoried ingress/client attempt in the approved window, with
+  `route_class`, `started_at`, `classification` (eligible, excluded or unknown),
+  `exclusion` (null except an allowed reviewed reason), and the original
+  `classification_evidence_sha256`. Each retry is a separate request;
+  do not use application successes alone as the inventory.
+- `observed`: zero or one independently evidenced response/outcome per key,
+  with `request_sha256`, `outcome` (contract_correct, failed, unknown),
+  `observed_at`, and `evidence_sha256`. Contract-correct means the complete
+  reviewed response contract was met, not merely HTTP 200 or 202. An accepted
+  admission must have durable admission confirmation, not inferred completion.
+
+The definition's raw SHA, release and rollout must match, its approval must
+precede the observed window, and its original per-route deadlines are used.
+A correct response at/before deadline is good, late or failed is bad. Missing
+response beyond deadline is bad with complete collection; missing response
+before deadline or during incomplete collection stays unknown. Unknown
+eligibility/outcome is not success or an exclusion. Duplicate or unexpected
+keys, invalid chronology, and unapproved exclusions are rejected.
+The result's `request_availability` value uses the existing aggregate count
+schema with exact route totals; it omits source identifiers and retains the
+input/definition digests. Use that aggregate as one input to the distinct SLI
+report together with independently derived admitted-completion and scheduled
+timeliness counts. No target or qualification is issued by this reducer.
+Independently verify the source's complete coverage, actual classification,
+receipts and privacy approval; do not activate telemetry or operate services
+from this command. Missing upstream attempt records cannot be discovered by
+a local reducer without the independent boundary inventory.
+
 ### Bind the reviewed definition and actual source receipt
 
 For a candidate-specific operational review, supply the three additional
@@ -204,3 +254,45 @@ SHA for comparison against the independently owned Day 10 release.
 This is structural matching only, not independent attestation of the runtime,
 not a measured 99.9% claim, and not pilot approval. If candidate identity changes
 during the window, preserve separate aggregates and obtain new reviewed evidence.
+
+
+### Reconcile expected scheduled occurrences (required for candidate-bound evidence)
+
+An existing scheduled-ledger diagnostic only describes recorded rows. It
+cannot detect an occurrence that never produced a ledger row. For the
+candidate-bound SLI report, use schema version 2 of the count object, retaining
+all existing fields and adding `scheduled_inventory` with exactly:
+
+- `deadline_ms`: positive integer map for `run_admission` and
+  `reminder_enqueue`, matching `scheduled_deadlines_ms` in the reviewed
+  definition. These are durable admission/enqueue deadlines, not reminder
+  delivery or work completion targets.
+- `observed_through`: a timezone-aware capture cutoff at or after the due
+  window end, no later than source verification. Capture through the last
+  eligible deadline when possible; unobserved right-censored occurrences stay
+  unknown.
+- `expected`: the independently derived, reviewed occurrence inventory
+  from the approved immutable automation revisions and pause history, one
+  opaque SHA-256 occurrence key per due event in the half-open UTC due window.
+  Each row has exactly `occurrence_sha256`, `kind`, `due_at`,
+  `exclusion` (null or documented exclusion reason) and
+  `exclusion_evidence_sha256` (null or actual reviewed receipt digest).
+- `observed`: independent source observations using the same opaque keys.
+  Each row has exactly `occurrence_sha256`, `outcome` (`admitted`
+  for run admission, `enqueued` for reminder enqueue, or `failed` /
+  `unknown`) and `observed_at`. No duplicate or unknown key is accepted.
+
+Missing eligible observations whose deadlines passed count bad when
+collection is complete; if collection gaps exist or the deadline is still
+right-censored they remain unknown. Late observations count bad. Exclude
+approved pauses only with a receipt and no observed firing. Declared
+`scheduled_timeliness` counts must exactly match the reconciliation;
+`total_observed` in this schema means total accounted expected occurrences
+(including verified misses and exclusions). Incident and missing interval
+counts remain independently reviewed, not inferred from occurrence counts.
+The source receipt hashes the entire input including the inventory and must
+postdate its observation cutoff. Its report retains counts and deadlines only,
+not individual keys. A legacy count-only input remains available for
+unverified/report-only analysis but cannot bind a frozen candidate. No
+scheduler or telemetry is operated by this validation; the independent
+reviewer must authenticate both inventories and absence/coverage claims.

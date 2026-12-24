@@ -47,6 +47,21 @@ It measures:
 - windowed `outcome_unknown` count and separate all-time count of currently unresolved `outcome_unknown` actions for the configured cohort, irrespective of their creation/completion dates;
 - total Coworker storage bytes held by cohort accounts.
 
+Terminal task/Research and Agent outcomes use their recorded update time in
+the half-open UTC interval [cutoff, snapshot time). Model outcome samples and
+latency use attempt creation time in that same interval. An event exactly at
+the snapshot time or later is not counted as a window outcome. This matches
+the existing terminal-action observation boundary; the separate all-time
+unresolved action counter remains unchanged.
+
+The existing provider token and reservation limits remain conservative: charges
+and reservations observed from cutoff onward (including writes at or after the
+snapshot time) continue to count towards the budget stop. The additive
+`post_window_tokens` and `post_window_reserved_attempts` counters identify
+that subset; subtract only for descriptive window reporting, never for the
+budget decision. Historical exports without the subset emit NaN rather than
+claiming zero. These are observed health diagnostics, not a complete SLI.
+
 ## Default first-cohort stop thresholds
 
 The checked-in template is deliberately conservative and is not a universal SLO.
@@ -64,6 +79,14 @@ Notable defaults:
 - absent/unverified all-time uncertainty count → STOP when actions are enabled; obtain fresh collection rather than inferring zero from a legacy report;
 - consequential-action failure/unknown rate >10% when actions are enabled → STOP;
 - configured backend cohort larger than the approved rollout manifest → STOP.
+
+The five failure-rate gates compare the original failed/unknown count divided
+by the eligible sample count against the reviewed decimal threshold exactly.
+Six-decimal snapshot rates are presentation values only. At the minimum sample
+count or above, inconsistent failure counts or reported rates produce STOP
+rather than certifying an unverified healthy window. An exact threshold match
+does not breach the strict greater-than limit; lower sample counts and disabled
+capabilities retain their existing behavior.
 
 Review these thresholds before every cohort expansion. Do not silently relax them in production.
 

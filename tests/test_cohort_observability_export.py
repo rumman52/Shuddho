@@ -341,3 +341,15 @@ def test_openmetrics_reports_all_time_unresolved_action_count_separately():
     assert "shuddho_coworker_cohort_actions_outcome_unknown 0" in text
     assert "shuddho_coworker_cohort_actions_unresolved_outcome_unknown 2" in text
     assert "shuddho_coworker_cohort_actions_unresolved_outcome_unknown NaN" in render_openmetrics(result())
+
+
+def test_post_window_budget_share_is_unknown_for_legacy_snapshot_and_not_discarded():
+    value = result()
+    text = render_openmetrics(value)
+    assert "shuddho_coworker_cohort_model_post_window_tokens NaN" in text
+    assert "shuddho_coworker_cohort_model_post_window_reserved_attempts NaN" in text
+    value["snapshot"]["provider"].update(post_window_tokens=123, post_window_reserved_attempts=2)
+    text = render_openmetrics(value)
+    assert "shuddho_coworker_cohort_model_post_window_tokens 123" in text
+    assert "shuddho_coworker_cohort_model_post_window_reserved_attempts 2" in text
+    assert "shuddho_coworker_cohort_model_window_tokens 50000" in text

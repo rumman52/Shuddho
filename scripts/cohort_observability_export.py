@@ -92,12 +92,14 @@ def render_openmetrics(result: dict) -> str:
     add(sample("shuddho_coworker_cohort_model_failed_or_unknown", "Failed or unknown-outcome model/provider attempts in the current observation window.", provider["failed_or_unknown"]))
     add(sample("shuddho_coworker_cohort_model_failure_ratio", "Model/provider failed-or-unknown ratio in the current observation window.", provider["failure_rate"]))
     add(sample("shuddho_coworker_cohort_model_p95_latency_ms", "Observed p95 model/provider latency in milliseconds.", provider["p95_latency_ms"]))
-    add(sample("shuddho_coworker_cohort_model_window_tokens", "Conservatively accounted model tokens in the current observation window, including in-flight reservations.", provider["window_tokens"]))
+    add(sample("shuddho_coworker_cohort_model_window_tokens", "Conservative token allocation from the window start, including in-flight reservations and post-window writes.", provider["window_tokens"]))
     add(sample("shuddho_coworker_provider_active_leases", "Active shared provider-capacity leases across Coworker workers.", provider.get("active_leases")))
     add(sample("shuddho_coworker_provider_reserved_lease_tokens", "Tokens reserved by active shared provider-capacity leases.", provider.get("reserved_lease_tokens")))
     add(sample("shuddho_coworker_provider_oldest_lease_age_seconds", "Age in seconds of the oldest active provider-capacity lease.", provider.get("oldest_lease_age_seconds")))
     add(sample("shuddho_coworker_provider_daily_allocated_tokens", "Conservatively allocated provider tokens for the current UTC day across all workspaces.", provider.get("daily_allocated_tokens")))
-    add(sample("shuddho_coworker_cohort_model_reserved_attempts", "In-flight reserved model attempts in the current observation window.", provider["reserved_attempts"]))
+    add(sample("shuddho_coworker_cohort_model_reserved_attempts", "In-flight reserved model attempts from the window start, including post-window writes.", provider["reserved_attempts"]))
+    add(sample("shuddho_coworker_cohort_model_post_window_tokens", "Subset of conservative model token allocation from attempts at or after the observation end.", provider.get("post_window_tokens")))
+    add(sample("shuddho_coworker_cohort_model_post_window_reserved_attempts", "Subset of reserved attempts at or after the observation end.", provider.get("post_window_reserved_attempts")))
 
     dispatch = snapshot.get("dispatch", {})
     for kind, prefix in (("tasks", "task"), ("agents", "agent")):
@@ -111,6 +113,24 @@ def render_openmetrics(result: dict) -> str:
             ("p95_ms", "Observed p95 admission-to-first-claim delay in milliseconds."),
         ):
             add(sample(f"shuddho_coworker_cohort_{prefix}_dispatch_{field}", help_text, values.get(field)))
+
+    completion = snapshot.get("admitted_completion_ledger", {})
+    for kind, prefix in (("tasks", "task"), ("agents", "agent")):
+        values = completion.get(kind, {})
+        for field, help_text in (
+            ("admissions", "Retained cohort outbox-backed admissions in the observation window."),
+            ("completed_on_time", "Admissions with matching completed event at or before the durable deadline."),
+            ("completed_late", "Admissions with matching completed event after the durable deadline."),
+            ("failed", "Admissions with a matching failed terminal event."),
+            ("cancelled", "Admissions with a matching cancelled terminal event."),
+            ("needs_input", "Admissions with a matching needs-input terminal event; not successful deliverables."),
+            ("blocked", "Admissions with a matching blocked terminal event."),
+            ("overdue_active", "Verified active admissions whose durable deadline is at or before observation time."),
+            ("right_censored", "Verified active admissions whose durable deadline has not elapsed."),
+            ("unverified", "Admissions with missing or mismatched state event evidence or unrecognized state."),
+            ("invalid_clock", "Admissions with invalid deadline or event chronology."),
+        ):
+            add(sample(f"shuddho_coworker_cohort_{prefix}_completion_ledger_{field}", help_text, values.get(field)))
 
     scheduled = snapshot.get("scheduled_ledger", {})
     for field, help_text in (
