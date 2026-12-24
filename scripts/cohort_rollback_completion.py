@@ -101,6 +101,8 @@ def require_switch_state(mode: str, rollout: dict) -> str:
 
 
 def cohort_counts(settings: Settings, mode: str) -> dict:
+    if mode not in ROLLBACK_MODES:
+        raise RollbackCompletionError("unsupported rollback mode")
     if not settings.cohort_enforced or not settings.cohort_account_ids:
         raise RollbackCompletionError(
             "Rollback verification requires backend cohort enforcement and configured cohort members."
@@ -213,6 +215,20 @@ def cohort_counts(settings: Settings, mode: str) -> dict:
         # Existing v2 runs remain supported after the flag is disabled. Completion
         # means there are no active Agent runs left that still depend on that path.
         required_zero.update({"active_agent_runs", "undelivered_agent_outbox"})
+    elif mode in {"runtime_v3", "agent_browser_read", "agent_sandbox_tool"}:
+        # These switches restrict Agent admission/dispatch or its tools. The
+        # existing cohort-wide counters are deliberately conservative: neither
+        # an active run nor its undelivered work may cross a rollback boundary.
+        required_zero.update({"active_agent_runs", "undelivered_agent_outbox"})
+        if mode in {"runtime_v3", "agent_browser_read"}:
+            required_zero.add("active_browser_sessions")
+        if mode in {"runtime_v3", "agent_sandbox_tool"}:
+            required_zero.add("active_sandbox_sessions")
+    elif mode == "personal_transactions":
+        # A transaction uses the same ExternalAction durability boundary as
+        # other approved provider actions. Until a narrower drain is proven,
+        # require the cohort provider-action ledger to drain as for actions.
+        required_zero.add("active_provider_actions")
 
     failures = {key: counts[key] for key in sorted(required_zero) if counts[key] != 0}
     if failures:

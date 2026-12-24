@@ -125,6 +125,111 @@ def test_cohort_counts_require_drain_and_delivered_outbox(tmp_path):
         container.repository.sessions.kw["bind"].dispose()
 
 
+@pytest.fixture
+def rollback_cohort(tmp_path):
+    from services.coworker.agent_schemas import AgentRunCreate
+
+    member = Principal(ISSUER, "rollback-mode-member", 0)
+    outsider = Principal(ISSUER, "rollback-mode-outsider", 0)
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'rollback-mode.sqlite3'}",
+        auth_issuer=ISSUER, environment="development", storage_backend="local",
+        local_storage_path=tmp_path / "objects", cohort_enforced=True,
+        cohort_account_ids=frozenset({member.account_id}), cohort_max_users=5,
+        agent_runtime_enabled=True,
+    )
+    upgrade(settings.database_url)
+    container = Container.create(settings)
+    try:
+        for principal in (member, outsider):
+            container.repository.ensure_account(principal)
+        yield settings, container, member, outsider, AgentRunCreate
+    finally:
+        container.repository.sessions.kw["bind"].dispose()
+
+
+@pytest.mark.parametrize("mode", ["runtime_v3", "agent_browser_read", "agent_sandbox_tool"])
+def test_agent_specific_rollback_modes_require_agent_work_and_outbox_drain(rollback_cohort, mode):
+    from services.coworker.models import AgentRun, AgentOutbox
+
+    settings, container, member, outsider, AgentRunCreate = rollback_cohort
+    run, _ = container.agent.create(member.account_id, AgentRunCreate(goal="Synthetic rollback run"), "member-run")
+    container.agent.create(outsider.account_id, AgentRunCreate(goal="Unrelated synthetic run"), "outsider-run")
+    with pytest.raises(rollback.RollbackCompletionError, match="active_agent_runs=1"):
+        rollback.cohort_counts(settings, mode)
+    with container.repository.sessions.begin() as db:
+        db.get(AgentRun, run["id"]).state = "cancelled"
+    with pytest.raises(rollback.RollbackCompletionError, match="undelivered_agent_outbox=1"):
+        rollback.cohort_counts(settings, mode)
+    with container.repository.sessions.begin() as db:
+        db.get(AgentOutbox, run["id"]).delivered = True
+    result = rollback.cohort_counts(settings, mode)
+    assert result["active_agent_runs"] == 0
+    assert result["undelivered_agent_outbox"] == 0
+
+
+@pytest.mark.parametrize("mode,kind", [
+    ("runtime_v3", "browser"), ("runtime_v3", "sandbox"),
+    ("agent_browser_read", "browser"), ("agent_sandbox_tool", "sandbox"),
+])
+def test_agent_rollback_requires_affected_sessions_to_drain(rollback_cohort, mode, kind):
+    from datetime import timedelta
+    from services.coworker.models import AgentRun, AgentOutbox, BrowserSession, SandboxSession
+
+    settings, container, member, _, AgentRunCreate = rollback_cohort
+    run, _ = container.agent.create(member.account_id, AgentRunCreate(goal="Synthetic rollback run"), "drained-run")
+    now = datetime.now(timezone.utc)
+    with container.repository.sessions.begin() as db:
+        agent = db.get(AgentRun, run["id"])
+        agent.state = "cancelled"
+        db.get(AgentOutbox, run["id"]).delivered = True
+        common = dict(id="synthetic-session", owner_id=member.account_id, workspace_id=agent.workspace_id,
+                      idempotency_key=f"agent:{run['id']}:1", fingerprint="synthetic", expires_at=now + timedelta(hours=1))
+        if kind == "browser":
+            db.add(BrowserSession(**common, purpose="research", start_url="https://example.test/",
+                                  start_origin="https://example.test", state="prepared"))
+        else:
+            db.add(SandboxSession(**common, purpose="code_task", runtime="python311", state="prepared"))
+    with pytest.raises(rollback.RollbackCompletionError, match=f"active_{kind}_sessions=1"):
+        rollback.cohort_counts(settings, mode)
+    with container.repository.sessions.begin() as db:
+        row = db.get(BrowserSession if kind == "browser" else SandboxSession, "synthetic-session")
+        row.state = "cancelled"
+    assert rollback.cohort_counts(settings, mode)[f"active_{kind}_sessions"] == 0
+
+
+def test_personal_transaction_rollback_requires_provider_actions_and_unknowns_to_clear(rollback_cohort):
+    from datetime import timedelta
+    from services.coworker.models import Connection, ExternalAction
+
+    settings, container, member, outsider, _ = rollback_cohort
+    now = datetime.now(timezone.utc)
+    with container.repository.sessions.begin() as db:
+        for index, principal in enumerate((member, outsider)):
+            db.add(Connection(id=f"rollback-conn-{index}", owner_id=principal.account_id, provider="google",
+                              capability="email", subject="synthetic", email="fixture@example.test",
+                              scopes=[], token_ciphertext="synthetic"))
+        db.flush()
+        for index, principal in enumerate((member, outsider)):
+            db.add(ExternalAction(id=f"synthetic-action-{index}", owner_id=principal.account_id,
+                                  connection_id=f"rollback-conn-{index}", idempotency_key="synthetic-roll-back",
+                                  fingerprint="synthetic", kind="negotiation_commitment_email", preview={},
+                                  preview_hash="synthetic", state="queued", expires_at=now + timedelta(hours=1)))
+    with pytest.raises(rollback.RollbackCompletionError, match="active_provider_actions=1"):
+        rollback.cohort_counts(settings, "personal_transactions")
+    with container.repository.sessions.begin() as db:
+        db.get(ExternalAction, "synthetic-action-0").state = "outcome_unknown"
+    with pytest.raises(rollback.RollbackCompletionError, match="outcome_unknown_actions=1"):
+        rollback.cohort_counts(settings, "personal_transactions")
+    with container.repository.sessions.begin() as db:
+        db.get(ExternalAction, "synthetic-action-0").state = "cancelled"
+    assert rollback.cohort_counts(settings, "personal_transactions")["active_provider_actions"] == 0
+
+
+def test_unknown_rollback_mode_fails_closed_before_database_access():
+    with pytest.raises(rollback.RollbackCompletionError, match="unsupported rollback mode"):
+        rollback.cohort_counts(SimpleNamespace(), "unknown")
+
 def test_build_evidence_binds_rollout_and_post_status(monkeypatch, tmp_path):
     rollout_path = tmp_path / "rollout.json"
     rollout_path.write_text(json.dumps(rollout()), encoding="utf-8")
