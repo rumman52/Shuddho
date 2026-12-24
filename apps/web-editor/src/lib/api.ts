@@ -190,13 +190,21 @@ export function deriveApiConfiguration(args: {
   const localStorageOverrideIgnored = Boolean(
     storedValue && !storedValueCanOverride && (isProd || configuredValue),
   );
+  // Route the legacy Rukh production URL through its same-origin proxy.
+  const useRukhLegacyProxy = Boolean(
+    isProd &&
+    browserHostname?.toLowerCase() === "rukhai.vercel.app" &&
+    configuredValue !== null &&
+    normalizeApiBaseUrl(configuredValue) === "https://shuddho-api.onrender.com",
+  );
+  
   const rawBaseUrl = storedValueCanOverride
     ? storedValue!
-    : (configuredValue ?? (isProd ? DEFAULT_PRODUCTION_API_BASE_URL : DEFAULT_LOCAL_API_BASE_URL));
+    : (useRukhLegacyProxy ? DEFAULT_PRODUCTION_API_BASE_URL : (configuredValue ?? (isProd ? DEFAULT_PRODUCTION_API_BASE_URL : DEFAULT_LOCAL_API_BASE_URL)));
   const source = storedValueCanOverride
     ? "override"
     : configuredValue
-      ? "environment"
+      ? (useRukhLegacyProxy ? "same_origin_proxy" : "environment")
       : isProd
         ? "same_origin_proxy"
         : "default_local";
