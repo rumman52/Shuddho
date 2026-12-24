@@ -175,6 +175,21 @@ checking, not an independent attestation of actual provider costs, runtime setti
 or human reviews. Missing, blocked, stale or mismatched evidence remains NO-GO;
 never substitute synthetic tests for actual operated inputs. Keep all receipts private.
 
+### Revalidate original per-case generation identity and time budget
+
+The Day 10 reader checks every original Day 9 case-run receipt against the
+preserved candidate's provider, model, prompt/tool registries, reviewed skills,
+context budget and the first-run manifest's exact time ceiling. A successful
+draft must finish within the inclusive UTC wall-clock limit using the same
+helper as the original evaluator; even a one-microsecond overrun invalidates
+its first-run claim. Missing or mismatching per-case fields also invalidate
+readiness. An authentic failed or timed-out attempt stays in the 40-case
+denominator even if cleanup finishes after the deadline, never as an accepted
+draft. Existing source and holdout equality, reviewer chronology, immutable
+report and final candidate identity requirements remain in place.
+Independently authenticate original inputs and receipts outside this offline
+validator; an edited artifact cannot establish real generation or approval.
+
 ### Required measured pre-pilot capacity
 
 Use the existing [pre-pilot capacity qualifier](CONTROLLED_COHORT_CAPACITY_QUALIFICATION.md)
