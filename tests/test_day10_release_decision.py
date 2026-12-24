@@ -119,6 +119,7 @@ def _synthetic_pilot_capacity(rollout, first):
         "capacity_plan": "1" * 64, "rollout_manifest": HASH,
         "simulated_report": "2" * 64, "live_report": "3" * 64,
         "operator_status": "4" * 64, "candidate_manifest": first["manifest_sha256"],
+        "simulated_measurements": "6" * 64, "live_measurements": "7" * 64,
     }
     binding = {
         "schema_version": 1, "release_id": RELEASE, "source_revision": REV,
@@ -2414,13 +2415,22 @@ def test_final_release_rejects_capacity_not_bound_to_exact_candidate(monkeypatch
     assert "measured_pre_pilot_capacity" in result["blockers"]
 
 
-@pytest.mark.parametrize("tampered", [False, True, "stale"])
+@pytest.mark.parametrize("tampered", [False, True, "stale", "original-changed", "original-missing", "original-metric-mismatch"])
 def test_day10_cli_recomputes_actual_capacity_snapshot(tmp_path, monkeypatch, capsys, tampered):
     from test_cohort_capacity_qualification import _pilot_cli_inputs
-    capacity, paths, compiled = _pilot_cli_inputs(tmp_path, monkeypatch)
+    capacity, paths, compiled = _pilot_cli_inputs(tmp_path, monkeypatch, raw=True)
     capacity.main()
     capsys.readouterr()
-    if tampered == "stale":
+    if tampered in ("original-changed", "original-metric-mismatch"):
+        source = json.loads(paths["live-measurements"].read_text())
+        if tampered == "original-changed":
+            source["tasks"][0]["task_sha256"] = "f" * 64
+        else:
+            source["tasks"][0]["provider_attempts"][0]["charged_tokens"] += 10000
+        paths["live-measurements"].write_text(json.dumps(source))
+    elif tampered == "original-missing":
+        paths["live-measurements"].unlink()
+    elif tampered == "stale":
         class LaterDatetime(datetime):
             @classmethod
             def now(cls, tz=None):
@@ -2433,6 +2443,9 @@ def test_day10_cli_recomputes_actual_capacity_snapshot(tmp_path, monkeypatch, ca
 
     def captured(rollout, rollout_hash, *, revision, artifacts):
         assert artifacts["pilot_capacity"]["decision"] == "ELIGIBLE_FOR_PILOT_CAPACITY_REVIEW"
+        for kind in ("simulated", "live"):
+            assert artifacts["pilot_capacity"]["artifact_sha256"][kind + "_measurements"] == hashlib.sha256(
+                paths[kind + "-measurements"].read_bytes()).hexdigest()
         return {"decision": "SOURCE_ONLY", "scorecard": {}}
 
     monkeypatch.setattr(day10, "decide", captured)
@@ -2443,6 +2456,8 @@ def test_day10_cli_recomputes_actual_capacity_snapshot(tmp_path, monkeypatch, ca
             "--capacity-binding", str(paths["pilot-binding"]),
             "--capacity-simulated-report", str(paths["simulated-report"]),
             "--capacity-live-report", str(paths["live-report"]),
+            "--capacity-simulated-measurements", str(paths["simulated-measurements"]),
+            "--capacity-live-measurements", str(paths["live-measurements"]),
             "--capacity-operator-status", str(paths["operator-status"])]
     assert day10.main(args) == 1
     value = json.loads(capsys.readouterr().out)
@@ -2450,6 +2465,36 @@ def test_day10_cli_recomputes_actual_capacity_snapshot(tmp_path, monkeypatch, ca
         assert "capacity" in value["blockers"][0].lower()
     else:
         assert value["scorecard"]["pilot_capacity_artifact_sha256"] == hashlib.sha256(compiled.read_bytes()).hexdigest()
+
+
+def test_day10_cli_rejects_legacy_capacity_without_raw_sources(tmp_path, monkeypatch, capsys):
+    from test_cohort_capacity_qualification import _pilot_cli_inputs
+    capacity, paths, compiled = _pilot_cli_inputs(tmp_path, monkeypatch)
+    capacity.main()
+    capsys.readouterr()
+
+    def captured(rollout, rollout_hash, *, revision, artifacts):
+        assert artifacts["pilot_capacity"] is None
+        return {"decision": "SOURCE_ONLY", "scorecard": {}}
+
+    monkeypatch.setattr(day10, "decide", captured)
+    args = ["--rollout", str(paths["rollout"]), "--source-revision", REV,
+            "--pilot-capacity", str(compiled), "--capacity-plan", str(paths["plan"]),
+            "--capacity-manifest", str(paths["pilot-manifest"]),
+            "--capacity-binding", str(paths["pilot-binding"]),
+            "--capacity-simulated-report", str(paths["simulated-report"]),
+            "--capacity-live-report", str(paths["live-report"]),
+            "--capacity-operator-status", str(paths["operator-status"])]
+    assert day10.main(args) == 1
+
+
+@pytest.mark.parametrize("field", ["simulated_measurements", "live_measurements"])
+def test_day10_rejects_capacity_without_original_measurement_bindings(monkeypatch, field):
+    rollout, artifacts = evidence()
+    del artifacts["pilot_capacity"]["artifact_sha256"][field]
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "measured_pre_pilot_capacity" in result["blockers"]
 
 
 def test_pilot_owner_signoffs_must_follow_capacity_review(monkeypatch):
