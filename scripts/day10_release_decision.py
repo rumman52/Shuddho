@@ -929,6 +929,71 @@ def final_runtime_matches_frozen_day9(
         return False
 
 
+def reviewed_editor_readback_ok(
+    first: object, final: object, api: object, rollout: dict,
+    release: str, revision: str, rollout_hash: str,
+) -> bool:
+    """Bind the final editor deployment and correlated proxy to the candidate.
+
+    The manifest and runtime projection are from existing read-only endpoints.
+    The separate deployment/image references are independently reviewed
+    metadata, not inferred from a public source revision or health response.
+    """
+    if not all(isinstance(row, dict) for row in (first, final, api)):
+        return False
+    editor = final.get("editor_readback")
+    fields = {
+        "release_id", "source_revision", "rollout_manifest_sha256", "status",
+        "verified_at", "evidence_ref", "schema_version", "frontend_origin",
+        "backend_path", "deployment_reference", "backend_deployment_reference",
+        "api_build_digest", "manifest", "proxy_runtime",
+    }
+    if (not proof_ok(editor, release, revision, rollout_hash)
+            or set(editor) != fields
+            or type(editor["schema_version"]) is not int or editor["schema_version"] != 1
+            or editor["frontend_origin"] != "https://rukhai.vercel.app"
+            or editor["backend_path"] != "/backend"
+            or not nonempty_text(editor["deployment_reference"])
+            or not nonempty_text(editor["backend_deployment_reference"])
+            or not editor["evidence_ref"].startswith("sha256:")
+            or not DIGEST.fullmatch(editor["evidence_ref"][7:])
+            or editor["evidence_ref"] == final.get("evidence_ref")
+            or not isinstance(editor["api_build_digest"], str)
+            or not BUILD_DIGEST.fullmatch(editor["api_build_digest"])
+            or editor["api_build_digest"] != api.get("build_digest")):
+        return False
+    original_at = timestamp(first.get("generated_at"))
+    observed_at = timestamp(editor["verified_at"])
+    final_at = timestamp(final.get("verified_at"))
+    if None in (original_at, observed_at, final_at) or not original_at < observed_at <= final_at:
+        return False
+    manifest = editor["manifest"]
+    capabilities = rollout.get("capabilities")
+    providers = rollout.get("action_providers", [])
+    if (not isinstance(manifest, dict) or set(manifest) != {
+            "schema_version", "app", "source_revision", "coworker_enabled", "microsoft_actions_enabled"}
+            or type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1
+            or manifest["app"] != "shuddho-web-editor"
+            or manifest["source_revision"] != revision
+            or not isinstance(capabilities, dict) or type(capabilities.get("coworker")) is not bool
+            or manifest["coworker_enabled"] is not capabilities["coworker"]
+            or not isinstance(providers, list)
+            or manifest["microsoft_actions_enabled"] is not ("microsoft" in providers)):
+        return False
+    # Compare the exact existing v2 runtime projection, not the external
+    # deployment image digest. Canonical JSON requires typed equality.
+    runtime_keys = (
+        "schema_version", "source_revision", "environment", "capabilities",
+        "canonical_only_capabilities", "reviewed_skills", "action_providers", "cohort",
+    )
+    try:
+        return canonical_sha256(editor["proxy_runtime"]) == canonical_sha256({
+            key: api[key] for key in runtime_keys
+        })
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def separate_pilot_authorization_ok(
     approval: object, rollback: object, ci: object, golden: object,
     release: str, revision: str, digest: str, cohort_limit: object, *,
@@ -1486,6 +1551,10 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         first_run, final_readbacks, api, worker, schema, model, artifacts.get("quality"),
         capabilities, release, revision, rollout_hash,
     ))
+    editor_qualified = reviewed_editor_readback_ok(
+        first_run, final_readbacks, api, rollout, release, revision, rollout_hash,
+    )
+    need("final_editor_matches_frozen_candidate", editor_qualified)
     need("preserved_day9_first_run", first_run_matches_holdout(
         first_run, artifacts.get("holdout"), release, revision, rollout_hash,
     ))
@@ -1554,6 +1623,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         "reviewed_skills_sha256": canonical_sha256(reviewed_skills) if skill_readback_ok else None,
         "scorecard": {
             "native_governance_sha256": canonical_sha256(ci["native_governance"]) if native_governance_qualified else None,
+            "editor_readback_sha256": canonical_sha256(final_readbacks["editor_readback"]) if editor_qualified else None,
             "sli_observations": sli["report"] if sli_qualified else None,
             "pre_pilot_capacity": ({
                 "decision": capacity["decision"], "generated_at": capacity["generated_at"],
