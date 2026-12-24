@@ -49,7 +49,7 @@ def _synthetic_canonical_suite(kind):
             row.update(skill_id=case["skill_id"], task_type=case["expected_task_type"],
                        facts_total=len(case["required_terms"]), facts_matched=len(case["required_terms"]))
         rows.append(row)
-    return {**proof(), "provider_model": "model-r", "mode": "live-runtime-v3" if kind == "model" else "live",
+    return {**proof(), "generated_at": NOW, "provider_model": "model-r", "mode": "live-runtime-v3" if kind == "model" else "live",
             "fixture_sha256": hashlib.sha256(raw).hexdigest(), "cases": len(rows),
             "evaluated_cases": len(rows), "results": rows}
 
@@ -893,12 +893,15 @@ def _bind_first_run_to_heldout_outcomes(artifacts):
         rollout_manifest_sha256=HASH,
         manifest_sha256=holdout["manifest_sha256"],
         candidate_outputs_sha256="e" * 64,
+        time_limit_seconds=60,
         case_run_receipts=[
             {
                 "case_id": case["id"], "release_id": RELEASE, "source_revision": REV,
                 "rollout_manifest_sha256": HASH,
                 "manifest_sha256": holdout["manifest_sha256"],
                 "reviewed_skills_sha256": day10.canonical_sha256(artifacts["api"]["reviewed_skills"]),
+                "provider_id": "deepseek", "model_id": "model-r", "prompt_registry_sha256": "3" * 64,
+                "tool_registry_sha256": "4" * 64, "context_budget_bytes": 12288, "time_limit_seconds": 60,
                 **{field: case[field] for field in day10.ATTEMPT_FIELDS},
             }
             for case in holdout["cases"]
@@ -1035,8 +1038,45 @@ def test_day10_rejects_missing_or_reused_first_attempt_receipts(monkeypatch, mut
     assert "preserved_day9_first_run" in result["blockers"]
 
 
+@pytest.mark.parametrize("field,value", [
+    ("provider_id", "gemma"), ("model_id", "other-model"),
+    ("prompt_registry_sha256", "f" * 64), ("tool_registry_sha256", "f" * 64),
+    ("context_budget_bytes", 1), ("time_limit_seconds", 61),
+    ("time_limit_seconds", True), ("time_limit_seconds", None),
+])
+def test_day10_each_original_attempt_must_match_frozen_runtime_and_budget(monkeypatch, field, value):
+    rollout, artifacts = evidence()
+    assert decision(monkeypatch, rollout, artifacts)["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    artifacts["day9_first_run"]["case_run_receipts"][0][field] = value
+    result = decision(monkeypatch, rollout, artifacts)
+    assert "preserved_day9_first_run" in result["blockers"]
+
+
+@pytest.mark.parametrize("limit", [None, True, 0, 3601])
+def test_day10_requires_original_frozen_time_limit(monkeypatch, limit):
+    rollout, artifacts = evidence()
+    artifacts["day9_first_run"]["time_limit_seconds"] = limit
+    assert "preserved_day9_first_run" in decision(monkeypatch, rollout, artifacts)["blockers"]
+
+
+@pytest.mark.parametrize("finish,qualifies", [
+    ("2026-11-12T00:02:00Z", True), ("2026-11-12T06:02:00+06:00", True),
+    ("2026-11-12T00:02:00.000001Z", False),
+])
+def test_day10_rechecks_successful_original_elapsed_duration(monkeypatch, finish, qualifies):
+    rollout, artifacts = evidence()
+    first = artifacts["day9_first_run"]
+    for row in (first["case_run_receipts"][0], first["scores"]["cases"][0], artifacts["holdout"]["cases"][0]):
+        row["attempt_finished_at"] = finish
+    first["day10_holdout"] = deepcopy(artifacts["holdout"])
+    assert day10.first_run_matches_holdout(first, artifacts["holdout"], RELEASE, REV, HASH) is qualifies
+    result = decision(monkeypatch, rollout, artifacts)
+    assert ("preserved_day9_first_run" not in result["blockers"]) is qualifies
+
+
 @pytest.mark.parametrize("status", ["failed", "timed_out"])
-def test_day10_preserves_a_rejected_first_attempt_in_denominator(monkeypatch, status):
+@pytest.mark.parametrize("finish", ["2026-11-12T00:02:00Z", "2026-11-12T00:02:01Z"])
+def test_day10_preserves_a_rejected_first_attempt_in_denominator(monkeypatch, status, finish):
     rollout, artifacts = evidence()
     holdout_case = artifacts["holdout"]["cases"][0]
     score_case = artifacts["day9_first_run"]["scores"]["cases"][0]
@@ -1045,13 +1085,14 @@ def test_day10_preserves_a_rejected_first_attempt_in_denominator(monkeypatch, st
         row.update(
             attempt_status=status, evidence_kind="failure_record", output_present=False,
             failure_code="provider_timeout", failure_trace_sha256="9" * 64,
+            attempt_finished_at=finish,
         )
     for row in (holdout_case, score_case):
         row["accepted"] = False
         row["deterministic_pass"] = False
     receipt.update(
         attempt_started_at="2026-11-12T00:01:00Z",
-        attempt_finished_at="2026-11-12T00:02:00Z",
+        attempt_finished_at=finish,
     )
     scores = artifacts["day9_first_run"]["scores"]
     scores["accepted"] = 39
@@ -2559,6 +2600,52 @@ def _synthetic_sli(first):
     return {"report": report, "verified_at": "2026-09-02T00:01:00Z"}
 
 
+@pytest.mark.parametrize("metric", ["writing_review", "coworker_read_admission",
+                                     "admitted_run_completion", "scheduled_timeliness"])
+def test_day10_sli_rejects_zero_eligible_denominator_even_when_counts_reconcile(monkeypatch, metric):
+    from test_core_agent_observability import _sli_fixture
+    from scripts.core_agent_observability import summarize_sli_evidence
+
+    rollout, artifacts = evidence()
+    evidence_sli = _synthetic_sli(artifacts["day9_first_run"])
+    counts = _sli_fixture()
+    counts.update(revision=REV, rollout_manifest_sha256=HASH, window_end="2026-09-02T00:00:00Z")
+    is_route = metric in counts["request_availability"]
+    row = counts["request_availability"][metric] if is_route else counts[metric]
+    row.update(eligible_good=0, eligible_bad=0, total_observed=sum(row["excluded"].values()))
+    report = summarize_sli_evidence(counts)
+    measured = report["request_availability"]["by_route"][metric] if is_route else report[metric]
+    assert measured["counts_reconciled"] is True and measured["coverage_complete"] is True
+    assert measured["eligible"] == 0 and measured["ratio"] is None
+    report.update(provenance=evidence_sli["report"]["provenance"], input_sha256="1" * 64)
+    artifacts["sli_evidence"] = {"report": report, "verified_at": evidence_sli["verified_at"]}
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "reviewed_candidate_sli_evidence" in result["blockers"]
+
+
+@pytest.mark.parametrize("mutation", ["missing-ratio", "wrong-ratio", "wrong-denominator",
+                                      "boolean-count", "negative-count"])
+def test_day10_sli_review_requires_consistent_measured_ratio(monkeypatch, mutation):
+    rollout, artifacts = evidence()
+    evidence_sli = _synthetic_sli(artifacts["day9_first_run"])
+    row = evidence_sli["report"]["admitted_run_completion"]
+    if mutation == "missing-ratio":
+        row["ratio"] = None
+    elif mutation == "wrong-ratio":
+        row["ratio"] = 1
+    elif mutation == "wrong-denominator":
+        row["eligible"] += 1
+    elif mutation == "boolean-count":
+        row["eligible_bad"] = True
+    elif mutation == "negative-count":
+        row["eligible_good"] = -1
+    artifacts["sli_evidence"] = evidence_sli
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "reviewed_candidate_sli_evidence" in result["blockers"]
+
+
 def test_day10_sli_keeps_short_window_target_unmeasured(monkeypatch):
     rollout, artifacts = evidence()
     artifacts["sli_evidence"] = _synthetic_sli(artifacts["day9_first_run"])
@@ -2665,3 +2752,40 @@ def test_final_golden_execution_cutoff_compares_instants_across_timezones(monkey
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     assert result["pilot_activated"] is False
+
+
+@pytest.mark.parametrize("late_artifact,field", [
+    ("schema", "verified_at"), ("worker", "verified_at"),
+    ("model", "generated_at"), ("quality", "generated_at"),
+])
+@pytest.mark.parametrize("signer", ["founder_decision", "owner_c_decision"])
+def test_final_signoff_must_follow_runtime_and_live_suite_evidence(monkeypatch, late_artifact, field, signer):
+    rollout, artifacts = evidence()
+    earlier = (datetime.fromisoformat(NOW) - timedelta(seconds=1)).isoformat()
+    for key in ("ci", "golden", "final_runtime_readbacks", "schema", "worker", *day10.PROOFS):
+        artifacts[key]["verified_at"] = earlier
+    for key in ("model", "quality"):
+        artifacts[key]["generated_at"] = earlier
+    artifacts[late_artifact][field] = NOW
+    artifacts["approval"][signer]["verified_at"] = earlier
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "STAGING_ONLY"
+    assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]
+    assert result["pilot_authorization_claim"] is None
+    assert result["pilot_activated"] is False
+    artifacts["approval"][signer]["verified_at"] = NOW
+    assert decision(monkeypatch, rollout, artifacts)["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+
+
+@pytest.mark.parametrize("kind", ["model", "quality"])
+@pytest.mark.parametrize("stamp", [None, "bad-date", "2026-11-12T00:00:00", "2999-01-01T00:00:00Z"])
+def test_final_signoff_requires_valid_original_live_suite_generation_time(monkeypatch, kind, stamp):
+    rollout, artifacts = evidence()
+    if stamp is None:
+        artifacts[kind].pop("generated_at")
+    else:
+        artifacts[kind]["generated_at"] = stamp
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "STAGING_ONLY"
+    assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]
+    assert result["pilot_authorization_claim"] is None
