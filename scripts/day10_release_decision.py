@@ -527,8 +527,8 @@ def separate_final_rerun_ok(
     return golden["run_id"] != batch_id and golden["run_id"] not in run_ids
 
 
-def _comparison_roles_ok(comparison: dict, holdout: dict) -> bool:
-    """Recheck comparator identities against the original D custody role claims."""
+def _comparison_roles_ok(comparison: dict, holdout: dict, report_at: datetime) -> bool:
+    """Recheck comparator identities and original report chronology."""
     custody = holdout.get("custody_receipt")
     if not isinstance(custody, dict):
         return False
@@ -549,12 +549,14 @@ def _comparison_roles_ok(comparison: dict, holdout: dict) -> bool:
             return False
         for vote in judgments:
             identity = reviewer_identity(vote.get("reviewer_id")) if isinstance(vote, dict) else None
-            if identity is None or identity in excluded:
+            reviewed_at = timestamp(vote.get("reviewed_at")) if isinstance(vote, dict) else None
+            if identity is None or identity in excluded or reviewed_at is None or reviewed_at > report_at:
                 return False
         adjudication = case.get("adjudication")
         if adjudication is not None:
             identity = reviewer_identity(adjudication.get("adjudicator_id")) if isinstance(adjudication, dict) else None
-            if identity is None or identity in excluded:
+            adjudicated_at = timestamp(adjudication.get("adjudicated_at")) if isinstance(adjudication, dict) else None
+            if identity is None or identity in excluded or adjudicated_at is None or adjudicated_at > report_at:
                 return False
     return True
 
@@ -604,7 +606,8 @@ def day9_original_evidence_gate_ok(first_run: object, holdout: object) -> bool:
         if not isinstance(case_receipts, list) or len(case_receipts) != 40:
             return False
         packet_prepared_at = timestamp(comparison.get("packet_prepared_at"))
-        if packet_prepared_at is None:
+        report_at = timestamp(first_run.get("generated_at"))
+        if packet_prepared_at is None or report_at is None or packet_prepared_at > report_at:
             return False
         for receipt_row in case_receipts:
             attempt_finished_at = timestamp(receipt_row.get("attempt_finished_at")) if isinstance(receipt_row, dict) else None
@@ -638,7 +641,7 @@ def day9_original_evidence_gate_ok(first_run: object, holdout: object) -> bool:
         and (
             not isinstance(comparison, dict)
             or comparison.get("complete") is not True
-            or _comparison_roles_ok(comparison, holdout)
+            or _comparison_roles_ok(comparison, holdout, report_at)
         )
     )
 
