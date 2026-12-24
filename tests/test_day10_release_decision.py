@@ -1764,7 +1764,9 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     ]
     competitor_outputs = [
         {"case_id": case["case_id"], "output": {"answer": "competitor-" + case["case_id"]},
-         "manifest_sha256": first["manifest_sha256"]}
+         "manifest_sha256": first["manifest_sha256"],
+         "attempt_status": "succeeded", "attempt_started_at": STARTED,
+         "attempt_finished_at": (datetime.fromisoformat(STARTED) + timedelta(seconds=60)).isoformat()}
         for case in cases
     ]
     def output_digest(value):
