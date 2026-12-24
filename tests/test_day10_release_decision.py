@@ -175,6 +175,30 @@ def _synthetic_native_governance():
     }
 
 
+def _synthetic_approval_evidence_digest(artifacts):
+    return day10.canonical_sha256({
+        "schema_version": 1, "release_id": RELEASE, "source_revision": REV,
+        "rollout_manifest_sha256": HASH,
+        "evidence": {key: value for key, value in artifacts.items() if key != "approval"},
+    })
+
+
+def _bind_synthetic_approval_evidence(artifacts):
+    # Test-only stand-in for independently signed receipts. Other gate tests
+    # may adjust synthetic evidence without also testing outdated approval.
+    approval = artifacts.get("approval")
+    if not isinstance(approval, dict):
+        return
+    try:
+        digest = _synthetic_approval_evidence_digest(artifacts)
+    except (TypeError, ValueError, OverflowError):
+        return
+    approval["qualification_evidence_sha256"] = digest
+    for role in ("founder_decision", "owner_c_decision"):
+        if isinstance(approval.get(role), dict):
+            approval[role]["qualification_evidence_sha256"] = digest
+
+
 def evidence(schema_revision="0073_worker_runtime_identity"):
     # A schema-v2 release must enumerate every runtime capability (including false).
     capabilities = {key: key in {"coworker", "agent_runtime"}
@@ -431,14 +455,66 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
         if schema_revision == day10.EXPECTED_SCHEMA_REVISION else None
     )
     artifacts["sli_evidence"] = _synthetic_sli(first)
+    _bind_synthetic_approval_evidence(artifacts)
     return rollout, artifacts
 
 
-def decision(monkeypatch, rollout=None, artifacts=None):
+def decision(monkeypatch, rollout=None, artifacts=None, *, bind_synthetic_approval=True):
     if rollout is None or artifacts is None:
         rollout, artifacts = evidence()
+    if bind_synthetic_approval:
+        _bind_synthetic_approval_evidence(artifacts)
     monkeypatch.setattr(day10, "evaluate_release", lambda *a, **k: {"decision": "GO_CONTROLLED_COHORT"})
     return day10.decide(rollout, HASH, revision=REV, artifacts=artifacts)
+
+
+@pytest.mark.parametrize("mutation", [
+    "missing-envelope", "missing-founder", "wrong-owner", "different-golden", "different-capacity",
+    "different-sli", "different-live-quality",
+])
+def test_final_approval_is_bound_to_exact_qualification_evidence(monkeypatch, mutation):
+    rollout, artifacts = evidence()
+    approval = artifacts["approval"]
+    if mutation == "missing-envelope":
+        approval.pop("qualification_evidence_sha256")
+    elif mutation == "missing-founder":
+        approval["founder_decision"].pop("qualification_evidence_sha256")
+    elif mutation == "wrong-owner":
+        approval["owner_c_decision"]["qualification_evidence_sha256"] = "0" * 64
+    elif mutation == "different-golden":
+        artifacts["golden"]["evidence_ref"] = "synthetic:replacement-golden"
+    elif mutation == "different-capacity":
+        artifacts["pilot_capacity"]["artifact_sha256"]["simulated_report"] = "e" * 64
+    elif mutation == "different-sli":
+        artifacts["sli_evidence"]["report"]["input_sha256"] = "e" * 64
+    else:
+        artifacts["quality"]["evidence_ref"] = "synthetic:replacement-quality"
+    result = decision(monkeypatch, rollout, artifacts, bind_synthetic_approval=False)
+    assert result["decision"] == "STAGING_ONLY"
+    assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]
+
+
+def test_qualification_evidence_fingerprint_can_be_reviewed_before_signing(monkeypatch):
+    rollout, artifacts = evidence()
+    approval = artifacts.pop("approval")
+    before = decision(monkeypatch, rollout, artifacts, bind_synthetic_approval=False)
+    assert before["decision"] == "STAGING_ONLY"
+    digest = before["scorecard"]["qualification_evidence_sha256"]
+    assert digest == _synthetic_approval_evidence_digest(artifacts)
+    artifacts["approval"] = approval
+    after = decision(monkeypatch, rollout, artifacts, bind_synthetic_approval=False)
+    assert after["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert after["scorecard"]["qualification_evidence_sha256"] == digest
+
+
+def test_qualification_evidence_fingerprint_is_order_independent_and_rejects_invalid_values(monkeypatch):
+    rollout, artifacts = evidence()
+    reordered = dict(reversed(list(artifacts.items())))
+    result = decision(monkeypatch, rollout, reordered, bind_synthetic_approval=False)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert result["scorecard"]["qualification_evidence_sha256"] == artifacts["approval"]["qualification_evidence_sha256"]
+    artifacts["invalid_evidence"] = {"numeric": float("nan")}
+    assert day10.qualification_evidence_sha256(artifacts, RELEASE, REV, HASH) is None
 
 
 def test_not_a_production_activation_even_when_qualified(monkeypatch):
