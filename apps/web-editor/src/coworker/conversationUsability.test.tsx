@@ -1252,3 +1252,34 @@ test("history renders before a slow activity refresh finishes", async () => {
     }
   }, data);
 });
+
+
+test("post-send history renders before a slow activity reload finishes", async () => {
+  const { data, items } = handoffFixture();
+  const append = data.client.appendConversationMessage;
+  let slow = false;
+  let pending = false;
+  let finishActivity: () => void = () => {};
+  data.client.appendConversationMessage = async (id, value, key) => {
+    const saved = await append(id, value, key);
+    items.push({ ...items[0], id: "late-slow", sequence: 4, text: "Recovered before activity" });
+    slow = true;
+    return saved;
+  };
+  data.client.conversationActivityHistory = async () => {
+    if (!slow) return { items: [] };
+    pending = true;
+    return await new Promise(resolve => { finishActivity = () => resolve({ items: [] }); });
+  };
+  Object.assign(data.client, { replyToConversationMessage: async () => { throw new Error("Lost stream"); } });
+  await mount(async tree => {
+    try {
+      await act(async () => tree.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: "Hello" } }));
+      await act(async () => { void tree.root.findByProps({ "aria-label": "Message composer" }).props.onSubmit({ preventDefault() {} }); });
+      assert.equal(pending, true);
+      assert.match(JSON.stringify(tree.toJSON()), /Recovered before activity/);
+    } finally {
+      await act(async () => { finishActivity(); });
+    }
+  }, data);
+});
