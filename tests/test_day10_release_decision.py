@@ -2738,6 +2738,60 @@ def test_day10_requires_original_consistent_day8_freeze(monkeypatch, change):
     assert "day8_measured_profile_frozen_for_candidate" in result["blockers"]
 
 
+
+@pytest.mark.parametrize("changed", ["development", "holdout"])
+def test_day10_rejects_changed_frozen_execution_time_budget(monkeypatch, changed):
+    from scripts.core_agent_observability import compare_day8_development
+    from scripts.pilot_workflow_eval import load_suite
+
+    rollout, artifacts = evidence()
+    measurement = artifacts["day8_development"]
+    first = artifacts["day9_first_run"]
+    assert day10.day8_measured_freeze_ok(measurement, first, RELEASE, REV, HASH)
+    if changed == "development":
+        # Recompute the valid selected profile and freeze digest under a
+        # different matched ceiling. Neither arm breaks its own budget.
+        for report in (measurement["baseline"], measurement["candidate"]):
+            report["configuration"]["time_limit_seconds"] = 120
+        comparison = compare_day8_development(measurement["baseline"], measurement["candidate"],
+                                             load_suite(development_only=True))
+        assert comparison["status"] == "FROZEN_FOR_DAY9"
+        measurement["freeze_sha256"] = comparison["freeze"]["freeze_sha256"]
+    else:
+        # The original holdout and all case receipts independently agree,
+        # but the evaluated execution budget differs from the measured one.
+        first["time_limit_seconds"] = 120
+        for receipt in first["case_run_receipts"]:
+            receipt["time_limit_seconds"] = 120
+    assert day10.first_run_matches_holdout(first, artifacts["holdout"], RELEASE, REV, HASH)
+    assert not day10.day8_measured_freeze_ok(measurement, first, RELEASE, REV, HASH)
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day8_measured_profile_frozen_for_candidate" in result["blockers"]
+    assert result["pilot_activated"] is False
+
+
+
+def test_day10_accepts_remeasured_matching_nondefault_time_budget(monkeypatch):
+    from scripts.core_agent_observability import compare_day8_development
+    from scripts.pilot_workflow_eval import load_suite
+
+    rollout, artifacts = evidence()
+    measurement = artifacts["day8_development"]
+    first = artifacts["day9_first_run"]
+    for report in (measurement["baseline"], measurement["candidate"]):
+        report["configuration"]["time_limit_seconds"] = 120
+    comparison = compare_day8_development(measurement["baseline"], measurement["candidate"],
+                                         load_suite(development_only=True))
+    assert comparison["status"] == "FROZEN_FOR_DAY9"
+    measurement["freeze_sha256"] = comparison["freeze"]["freeze_sha256"]
+    first["time_limit_seconds"] = 120
+    for receipt in first["case_run_receipts"]:
+        receipt["time_limit_seconds"] = 120
+    assert day10.day8_measured_freeze_ok(measurement, first, RELEASE, REV, HASH)
+    assert decision(monkeypatch, rollout, artifacts)["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+
+
 def test_day10_cli_records_raw_day8_artifact_digest(tmp_path, monkeypatch, capsys):
     rollout_path = tmp_path / "rollout.json"
     rollout_path.write_text('{"release_id":"synthetic"}', encoding="utf-8")
