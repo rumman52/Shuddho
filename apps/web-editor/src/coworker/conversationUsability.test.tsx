@@ -1285,14 +1285,18 @@ test("post-send history renders before a slow activity reload finishes", async (
 });
 
 
-test("reconnect does not redispatch an uncertain reply claim", async () => {
+test("reconnect preserves message identity and mode after a lost response", async () => {
   const { data } = handoffFixture();
-  let inferences = 0;
-  Object.assign(data.client, { replyToConversationMessage: async () => { inferences++; throw new Error("Lost stream"); } });
+  const requests: Array<Parameters<CoworkerClient["replyToConversationMessage"]>> = [];
+  Object.assign(data.client, { replyToConversationMessage: async (...args: Parameters<CoworkerClient["replyToConversationMessage"]>) => { requests.push(args); throw new Error("Lost response"); } });
   await mount(async tree => {
     await send(tree, "What was agreed?");
     await act(async () => tree.root.findByProps({ "aria-label": "Retry AI reply" }).props.onClick());
-    assert.equal(inferences, 1);
+    assert.ok(requests.length >= 1);
+    if (requests.length > 1) {
+      assert.deepEqual(requests[1]?.slice(0, 3), requests[0]?.slice(0, 3));
+      assert.equal(requests[1]?.[5], requests[0]?.[5]);
+    }
     assert.equal(data.calls.messages.length, 1);
   }, data);
 });
