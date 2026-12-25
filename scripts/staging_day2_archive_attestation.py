@@ -26,6 +26,12 @@ _ACCESS_KEYS = (
     "anon_default_table_privileges", "authenticated_default_table_privileges",
 )
 _HISTORICAL_CODE_HEAD = "0073_worker_runtime_identity"
+# Retain explicitly reviewed backup producers when the application head advances.
+# Only the earliest 0073 receipts may omit pending_migrations (checked below).
+_REVIEWED_HISTORICAL_CODE_HEADS = frozenset({
+    _HISTORICAL_CODE_HEAD,
+    "0074_chat_access_and_capacity",
+})
 
 
 class ArchiveAttestationFailure(RuntimeError):
@@ -177,9 +183,9 @@ def _inventory(value: object) -> dict:
 def _schema_alignment(value: object, source_revision: str) -> dict:
     """Verify a receipt at its recorded code head without rewriting old evidence.
 
-    Original 0070 archives were reviewed against 0073. New backups record the
-    checked-out head. Neither receipt alone qualifies a current release; that
-    requires the separate exact API/worker/source-schema checks.
+    Original 0070 archives may retain the reviewed 0073 or main 0074 producer.
+    New backups record the checked-out head. Neither receipt alone qualifies a
+    current release; that requires separate exact API/worker/source-schema checks.
     """
     alignment = _object(value, "PostgreSQL schema alignment")
     try:
@@ -188,7 +194,7 @@ def _schema_alignment(value: object, source_revision: str) -> dict:
         raise ArchiveAttestationFailure("PostgreSQL migration graph is unavailable or invalid.") from None
     code_head = alignment.get("code_head")
     if (not isinstance(code_head, str)
-            or code_head not in {_HISTORICAL_CODE_HEAD, current_head}
+            or code_head not in _REVIEWED_HISTORICAL_CODE_HEADS | {current_head}
             or code_head not in graph or source_revision not in graph):
         raise ArchiveAttestationFailure("PostgreSQL backup has an unreviewed migration code head or source revision.")
 

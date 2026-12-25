@@ -97,13 +97,79 @@ def test_fresh_preseed_receipt_accepts_current_code_and_preserves_original_0070(
     assert json.loads(paths[0].read_text()) == receipt
 
 
+def _receipt_at_0074(paths):
+    """Existing synthetic baseline with the prior main backup producer's alignment."""
+    receipt = json.loads(paths[0].read_text())
+    receipt["schema_alignment"].update({
+        "code_head": "0074_chat_access_and_capacity",
+        "pending_migrations": [
+            "0071", "0071_project_scoped_goals", "0072_merge_0071_heads",
+            "0073_worker_runtime_identity", "0074_chat_access_and_capacity",
+        ],
+    })
+    paths[0].write_text(json.dumps(receipt))
+    return receipt
+
+
+def test_preseed_accepts_reviewed_0074_backup_without_rewriting_original_evidence(tmp_path):
+    paths, source, fingerprints = fixture(tmp_path)
+    receipt = _receipt_at_0074(paths)
+    original_receipt = paths[0].read_bytes()
+    original_dump = paths[1].read_bytes()
+
+    summary, inventory = baseline.attest_preseed_baseline(*paths)
+    baseline.require_unchanged_source(summary, inventory, fingerprints, source, [])
+
+    assert summary["status"] == "preseed_verified"
+    assert summary["source_schema_revision"] == "0070"
+    assert inventory == source
+    assert receipt["schema_alignment"]["release_qualified"] is False
+    assert paths[0].read_bytes() == original_receipt
+    assert paths[1].read_bytes() == original_dump
+
+
+@pytest.mark.parametrize("mutation", [
+    "missing_pending", "null_pending", "omitted_merge_parent", "later_revision", "reordered_pending",
+    "unreviewed_head", "release_claim", "current_claim", "different_source",
+])
+def test_preseed_0074_backup_requires_complete_original_graph_evidence(tmp_path, mutation):
+    paths, _source, _fingerprints = fixture(tmp_path)
+    receipt = _receipt_at_0074(paths)
+    alignment = receipt["schema_alignment"]
+    if mutation == "missing_pending":
+        del alignment["pending_migrations"]
+    elif mutation == "null_pending":
+        alignment["pending_migrations"] = None
+    elif mutation == "omitted_merge_parent":
+        alignment["pending_migrations"].remove("0071_project_scoped_goals")
+    elif mutation == "later_revision":
+        alignment["pending_migrations"].append("0075_document_lifecycle")
+    elif mutation == "reordered_pending":
+        alignment["pending_migrations"].reverse()
+    elif mutation == "unreviewed_head":
+        alignment["code_head"] = "0072_merge_0071_heads"
+    elif mutation == "release_claim":
+        alignment["release_qualified"] = True
+    elif mutation == "current_claim":
+        alignment.update(status="current", source_is_current=True)
+    else:
+        alignment["source_revision"] = "0073_worker_runtime_identity"
+    paths[0].write_text(json.dumps(receipt))
+
+    with pytest.raises(baseline.PreseedBaselineFailure):
+        baseline.attest_preseed_baseline(*paths)
+
+
+@pytest.mark.parametrize("producer", ["0073", "0074"])
 @pytest.mark.parametrize("corruption", [
     "postgres_archive", "postgres_fingerprint", "postgres_schema",
     "schema_revision", "missing_table", "postgres_status", "migration_head",
     "nonempty_object_archive", "symlinked_postgres_receipt",
 ])
-def test_preseed_rejects_incomplete_forged_or_nonempty_original(tmp_path, corruption):
+def test_preseed_rejects_incomplete_forged_or_nonempty_original(tmp_path, corruption, producer):
     paths, source, fingerprints = fixture(tmp_path)
+    if producer == "0074":
+        _receipt_at_0074(paths)
     receipt, pg_dump, object_dir = paths
     if corruption == "postgres_archive":
         pg_dump.write_bytes(b"changed dump")
