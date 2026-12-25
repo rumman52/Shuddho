@@ -1284,6 +1284,14 @@ def day8_measured_freeze_ok(
     started_at = timestamp(first_run.get("run_started_at"))
     if verified_at is None or started_at is None or verified_at >= started_at:
         return False
+    # The approved Day 8 selection includes an explicit paired execution
+    # ceiling. A different Day 9 budget is a different qualification setup.
+    limit = first_run.get("time_limit_seconds")
+    if (type(limit) is not int or any(
+            not isinstance(arm.get("configuration"), dict)
+            or arm["configuration"].get("time_limit_seconds") != limit
+            for arm in (evidence["baseline"], evidence["candidate"]))):
+        return False
     identity = first_run["candidate_identity"]
     try:
         if evidence.get("candidate_identity_sha256") != canonical_sha256(identity):
