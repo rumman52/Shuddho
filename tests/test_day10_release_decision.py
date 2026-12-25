@@ -340,7 +340,7 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
                                      "max_users": 5, "rollback_owner": "operator-C"}}
     artifacts = {"api": api, "worker": worker, "schema": schema, "ci": ci, "golden": golden,
                  "day9_first_run": first, "holdout": holdout, "recovery": recovery,
-                 "staging": {}, "quality": _synthetic_canonical_suite("quality"),
+                 "staging": _synthetic_staging_records(rollout), "quality": _synthetic_canonical_suite("quality"),
                  "model": _synthetic_canonical_suite("model"), "approval": approval}
     artifacts.update({key: proof() for key in day10.PROOFS})
     artifacts["rollback"].update(
@@ -489,6 +489,21 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
     artifacts["sli_evidence"] = _synthetic_sli(first)
     _bind_synthetic_approval_evidence(artifacts)
     return rollout, artifacts
+
+
+
+def _synthetic_staging_records(rollout):
+    from scripts.cohort_release_gate import declared_action_providers
+    from scripts.release_contract import REQUIRED_GATES, required_conditional_gate_ids
+
+    keys = (set(REQUIRED_GATES)
+            | set(required_conditional_gate_ids(rollout["capabilities"], declared_action_providers(rollout)))
+            | {"cohort_admission"}) - {"model", "quality", "artifact_quality"}
+    return {key: {"status": "passed", "evidence": "synthetic:" + key,
+                  "release_id": RELEASE, "source_revision": REV,
+                  "rollout_manifest_sha256": HASH,
+                  "exercise_started_at": STARTED, "verified_at": NOW}
+            for key in keys}
 
 
 def decision(monkeypatch, rollout=None, artifacts=None, *, bind_synthetic_approval=True):
@@ -3365,3 +3380,74 @@ def test_day10_rejects_sli_without_original_scheduled_snapshot(monkeypatch):
     result = decision(monkeypatch, rollout, artifacts)
     assert "reviewed_candidate_sli_evidence" in result["blockers"]
     assert result["pilot_activated"] is False
+
+
+@pytest.mark.parametrize("mutation", ["unbound", "missing", "revision", "rollout",
+                                      "release", "reversed", "future", "no-time"])
+def test_day10_rejects_stale_or_unbound_canonical_staging_receipts(monkeypatch, mutation):
+    rollout, artifacts = evidence()
+    staging = artifacts["staging"] = _synthetic_staging_records(rollout)
+    row = staging["identity"]
+    if mutation == "unbound":
+        staging["identity"] = {"status": "passed", "evidence": "older generic summary"}
+    elif mutation == "missing":
+        staging.pop("identity")
+    elif mutation == "revision":
+        row["source_revision"] = "f" * 40
+    elif mutation == "rollout":
+        row["rollout_manifest_sha256"] = "f" * 64
+    elif mutation == "release":
+        row["release_id"] = "previous-release"
+    elif mutation == "reversed":
+        row["exercise_started_at"] = (datetime.fromisoformat(NOW) + timedelta(seconds=1)).isoformat()
+    elif mutation == "future":
+        row["verified_at"] = "2099-01-01T00:00:00Z"
+    else:
+        row.pop("verified_at")
+    result = decision(monkeypatch, rollout, artifacts)
+    assert "canonical_staging_receipts_bound_to_release" in result["blockers"]
+    assert result["decision"] == "SOURCE_ONLY"
+    assert result["pilot_activated"] is False
+
+
+def test_stage_receipt_validation_uses_required_conditional_gate_inventory():
+    rollout, artifacts = evidence()
+    rollout["capabilities"]["research"] = True
+    staging = _synthetic_staging_records(rollout)
+    expected = datetime.fromisoformat(NOW)
+    assert day10.canonical_staging_verified_at(staging, rollout, RELEASE, REV, HASH) == expected
+    staging.pop("research")
+    assert day10.canonical_staging_verified_at(staging, rollout, RELEASE, REV, HASH) is None
+    rollout["capabilities"]["research"] = False
+    assert day10.canonical_staging_verified_at(staging, rollout, RELEASE, REV, HASH) == expected
+
+
+def test_day10_signoff_cannot_precede_required_staging_review(monkeypatch):
+    rollout, artifacts = evidence()
+    receipt = artifacts["staging"]["cohort_admission"]
+    receipt["verified_at"] = (datetime.fromisoformat(NOW) + timedelta(microseconds=1)).isoformat()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "STAGING_ONLY"
+    assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]
+
+
+def test_legacy_staging_badges_do_not_qualify_an_exact_release():
+    from scripts.staging_gate import evaluate_required
+
+    rollout, artifacts = evidence()
+    staging = {**artifacts["staging"], "model": {"status": "passed", "evidence": "legacy"},
+               "quality": {"status": "passed", "evidence": "legacy"}}
+    staging["backup_restore"] = {"status": "passed", "evidence": "previous release restore"}
+    assert evaluate_required(staging)["decision"] == "GO"  # historical status-only reader
+    assert day10.canonical_staging_verified_at(staging, rollout, RELEASE, REV, HASH) is None
+
+
+def test_required_artifact_report_time_is_included_in_staging_review():
+    rollout, artifacts = evidence()
+    rollout["capabilities"]["artifact_services"] = True
+    staging = _synthetic_staging_records(rollout)
+    assert day10.canonical_staging_verified_at(staging, rollout, RELEASE, REV, HASH) is None
+    # The canonical gate separately authenticates the artifact-report contract.
+    artifact = {**proof(), "generated_at": (datetime.fromisoformat(NOW) + timedelta(microseconds=1)).isoformat()}
+    assert day10.canonical_staging_verified_at(staging, rollout, RELEASE, REV, HASH,
+                                               artifact_quality=artifact) == datetime.fromisoformat(artifact["generated_at"])

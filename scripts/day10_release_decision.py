@@ -18,8 +18,11 @@ if __package__ in {None, ""}:
     # Support the documented `python scripts/day10_release_decision.py` entrypoint.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.cohort_release_gate import evaluate_release  # noqa: E402
-from scripts.release_contract import pilot_canonical_only_capabilities_disabled  # noqa: E402
+from scripts.cohort_release_gate import declared_action_providers, evaluate_release  # noqa: E402
+from scripts.release_contract import (  # noqa: E402
+    COHORT_ADMISSION_GATE, REQUIRED_GATES, required_conditional_gate_ids,
+    pilot_canonical_only_capabilities_disabled,
+)
 from scripts.ruke_pilot_eval import (  # noqa: E402
     BUILD_DIGEST, OPERATED, REQUIRED_DAY9_CI, RUBRIC, canonical_sha256, operated_trace_ok, operated_candidate_readback_ok,
     comparison_evidence_recorded, attempt_within_time_limit,
@@ -1098,6 +1101,47 @@ def reviewed_editor_readback_ok(
         return False
 
 
+
+def canonical_staging_verified_at(
+    staging: object, rollout: dict, release: str, revision: str, digest: str,
+    *, artifact_quality: object = None,
+) -> datetime | None:
+    """Require exact, dated staging receipts for the canonical checklist.
+
+    Older status-only summaries remain readable by the generic gate, but
+    cannot qualify an exact Day 10 release. The original collectors and
+    independent operator authentication remain the authority for actual runs.
+    """
+    capabilities = rollout.get("capabilities")
+    if not isinstance(staging, dict) or not isinstance(capabilities, dict):
+        return None
+    required = (
+        set(REQUIRED_GATES) | set(COHORT_ADMISSION_GATE)
+        | set(required_conditional_gate_ids(capabilities, declared_action_providers(rollout)))
+    ) - {"model", "quality", "artifact_quality"}
+    reviewed = []
+    for key in required:
+        row = staging.get(key)
+        if (not bound(row, release, revision, digest)
+                or row.get("status") != "passed"
+                or not nonempty_text(row.get("evidence"))
+                or not ordered_times(row, "exercise_started_at", "verified_at")):
+            return None
+        reviewed.append(timestamp(row["verified_at"]))
+    # Model and quality reports are separately validated and ordered before
+    # signoff. If artifact services are enabled, the canonical gate also
+    # validates the compiled artifact report; include its original time.
+    if capabilities.get("artifact_services") is True:
+        if not bound(artifact_quality, release, revision, digest):
+            return None
+        artifact_at = timestamp(artifact_quality.get("generated_at"))
+        if artifact_at is None:
+            return None
+        reviewed.append(artifact_at)
+    return max(reviewed)
+
+
+
 def separate_pilot_authorization_ok(
     approval: object, rollback: object, ci: object, golden: object,
     release: str, revision: str, digest: str, cohort_limit: object, *,
@@ -1106,6 +1150,7 @@ def separate_pilot_authorization_ok(
     schema: object, worker: object, model: object, quality: object,
     qualification_evidence_digest: str | None,
     capacity: object = None, sli_evidence: object = None,
+    staging_verified_at: datetime | None = None,
 ) -> bool:
     """Check two distinct, dated *claimed* owner decisions, never signer authenticity.
 
@@ -1161,6 +1206,8 @@ def separate_pilot_authorization_ok(
     if outer_stamp is None or any(stamp is None for stamp in timestamps):
         return False
     minimum_signoff_at = max(timestamps)
+    if staging_verified_at is not None:
+        minimum_signoff_at = max(minimum_signoff_at, staging_verified_at)
     if capacity is not None:
         capacity_at = timestamp(capacity.get("generated_at")) if isinstance(capacity, dict) else None
         if capacity_at is None:
@@ -1752,6 +1799,11 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         )
     )
     need("twenty_operated_recovery_scenarios", recovery_qualified)
+    staging_verified_at = canonical_staging_verified_at(
+        artifacts.get("staging"), rollout, release, revision, rollout_hash,
+        artifact_quality=artifacts.get("artifact_quality"),
+    )
+    need("canonical_staging_receipts_bound_to_release", staging_verified_at is not None)
     canonical = {"decision": "NO-GO"}
     if all(artifacts.get(k) is not None for k in ("staging", "quality", "model")):
         try:
@@ -1786,6 +1838,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         qualification_evidence_digest=approval_evidence_digest,
         capacity=capacity if capacity_qualified else None,
         sli_evidence=sli if sli_qualified else None,
+        staging_verified_at=staging_verified_at,
     )
     if not approved:
         blockers.append("separate_founder_and_C_pilot_authorization")
