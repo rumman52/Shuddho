@@ -45,3 +45,15 @@ Evidence: source review only. AGENTS.md and the engineering skill were read. No 
 Candidate to reproduce: ConversationWorkspace polls history, activity and the list with Promise.all. An ancillary rejection may prevent applying successful history. Verify in a synthetic browser test before patching; preserve stale-response guards and surface failures.
 
 Next: reproduce the candidate, trace the remaining journeys and access rules, reconcile overlap, run exact-head CI and record staging evidence. This intake is not a release-readiness claim.
+## Conversation slice update
+Draft PR #1228, branch work/rukh-integration-20261225-skydive. This is partial implementation, not the complete integration brief. No production activation or scoped staging journey was performed.
+
+Synthetic fixture failures reproduced partial poll and post-send reload loss in CI #5849 and #5851. ConversationWorkspace now applies fulfilled results independently while preserving selection, revision and abort guards and surfacing failures.
+
+CI #5853 and #5855 reproduced accepted steering and cancellation being reported as failures after refresh errors. The notices now remain while refresh errors are shown. CI #5856 frontend tests and builds passed for head 7c0308b, in fixtures only.
+
+CI #5857 failed the in-flight stop-label assertion before testing abort. Head 77a43f7 changes the label to Stop receiving; CI #5858 was pending when checked: https://github.com/rumman52/Shuddho/actions/runs/51842417970. The control stops browser receipt, not generation.
+
+PR #1227 remained open at e2ff955 when checked. Its changed-file filter had no matches for ConversationWorkspace or conversationUsability; adjacent behavior and later changes still require reconciliation.
+
+Remaining: trace the other brief journeys and migration graph, reconcile adjacent PR overlap, and verify a scoped preview and API with approved test identities, isolated data and provider budget. No live staging probe or journey was run. Do not merge or deploy this draft as complete.
