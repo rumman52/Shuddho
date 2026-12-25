@@ -6,6 +6,7 @@ from uuid import uuid4
 from sqlalchemy import select
 
 from .action_registry import stable_digest
+from .access_policy import require_work_access
 from .errors import CoworkerError
 from .models import (
     ShoppingCartIntent,
@@ -186,6 +187,8 @@ class ShoppingCartService:
 
         intent = self._intent(owner, transaction_id)
         cart = ShoppingCartReviewRequest.model_validate(dict(intent.cart))
+        with self.sessions() as db:
+            require_work_access(db, self.settings, owner, operation="shopping.verify")
         observation = await verifier.verify_cart(
             merchant_cart_id=cart.merchant_cart_id,
         )
@@ -527,6 +530,7 @@ class ShoppingCartService:
                     409,
                 )
 
+            require_work_access(db, self.settings, owner, operation="shopping.bind")
             row = ShoppingCheckoutBinding(
                 id=str(uuid4()),
                 transaction_id=transaction.id,

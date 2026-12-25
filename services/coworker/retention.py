@@ -9,7 +9,7 @@ from sqlalchemy.exc import OperationalError
 from .errors import CoworkerError
 from .models import Conversation, ConversationMessage, Project, ProjectResource, GitHubConnectAttempt, GitHubInstallation, GitHubRepositoryBinding
 from .models import (
-    Account, ActionProposal, ActionRecipient, AgentCodeProposal, AgentCodeReview, AgentCheckpoint, AgentDecision, AgentEvent, AgentOutbox, AgentRun, AgentStep, Artifact, AuditEvent, BrowserCommand, BrowserPushDelivery, BrowserPushSubscription, BrowserSession, SandboxExecution, SandboxSession,
+    Account, AccountEntitlement, ProviderQuotaWindow, ActionProposal, ActionRecipient, AgentCodeProposal, AgentCodeReview, AgentCheckpoint, AgentDecision, AgentEvent, AgentOutbox, AgentRun, AgentStep, Artifact, AuditEvent, BrowserCommand, BrowserPushDelivery, BrowserPushSubscription, BrowserSession, SandboxExecution, SandboxSession,
     Automation, AutomationOccurrence, AutomationRevision, AutomationScheduleOutbox,
     Connection, ConnectorCursor, ConnectorEvent, ConnectorReadGrant, ConnectorSnapshot, ConnectorSubscription, DailyUsage, Document, DocumentVersion, ExecutionGrant, ExternalAction, FlyPatchProposal, FlyPatchReview, FlyWorkspaceManifest, MemoryFact, MemoryProposal,
     ModelAttempt, NegotiationCase, NegotiationCaseRevision, NegotiationOffer, NegotiationProposal,
@@ -326,6 +326,8 @@ class RetentionService:
             db.execute(delete(OAuthAttempt).where(OAuthAttempt.owner_id == owner))
             db.execute(delete(Connection).where(Connection.owner_id == owner))
             db.execute(delete(DailyUsage).where(DailyUsage.owner_id == owner))
+            db.execute(delete(AccountEntitlement).where(AccountEntitlement.owner_id == owner))
+            db.execute(delete(ProviderQuotaWindow).where(ProviderQuotaWindow.scope == owner))
             # Expired leases may survive a crashed chat request. Active leases
             # are refused above; anonymous provider cost totals stay charged.
             db.execute(delete(ProviderLease).where(ProviderLease.owner_id == owner))

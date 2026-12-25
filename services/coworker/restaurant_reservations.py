@@ -6,6 +6,7 @@ from sqlalchemy import select
 
 from .action_registry import stable_digest
 from .action_schemas import ActionPrepare
+from .access_policy import require_work_access
 from .errors import CoworkerError
 from .models import RestaurantReservationIntent, Transaction, utcnow
 from .opentable_actions import SCOPES, SERVICE_ACCOUNT, SERVICE_SUBJECT
@@ -184,6 +185,8 @@ class RestaurantReservationService:
             )
 
         if intent is None:
+            with self.sessions() as db:
+                require_work_access(db, self.settings, owner, operation="restaurant.availability")
             availability = await self.adapter.service_availability(canonical)
             observed_at = utcnow()
             with self.sessions.begin() as db:

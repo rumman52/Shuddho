@@ -1,3 +1,4 @@
+import { useWorkspaceAccess } from "./workspaceAccess";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { CoworkerClient, type AgentNotification, type AutomationHistoryItem, type BrowserPushConfig, type ConnectorReadGrant, type NotificationDigest, type NotificationPreferences, type PersonalAutomation, type PersonalGoal } from "./client";
 import OutputLanguagePicker, { outputLanguages, validCustomLanguageTag } from "./OutputLanguagePicker";
@@ -28,6 +29,7 @@ function applicationServerKey(value: string): ArrayBuffer {
 }
 
 export default function AutomationWorkspace({ client, openAgent }: { client: CoworkerClient; openAgent?: (id: string) => void }) {
+  const { canStartWork } = useWorkspaceAccess();
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [goals, setGoals] = useState<PersonalGoal[]>([]);
   const [automations, setAutomations] = useState<PersonalAutomation[]>([]);
@@ -159,6 +161,7 @@ export default function AutomationWorkspace({ client, openAgent }: { client: Cow
 
   async function create(event: FormEvent) {
     event.preventDefault();
+    if (!canStartWork) return;
     if (!selectedGoal || busy) return;
     if (!languageValid) {
       setError("Enter a language code such as pt-BR or zh-Hant.");
@@ -276,6 +279,7 @@ export default function AutomationWorkspace({ client, openAgent }: { client: Cow
   }
 
   async function saveEdit(item: PersonalAutomation) {
+    if (!canStartWork) return;
     if (busy) return;
     const schedule = item.schedule;
     if (item.run_profile === "briefing" && (!reviewedEdit || editing?.id !== item.id)) return;
@@ -309,6 +313,7 @@ export default function AutomationWorkspace({ client, openAgent }: { client: Cow
   }
 
   async function toggleQuietHours(item: PersonalAutomation) {
+    if (!canStartWork) return;
     if (busy) return;
     setBusy("quiet-" + item.id); setError(""); setNotice("");
     try {
@@ -322,6 +327,7 @@ export default function AutomationWorkspace({ client, openAgent }: { client: Cow
   }
 
   async function transition(item: PersonalAutomation, action: "pause" | "resume" | "cancel") {
+    if (!canStartWork && action === "resume") return;
     if (busy) return;
     setBusy(item.id); setError(""); setNotice("");
     try {
@@ -360,6 +366,7 @@ export default function AutomationWorkspace({ client, openAgent }: { client: Cow
   }
 
   async function setBrowserPush(nextEnabled: boolean) {
+    if (!canStartWork && nextEnabled) return;
     if (busy || !notificationPreferences) return;
     setBusy("browser-push"); setError(""); setNotice("");
     try {
@@ -419,6 +426,8 @@ export default function AutomationWorkspace({ client, openAgent }: { client: Cow
   }
 
   async function saveNotificationPreference(next: NotificationPreferences) {
+    if (!canStartWork && (!notificationPreferences ||
+      (["in_app_enabled", "automation_updates_enabled", "browser_push_enabled"] as const).some(key => next[key] && !notificationPreferences[key]))) return;
     if (busy) return;
     setBusy("notification-preferences"); setError(""); setNotice("");
     try {
@@ -552,7 +561,7 @@ export default function AutomationWorkspace({ client, openAgent }: { client: Cow
               onChange={event => setAcceptedBriefingSchedule(event.target.checked ? briefingScheduleSnapshot : null)} />
               I approve this exact repeating time, timezone, output language, goal revision, and read scope.</label>
           </fieldset>}
-          <button className="cw-primary" type="submit" disabled={Boolean(busy) || !languageValid || !selectedGoal || ((kind === "daily" || kind === "weekly") && briefing && (!briefingScopeReady || !briefingExpiryReady || !briefingScheduleApproved)) || (kind === "once" && !futureOneTimeInstant(onceAt)) || (kind === "weekly" && weekdays.length === 0) || (kind === "event" && !eventGrantId) || (kind === "email" && !emailGrantId) || (kind === "meeting" && !meetingGrantId) || (kind === "proactive" && proactiveTools.length === 0)}>{busy === "create" ? "Saving…" : "Create automation"}<span aria-hidden="true">↗</span></button>
+          <button className="cw-primary" type="submit" disabled={!canStartWork || Boolean(busy) || !languageValid || !selectedGoal || ((kind === "daily" || kind === "weekly") && briefing && (!briefingScopeReady || !briefingExpiryReady || !briefingScheduleApproved)) || (kind === "once" && !futureOneTimeInstant(onceAt)) || (kind === "weekly" && weekdays.length === 0) || (kind === "event" && !eventGrantId) || (kind === "email" && !emailGrantId) || (kind === "meeting" && !meetingGrantId) || (kind === "proactive" && proactiveTools.length === 0)}>{busy === "create" ? "Saving…" : "Create automation"}<span aria-hidden="true">↗</span></button>
           <p className="cw-fineprint">A schedule or connected event never grants email, calendar-write, purchase, or provider authority. Briefings are restricted to the existing daily-plan tool; selected provider content remains untrusted context. Consequential actions still use the separate approval boundary.</p>
         </form>
       </section>
@@ -565,9 +574,9 @@ export default function AutomationWorkspace({ client, openAgent }: { client: Cow
           <div className="cw-agent-meta"><span>{item.state}</span><span>revision {item.revision}</span><span>{item.schedule_applied_revision === item.revision ? (item.schedule.kind === "event" ? "event trigger reconciled" : "Temporal reconciled") : "reconciliation pending"}</span>{item.schedule_error_code && <span>{item.schedule_error_code}</span>}</div>
           <div>
             {item.state === "active" && <button className="cw-secondary" disabled={Boolean(busy)} onClick={() => transition(item, "pause")}>Pause</button>}
-            {item.state === "paused" && (item.schedule.kind !== "once" || Date.parse(item.schedule.run_at) > Date.now()) && <button className="cw-secondary" disabled={Boolean(busy)} onClick={() => transition(item, "resume")}>Resume</button>}
-            {item.state !== "cancelled" && item.schedule.kind !== "event" && (item.schedule.kind !== "once" || Date.parse(item.schedule.run_at) > Date.now()) && <button className="cw-secondary" disabled={Boolean(busy)} onClick={() => beginEdit(item)}>Edit</button>}
-            {item.state !== "cancelled" && (item.schedule.kind !== "once" || Date.parse(item.schedule.run_at) > Date.now()) && <button className="cw-text-button" disabled={Boolean(busy)} onClick={() => toggleQuietHours(item)}>{item.quiet_hours ? "Quiet hours off" : "Quiet hours on"}</button>}
+            {item.state === "paused" && (item.schedule.kind !== "once" || Date.parse(item.schedule.run_at) > Date.now()) && <button className="cw-secondary" disabled={!canStartWork || Boolean(busy)} onClick={() => transition(item, "resume")}>Resume</button>}
+            {item.state !== "cancelled" && item.schedule.kind !== "event" && (item.schedule.kind !== "once" || Date.parse(item.schedule.run_at) > Date.now()) && <button className="cw-secondary" disabled={!canStartWork || Boolean(busy)} onClick={() => beginEdit(item)}>Edit</button>}
+            {item.state !== "cancelled" && (item.schedule.kind !== "once" || Date.parse(item.schedule.run_at) > Date.now()) && <button className="cw-text-button" disabled={!canStartWork || Boolean(busy)} onClick={() => toggleQuietHours(item)}>{item.quiet_hours ? "Quiet hours off" : "Quiet hours on"}</button>}
             <button className="cw-text-button" disabled={Boolean(busy)} onClick={() => showHistory(item)}>{historyOpen === item.id ? "Hide activity" : "Recent activity"}</button>
             {item.state !== "cancelled" && <button className="cw-text-button" disabled={Boolean(busy)} onClick={() => transition(item, "cancel")}>Cancel</button>}
           </div>
@@ -594,7 +603,7 @@ export default function AutomationWorkspace({ client, openAgent }: { client: Cow
                   I approve this goal version, read scope, time and output language for future private briefings.</label>
               </> : <p>Review the active goal before changing its briefing.</p>}
             </fieldset>}
-            <button className="cw-primary" type="button" disabled={Boolean(busy) || (item.run_profile === "briefing" && !reviewedEdit)} onClick={() => saveEdit(item)}>Save edit</button>
+            <button className="cw-primary" type="button" disabled={!canStartWork || Boolean(busy) || (item.run_profile === "briefing" && !reviewedEdit)} onClick={() => saveEdit(item)}>Save edit</button>
             <button className="cw-text-button" type="button" disabled={Boolean(busy)} onClick={() => setEditingId(null)}>Cancel edit</button>
           </div>}
           {historyOpen === item.id && <div className="cw-agent-run"><strong>Recent execution evidence</strong>
@@ -612,7 +621,7 @@ export default function AutomationWorkspace({ client, openAgent }: { client: Cow
           <strong>In-app notification controls</strong>
           <label><input type="checkbox"
             checked={notificationPreferences.in_app_enabled}
-            disabled={Boolean(busy)}
+            disabled={Boolean(busy) || !canStartWork && !notificationPreferences.in_app_enabled}
             onChange={event => saveNotificationPreference({
               ...notificationPreferences,
               in_app_enabled: event.target.checked,
@@ -620,14 +629,14 @@ export default function AutomationWorkspace({ client, openAgent }: { client: Cow
             })} /> Show personal-agent notifications in Shuddho</label>
           <label><input type="checkbox"
             checked={notificationPreferences.automation_updates_enabled}
-            disabled={Boolean(busy) || !notificationPreferences.in_app_enabled}
+            disabled={Boolean(busy) || !canStartWork && !notificationPreferences.automation_updates_enabled || !notificationPreferences.in_app_enabled}
             onChange={event => saveNotificationPreference({
               ...notificationPreferences,
               automation_updates_enabled: event.target.checked,
             })} /> Scheduled-work updates</label>
           <label><input type="checkbox"
             checked={notificationPreferences.browser_push_enabled && browserPushDeviceActive}
-            disabled={Boolean(busy) || !notificationPreferences.in_app_enabled || (!browserPushConfig?.enabled && !browserPushDeviceActive)}
+            disabled={Boolean(busy) || !canStartWork && !browserPushDeviceActive || !notificationPreferences.in_app_enabled || (!browserPushConfig?.enabled && !browserPushDeviceActive)}
             onChange={event => setBrowserPush(event.target.checked)} /> Browser notifications on this account and device</label>
           {!browserPushConfig?.enabled && <p className="cw-fineprint">Browser Push delivery is currently disabled by deployment policy. Existing consent can still be revoked.</p>}
           {notificationPreferences.browser_push_enabled && !browserPushConfig?.enabled && !browserPushDeviceActive &&

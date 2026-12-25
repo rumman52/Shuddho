@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 
+from .access_policy import require_work_access
 from .errors import CoworkerError
 from .models import (
     Account,
@@ -43,6 +44,24 @@ class NotificationRepository:
     """Durable in-app notification preferences, queueing, delivery and inbox."""
 
     NOTIFICATION_PREFERENCES_KEY = "notifications"
+    NEW_WORK_NOTIFICATION_KINDS = frozenset({
+        "automation_reminder", "personal_suggestion", "personal_suggestion_event",
+    })
+
+    def _new_work_delivery_error(self, db, notification: Notification) -> str | None:
+        # Result/status notices settle previously admitted work. Only a new
+        # reminder or suggestion delivery needs fresh Work authority. Keep this
+        # out of inbox/source validators so historical readback stays available.
+        if (notification.kind not in self.NEW_WORK_NOTIFICATION_KINDS
+                and notification.source_kind not in self.NEW_WORK_NOTIFICATION_KINDS):
+            return None
+        try:
+            require_work_access(db, self.settings, notification.owner_id, operation="notification.work_dispatch")
+        except CoworkerError as error:
+            if error.code not in {"paid_access_required", "entitlement_unavailable"}:
+                raise
+            return error.code
+        return None
     DEFAULT_NOTIFICATION_PREFERENCES = {
         "in_app_enabled": True,
         "automation_updates_enabled": True,
@@ -420,6 +439,14 @@ class NotificationRepository:
                     if not subscription_ok:
                         subscription.active = False
                     continue
+                denial = self._new_work_delivery_error(db, notification)
+                if denial is not None:
+                    delivery.error_code = denial
+                    if denial == "entitlement_unavailable":
+                        delivery.lease_until = now + timedelta(seconds=30)
+                    else:
+                        delivery.state, delivery.lease_until = "suppressed", None
+                    continue
                 delivery.attempts += 1
                 delivery.lease_until = now + timedelta(seconds=30)
                 claimed.append(delivery.id)
@@ -455,6 +482,14 @@ class NotificationRepository:
                 delivery.state = "suppressed"
                 delivery.lease_until = None
                 delivery.error_code = "browser_push_not_authorized"
+                return
+            denial = self._new_work_delivery_error(db, notification)
+            if denial is not None:
+                delivery.error_code = denial
+                if denial == "entitlement_unavailable":
+                    delivery.lease_until = now + timedelta(seconds=30)
+                else:
+                    delivery.state, delivery.lease_until = "suppressed", None
                 return
             try:
                 material = self.web_push_vault.open(subscription.subscription_ciphertext)
@@ -608,6 +643,14 @@ class NotificationRepository:
             for outbox,notification,account in rows:
                 if not self._notification_allowed(account.preferences,notification.kind) or not self._source_allowed(db,notification,account):
                     notification.state="suppressed"; outbox.delivered=True; outbox.lease_until=None; continue
+                denial = self._new_work_delivery_error(db, notification)
+                if denial is not None:
+                    if denial == "entitlement_unavailable":
+                        outbox.lease_until = now + timedelta(seconds=30)
+                    else:
+                        notification.state = "suppressed"
+                        outbox.delivered, outbox.lease_until = True, None
+                    continue
                 outbox.lease_until=now+timedelta(seconds=30); outbox.attempts+=1; claimed.append(outbox.notification_id)
             return claimed
 
@@ -623,6 +666,14 @@ class NotificationRepository:
             if outbox.delivered:
                 return
             now = utcnow()
+            denial = self._new_work_delivery_error(db, notification) if aware(notification.expires_at) > now else None
+            if denial is not None:
+                if denial == "entitlement_unavailable":
+                    outbox.lease_until = now + timedelta(seconds=30)
+                else:
+                    notification.state = "suppressed"
+                    outbox.delivered, outbox.lease_until = True, None
+                return
             if (
                 aware(notification.expires_at) <= now
                 or not self._notification_allowed(account.preferences, notification.kind)

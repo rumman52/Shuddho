@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 
 from .action_registry import transaction_operation_key
 from .config import Settings
+from .access_policy import require_work_access
 from .errors import CoworkerError
 from .models import (
     Account,
@@ -330,6 +331,7 @@ class NegotiationRepository:
                         409,
                     )
                 return self._dto(db, previous), False
+            require_work_access(db, self.settings, owner, operation="negotiation.create")
             if db.scalar(
                 select(func.count())
                 .select_from(NegotiationCase)
@@ -426,6 +428,7 @@ class NegotiationRepository:
                     "Closed or cancelled negotiation cases cannot be edited.",
                     409,
                 )
+            require_work_access(db, self.settings, owner, operation="negotiation.update")
             fields = request.model_fields_set - {"expected_revision"}
             if "subject" in fields:
                 row.subject = request.subject
@@ -467,6 +470,8 @@ class NegotiationRepository:
                     "Only a paused negotiation case can be resumed.",
                     409,
                 )
+            if request.state == "active":
+                require_work_access(db, self.settings, owner, operation="negotiation.resume")
             row.state = request.state
             row.revision += 1
             row.updated_at = utcnow()
@@ -812,6 +817,7 @@ class NegotiationRepository:
                     "existing_action_id": row.promoted_action_id,
                     "source_binding": binding,
                 }
+            require_work_access(db, self.settings, owner, operation="negotiation.promote")
             if row.state != "suggested":
                 raise CoworkerError(
                     "negotiation_proposal_unavailable",
@@ -1113,6 +1119,7 @@ class NegotiationRepository:
                         409,
                     )
                 return self._offer_dto(previous), False
+            require_work_access(db, self.settings, owner, operation="negotiation.append_offer")
             if case.state != "active":
                 raise CoworkerError(
                     "negotiation_case_inactive",

@@ -1,3 +1,4 @@
+import { useWorkspaceAccess } from "./workspaceAccess";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { ConnectorReadGrant, CoworkerClient, PersonalAutomation, PersonalGoal, ProjectDetail } from "./client";
 import { WorkspaceError } from "./client";
@@ -33,6 +34,7 @@ type Props = { client: CoworkerClient; project: ProjectDetail; messageId: string
 type Binding = { goal: PersonalGoal; automation: PersonalAutomation };
 
 export default function WeeklyBriefing({ client, project, messageId, text, creationAvailable }: Props) {
+  const { canStartWork } = useWorkspaceAccess();
   const intent = weeklyIntent(text);
   const bn = /[\u0980-\u09ff]/.test(text);
   const tr = (local: string, other: string) => bn ? local : other;
@@ -110,7 +112,7 @@ export default function WeeklyBriefing({ client, project, messageId, text, creat
 
   async function approve(event: FormEvent) {
     event.preventDefault();
-    if (busy || !ready || active.current !== client || (!revise && !creationAvailableRef.current)) return;
+    if (!canStartWork || busy || !ready || active.current !== client || (!revise && !creationAvailableRef.current)) return;
     setBusy(true); setError("");
     try {
       if (!revise && calendar && !uncertain) {
@@ -154,7 +156,7 @@ export default function WeeklyBriefing({ client, project, messageId, text, creat
     <p role="alert">{tr("সময়সূচি নিশ্চিত করা যায়নি। একই অনুরোধ আবার যাচাই করুন অথবা Automations দেখুন।",
       "Schedule unconfirmed. Retry the same request or check Automations.")} · {due} · {language}</p>
     {error && <p>{error}</p>}
-    <button type="submit" disabled={!ready || busy}>{tr("একই অনুরোধ পুনরায় চেষ্টা করুন", "Retry same request")}</button>
+    <button type="submit" disabled={!canStartWork || !ready || busy}>{tr("একই অনুরোধ পুনরায় চেষ্টা করুন", "Retry same request")}</button>
   </form>;
   return <section className="cw-agent-run" lang={bn ? "bn" : "en"}>
     {error && <p role="alert">{error}</p>}
@@ -196,7 +198,7 @@ export default function WeeklyBriefing({ client, project, messageId, text, creat
         </>}
         <OutputLanguagePicker choice={choice} customTag={custom} onChoice={setChoice} onCustomTag={setCustom} />
         <p>{tr("ভাষা", "Output")} · <bdi>{outputLanguages.find(([tag]) => tag === language)?.[1] ?? language}</bdi> · {tr("শুধু আপনার জন্য। টিমকে পাঠাতে আলাদা অনুমোদন লাগবে।", "Private review only. Sending to the team needs separate approval.")}</p>
-        <button className="cw-primary" type="submit" disabled={!ready || busy}>{tr("যাচাই করে অনুমোদন করুন", "Approve this briefing")}</button>
+        <button className="cw-primary" type="submit" disabled={!canStartWork || !ready || busy}>{tr("যাচাই করে অনুমোদন করুন", "Approve this briefing")}</button>
         <button type="button" onClick={() => setOpen(false)}>{tr("বাতিল", "Cancel")}</button>
       </fieldset></form>}
   </section>;

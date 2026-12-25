@@ -1,3 +1,4 @@
+import { useWorkspaceAccess } from "./workspaceAccess";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   CoworkerClient,
@@ -49,6 +50,7 @@ const localInput = (value: string) => {
 };
 
 export default function TransactionWorkspace({ client, reviewAction }: { client: CoworkerClient; reviewAction: (action: ExternalAction) => void }) {
+  const { canStartWork } = useWorkspaceAccess();
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [transactions, setTransactions] = useState<TransactionRecord[]>([]);
   const [selectedId, setSelectedId] = useState("");
@@ -156,6 +158,7 @@ export default function TransactionWorkspace({ client, reviewAction }: { client:
   }, [surface?.transaction.id, surface?.transaction.revision, surface?.terms?.terms_sha256]);
 
   async function run(name: string, operation: () => Promise<void>) {
+    if (!canStartWork && !["cancel", "sync-execution", "reconcile-execution"].includes(name)) return;
     if (busy) return;
     setBusy(name);
     setError("");
@@ -348,7 +351,7 @@ export default function TransactionWorkspace({ client, reviewAction }: { client:
       <label>Counterparty<input value={counterparty} required maxLength={300} onChange={event => setCounterparty(event.target.value)} /></label>
       <label>Currency<input value={currency} required minLength={3} maxLength={3} onChange={event => setCurrency(event.target.value.toUpperCase())} /></label>
       <label>Optional transaction expiry<input type="datetime-local" value={transactionExpiry} onChange={event => setTransactionExpiry(event.target.value)} /></label>
-      <button className="cw-primary" type="submit" disabled={Boolean(busy)}>Create review record</button>
+      <button className="cw-primary" type="submit" disabled={!canStartWork || Boolean(busy)}>Create review record</button>
       <p className="cw-fineprint">This creates an internal review record only. It cannot select a connected provider or create an external action.</p>
     </form>
 
@@ -378,7 +381,7 @@ export default function TransactionWorkspace({ client, reviewAction }: { client:
         <label>Discount (minor units)<input inputMode="numeric" value={discount} onChange={event => setDiscount(event.target.value)} /></label>
         <label>Provider quote ID (optional)<input value={providerQuoteId} maxLength={255} onChange={event => setProviderQuoteId(event.target.value)} /></label>
         <label>Quote expires<input type="datetime-local" required value={quoteExpiry} onChange={event => setQuoteExpiry(event.target.value)} /></label>
-        <button className="cw-secondary" type="submit" disabled={Boolean(busy)}>Save exact terms</button>
+        <button className="cw-secondary" type="submit" disabled={!canStartWork || Boolean(busy)}>Save exact terms</button>
       </form>}
 
       {surface.terms && <div>
@@ -392,11 +395,11 @@ export default function TransactionWorkspace({ client, reviewAction }: { client:
         <ul>{surface.terms.terms.map(term => <li key={term.name}><strong>{term.name}:</strong> {term.value}</li>)}</ul>
       </div>}
 
-      {surface.transaction.state === "terms_ready" && <button className="cw-secondary" type="button" disabled={Boolean(busy)} onClick={startReview}>Start review</button>}
-      {surface.transaction.state === "awaiting_review" && surface.terms && <button className="cw-primary" type="button" disabled={Boolean(busy)} onClick={confirmReview}>Confirm this exact hash</button>}
+      {surface.transaction.state === "terms_ready" && <button className="cw-secondary" type="button" disabled={!canStartWork || Boolean(busy)} onClick={startReview}>Start review</button>}
+      {surface.transaction.state === "awaiting_review" && surface.terms && <button className="cw-primary" type="button" disabled={!canStartWork || Boolean(busy)} onClick={confirmReview}>Confirm this exact hash</button>}
       {surface.transaction.state === "awaiting_approval" && surface.transaction.provider === "opentable" && !execution?.link && <div>
         <p className="cw-notice">Human review is confirmed. Preparing the reservation creates one immutable OpenTable ExternalAction; it still will not book until you approve that action separately.</p>
-        <button className="cw-primary" type="button" disabled={Boolean(busy) || !surface.terms} onClick={() => void prepareRestaurantAction()}>{busy === "prepare-reservation" ? "Preparing…" : "Prepare reservation for final approval"}</button>
+        <button className="cw-primary" type="button" disabled={!canStartWork || Boolean(busy) || !surface.terms} onClick={() => void prepareRestaurantAction()}>{busy === "prepare-reservation" ? "Preparing…" : "Prepare reservation for final approval"}</button>
       </div>}
       {surface.transaction.state === "awaiting_approval" && surface.transaction.provider !== "opentable" && <p className="cw-notice">Human review is confirmed. Provider execution requires a separately reviewed ExternalAction.</p>}
       {cancellable && <button className="cw-text-button" type="button" disabled={Boolean(busy)} onClick={cancelTransaction}>Cancel transaction review</button>}

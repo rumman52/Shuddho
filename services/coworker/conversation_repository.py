@@ -9,6 +9,8 @@ from uuid import uuid4
 from sqlalchemy import func, select
 
 from .conversation_schemas import ConversationCreate, ConversationRename, MessageCreate
+from .conversation_reply_contract import public_reply
+from .access_policy import require_work_access
 from .errors import CoworkerError
 from .models import Account, AgentRun, Artifact, AuditEvent, Conversation, ConversationMessage, Document, DocumentVersion, utcnow
 from .agent_repository import ACTIVE_RUN_STATES
@@ -50,7 +52,10 @@ class ConversationRepository:
         reply = row.assistant_reply
         if reply and reply.get("state") == "generating" and utcnow() > datetime.fromisoformat(reply["started_at"]) + timedelta(seconds=120):
             reply = {**reply, "state": "interrupted", "error": "The reply was interrupted. Send a new message to try again."}
-        return {"id": row.id, "conversation_id": row.conversation_id, "sequence": row.sequence, "text": row.text, "selected_sources": row.selected_sources, "resource_links": row.resource_links, "assistant_reply": reply, "created_at": iso(row.created_at)}
+        result = {"id": row.id, "conversation_id": row.conversation_id, "sequence": row.sequence, "text": row.text, "selected_sources": row.selected_sources, "resource_links": row.resource_links, "assistant_reply": public_reply(reply), "created_at": iso(row.created_at)}
+        if row.reply_mode_intent in {"chat", "work", "save"}:
+            result["intent"] = row.reply_mode_intent
+        return result
 
     @staticmethod
     def _audit(db, owner, resource_id, action):
@@ -124,7 +129,7 @@ class ConversationRepository:
 
     def append_message(self, owner: str, conversation_id: str, request: MessageCreate) -> tuple[dict, bool]:
         self.enabled()
-        digest = fingerprint(request.model_dump(mode="json", exclude={"client_request_key"}))
+        digest = fingerprint(request.model_dump(mode="json", exclude={"client_request_key"}, exclude_none=True))
         with self.sessions.begin() as db:
             self._lock_account(db, owner)
             conversation = self._conversation(db, owner, conversation_id, lock=True)
@@ -135,10 +140,12 @@ class ConversationRepository:
                 return self.message_dto(previous), False
             if conversation.message_sequence >= self.settings.max_conversation_messages:
                 raise CoworkerError("conversation_message_limit", "This conversation reached its message limit.", 429)
+            if request.intent == "work" or request.selected_resource_ids:
+                require_work_access(db, self.settings, owner)
             sources = self.selected_sources(db, owner, request.selected_resource_ids)
             conversation.message_sequence += 1
             conversation.updated_at = utcnow()
-            row = ConversationMessage(id=str(uuid4()), owner_id=owner, conversation_id=conversation.id, client_request_key=request.client_request_key, fingerprint=digest, sequence=conversation.message_sequence, text=request.text, selected_sources=sources, resource_links=[], created_at=utcnow())
+            row = ConversationMessage(id=str(uuid4()), owner_id=owner, conversation_id=conversation.id, client_request_key=request.client_request_key, fingerprint=digest, sequence=conversation.message_sequence, text=request.text, selected_sources=sources, resource_links=[], reply_mode_intent=request.intent, plain_chat_eligible=False, created_at=utcnow())
             db.add(row); db.flush()
             self._audit(db, owner, row.id, "conversation.message_added")
             return self.message_dto(row), True
@@ -174,5 +181,6 @@ class ConversationRepository:
             for message in messages:
                 message.text, message.selected_sources, message.resource_links = "", [], []
                 message.assistant_reply = None
+                message.reply_mode_intent, message.entitlement_revision, message.plain_chat_eligible = None, None, False
             self._audit(db, owner, row.id, "conversation.deleted")
         return {"id": conversation_id, "deleted": True}

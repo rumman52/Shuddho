@@ -7,6 +7,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlunparse
 
 
+def _optional_limit(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return 0
+
+
 def enabled() -> bool:
     return os.getenv("SHUDDHO_COWORKER_ENABLED", "false").lower() == "true"
 
@@ -216,6 +223,30 @@ class Settings:
     gemma_api_key: str = field(default="", repr=False)
     deepseek_model: str = "deepseek-flash"
     deepseek_api_key: str = field(default="", repr=False)
+    # These independent controls are default-off. A routing rollback must retain
+    # access enforcement once unpaid accounts have been admitted.
+    access_policy_enabled: bool = False
+    chat_tier_routing_enabled: bool = False
+    entitlement_source: str = ""
+    entitlement_source_version: str = ""
+    entitlement_max_age_seconds: int = 300
+    free_chat_admission_enabled: bool = False
+    groq_api_key: str = field(default="", repr=False)
+    groq_model: str = "openai/gpt-oss-20b"
+    groq_free_account_verified: bool = False
+    free_chat_max_input_bytes: int = 4096
+    free_chat_max_output_tokens: int = 1024
+    free_chat_timeout_seconds: int = 45
+    free_chat_max_concurrent_calls: int = 2
+    free_chat_max_concurrent_per_account: int = 1
+    free_chat_paid_reserved_calls: int = 6
+    # Account-specific approved provider limits are required; zero closes admission.
+    free_chat_rpm: int = 0
+    free_chat_rpd: int = 0
+    free_chat_tpm: int = 0
+    free_chat_tpd: int = 0
+    free_chat_account_rpd: int = 20
+    free_chat_cooldown_seconds: int = 30
     model_timeout_seconds: int = 90
     max_output_tokens: int = 4096
     provider_max_concurrent_calls: int = 8
@@ -424,6 +455,27 @@ class Settings:
             gemma_api_key=os.getenv("GOOGLE_API_KEY", ""),
             deepseek_model=os.getenv("DEEPSEEK_MODEL", "deepseek-flash"),
             deepseek_api_key=os.getenv("DEEPSEEK_API_KEY", ""),
+            access_policy_enabled=os.getenv("SHUDDHO_ACCESS_POLICY_ENABLED", "false").lower() == "true",
+            chat_tier_routing_enabled=os.getenv("SHUDDHO_CHAT_TIER_ROUTING_ENABLED", "false").lower() == "true",
+            entitlement_source=os.getenv("SHUDDHO_ENTITLEMENT_SOURCE", "").strip(),
+            entitlement_source_version=os.getenv("SHUDDHO_ENTITLEMENT_SOURCE_VERSION", "").strip(),
+            entitlement_max_age_seconds=_optional_limit("SHUDDHO_ENTITLEMENT_MAX_AGE_SECONDS", 300),
+            free_chat_admission_enabled=os.getenv("SHUDDHO_FREE_CHAT_ADMISSION_ENABLED", "false").lower() == "true",
+            groq_api_key=os.getenv("GROQ_API_KEY", ""),
+            groq_model=os.getenv("SHUDDHO_GROQ_MODEL", "openai/gpt-oss-20b"),
+            groq_free_account_verified=os.getenv("SHUDDHO_GROQ_FREE_ACCOUNT_VERIFIED", "false").lower() == "true",
+            free_chat_max_input_bytes=_optional_limit("SHUDDHO_FREE_CHAT_MAX_INPUT_BYTES", 4096),
+            free_chat_max_output_tokens=_optional_limit("SHUDDHO_FREE_CHAT_MAX_OUTPUT_TOKENS", 1024),
+            free_chat_timeout_seconds=_optional_limit("SHUDDHO_FREE_CHAT_TIMEOUT_SECONDS", 45),
+            free_chat_max_concurrent_calls=_optional_limit("SHUDDHO_FREE_CHAT_MAX_CONCURRENT_CALLS", 2),
+            free_chat_max_concurrent_per_account=_optional_limit("SHUDDHO_FREE_CHAT_MAX_CONCURRENT_PER_ACCOUNT", 1),
+            free_chat_paid_reserved_calls=_optional_limit("SHUDDHO_FREE_CHAT_PAID_RESERVED_CALLS", 6),
+            free_chat_rpm=_optional_limit("SHUDDHO_FREE_CHAT_RPM", 0),
+            free_chat_rpd=_optional_limit("SHUDDHO_FREE_CHAT_RPD", 0),
+            free_chat_tpm=_optional_limit("SHUDDHO_FREE_CHAT_TPM", 0),
+            free_chat_tpd=_optional_limit("SHUDDHO_FREE_CHAT_TPD", 0),
+            free_chat_account_rpd=_optional_limit("SHUDDHO_FREE_CHAT_ACCOUNT_RPD", 20),
+            free_chat_cooldown_seconds=_optional_limit("SHUDDHO_FREE_CHAT_COOLDOWN_SECONDS", 30),
             max_daily_tasks=int(os.getenv("SHUDDHO_COWORKER_DAILY_TASKS", "20")),
             max_active_tasks=int(os.getenv("SHUDDHO_COWORKER_ACTIVE_TASKS", "2")),
             daily_token_budget=int(os.getenv("SHUDDHO_COWORKER_DAILY_TOKENS", "500000")),
@@ -438,6 +490,33 @@ class Settings:
         )
         value.validate()
         return value
+
+    def entitlement_configured(self) -> bool:
+        return bool(
+            self.entitlement_source and len(self.entitlement_source) <= 80
+            and self.entitlement_source_version and len(self.entitlement_source_version) <= 80
+            and 1 <= self.entitlement_max_age_seconds <= 300
+        )
+
+    def free_chat_configured(self) -> bool:
+        # Invalid optional-route configuration closes only this route. It must
+        # never crash the paid API or make unrelated requests contact Groq.
+        return bool(
+            self.access_policy_enabled and self.chat_tier_routing_enabled
+            and self.entitlement_configured() and self.free_chat_admission_enabled
+            and self.groq_free_account_verified and self.groq_api_key.strip()
+            and self.groq_model == "openai/gpt-oss-20b"
+            and 1 <= self.free_chat_max_input_bytes <= 4096
+            and 1 <= self.free_chat_max_output_tokens <= 1024
+            and 1 <= self.free_chat_timeout_seconds <= 60
+            and self.free_chat_timeout_seconds < self.provider_lease_seconds
+            and 1 <= self.free_chat_max_concurrent_per_account <= self.free_chat_max_concurrent_calls <= 8
+            and 1 <= self.free_chat_paid_reserved_calls < self.provider_max_concurrent_calls
+            and self.free_chat_max_concurrent_calls <= self.provider_max_concurrent_calls - self.free_chat_paid_reserved_calls
+            and min(self.free_chat_rpm, self.free_chat_rpd, self.free_chat_tpm,
+                    self.free_chat_tpd, self.free_chat_account_rpd) > 0
+            and 1 <= self.free_chat_cooldown_seconds <= 300
+        )
 
     @property
     def chat_provider_configured(self) -> bool:

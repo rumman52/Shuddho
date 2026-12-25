@@ -18,6 +18,7 @@ from scripts.fly_stdio_profile import (
 )
 
 from .errors import CoworkerError
+from .access_policy import require_work_access
 from .interactive_artifacts import (
     create_preview_token,
     validate_static_preview_html,
@@ -480,6 +481,7 @@ class SandboxRepository:
                     429,
                 )
             now = utcnow()
+            require_work_access(db, self.settings, owner, operation="sandbox.create")
             row = SandboxSession(
                 id=str(uuid4()),
                 owner_id=owner,
@@ -734,6 +736,21 @@ class SandboxRepository:
                     continue
                 session = db.get(SandboxSession, execution.session_id)
                 if session is None:
+                    continue
+                try:
+                    require_work_access(db, self.settings, execution.owner_id, operation="sandbox.execute")
+                except CoworkerError as error:
+                    if error.code == "entitlement_unavailable":
+                        execution.lease_until = now + timedelta(seconds=30)
+                        continue
+                    if error.code != "paid_access_required":
+                        raise
+                    execution.state, execution.error_code, execution.finished_at = "failed", error.code, now
+                    execution.request_spec = _scrubbed_execution_spec(execution)
+                    execution.lease_until = None
+                    execution.claimed_by = None
+                    session.state, session.cleanup_state = "failed", "required"
+                    session.updated_at = now
                     continue
                 # Expiry may pass after candidate selection but before this
                 # fresh per-execution clock. Persist the parent transition
@@ -1611,6 +1628,7 @@ class SandboxRepository:
             )
             if expires <= now:
                 raise CoworkerError("code_review_expired", "The reviewed execution window expired.", 409)
+            require_work_access(db, self.settings, owner, operation="sandbox.dispatch")
             session = SandboxSession(
                 id=str(uuid4()), owner_id=owner, workspace_id=run.workspace_id,
                 idempotency_key="cw10:" + proposal.id,
@@ -1749,6 +1767,7 @@ class SandboxRepository:
             )) or 0
             if active >= self.settings.max_active_sandbox_sessions:
                 raise CoworkerError("sandbox_session_limit", "Close an active sandbox session before starting Fly tests.", 429)
+            require_work_access(db, self.settings, owner, operation="sandbox.dispatch")
             session = SandboxSession(
                 id=str(uuid4()),
                 owner_id=owner,
@@ -1845,6 +1864,7 @@ class SandboxRepository:
             sequence = (db.scalar(select(func.max(SandboxExecution.sequence)).where(
                 SandboxExecution.session_id == session_id,
             )) or 0) + 1
+            require_work_access(db, self.settings, owner, operation="sandbox.prepare")
             row = SandboxExecution(
                 id=str(uuid4()),
                 session_id=session_id,

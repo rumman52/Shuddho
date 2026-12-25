@@ -29,7 +29,7 @@ from services.coworker.migrate import (
 pytestmark = pytest.mark.coworker_integration
 
 MERGE = "0072_merge_0071_heads"
-HEAD = "0073_worker_runtime_identity"
+HEAD = "0074_chat_access_and_capacity"
 IDENTITY_COLUMNS = {("cw_worker_instances", key) for key in (
     "build_digest", "schema_revision", "model_provider", "model_id", "runtime_identity_sha256",
 )}

@@ -14,6 +14,7 @@ from .context_policy import (
 )
 from .conversation_context import require_admitted_conversation_run_sources
 from .errors import CoworkerError
+from .access_policy import require_work_access
 from .agent_schemas import AgentMemoryProposal
 from .memory_schemas import MemoryFactCreate, MemoryFactUpdate
 from .models import Account, AgentRun, AuditEvent, Document, DocumentVersion, MemoryFact, MemoryProposal, Workspace, utcnow
@@ -132,6 +133,7 @@ class MemoryRepository:
             ))
             if old is not None:
                 raise CoworkerError("memory_conflict", "A memory fact with this namespace and key already exists.", 409)
+            require_work_access(db, self.settings, owner, operation="memory.create")
             if request.expires_at is not None and aware(request.expires_at) <= utcnow():
                 raise CoworkerError("memory_expiry", "Memory expiry must be in the future.", 422)
             row = MemoryFact(
@@ -176,6 +178,7 @@ class MemoryRepository:
                 )
             if request.expires_at is not None and aware(request.expires_at) <= utcnow():
                 raise CoworkerError("memory_expiry", "Memory expiry must be in the future.", 422)
+            require_work_access(db, self.settings, owner, operation="memory.update")
             row.value = request.value
             row.language = request.language
             row.expires_at = request.expires_at
@@ -262,6 +265,7 @@ class MemoryRepository:
             ).order_by(MemoryProposal.created_at.desc()).limit(1))
             if existing is not None:
                 return self._proposal_dto(existing)
+            require_work_access(db, self.settings, owner, operation="memory.propose")
             active = db.scalar(select(func.count()).select_from(MemoryProposal).where(
                 MemoryProposal.owner_id == owner,
                 MemoryProposal.state == "proposed",
@@ -353,6 +357,7 @@ class MemoryRepository:
                     row.state = "expired"
                     row.reviewed_at = utcnow()
                 raise CoworkerError("memory_proposal_unavailable", "This memory proposal can no longer be accepted.", 409)
+            require_work_access(db, self.settings, owner, operation="memory.accept")
             self._validate_proposal_sources(db, row)
             fact = db.scalar(select(MemoryFact).where(
                 MemoryFact.owner_id == owner,
