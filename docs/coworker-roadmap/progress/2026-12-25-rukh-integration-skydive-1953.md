@@ -57,3 +57,11 @@ CI #5857 failed the in-flight stop-label assertion before testing abort. Head 77
 PR #1227 remained open at e2ff955 when checked. Its changed-file filter had no matches for ConversationWorkspace or conversationUsability; adjacent behavior and later changes still require reconciliation.
 
 Remaining: trace the other brief journeys and migration graph, reconcile adjacent PR overlap, and verify a scoped preview and API with approved test identities, isolated data and provider budget. No live staging probe or journey was run. Do not merge or deploy this draft as complete.
+
+
+## Slow ancillary refresh update
+CI #5860 reproduced delayed polling history while synthetic activity was unresolved; #5861's frontend job passed test 247 after commit 6062901, but other jobs were cancelled. CI #5862 reproduced the analogous post-send reload delay. Commit 5859c11 applies guarded prompt history on reload while retaining eventual error signaling.
+
+On code head 5859c11, CI #5863 frontend tests and builds passed, including synthetic tests 247 and 248. Other jobs were still running when checked; coworker and PostgreSQL staging jobs were skipped. This is not live or staging evidence.
+
+Repository preview configuration routes /backend to production, so an automated preview alone is not an isolated staging target.
