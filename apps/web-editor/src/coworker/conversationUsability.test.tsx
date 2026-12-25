@@ -1238,3 +1238,17 @@ test("stop control states that only receiving stops", async () => {
     assert.match(JSON.stringify(tree.toJSON()), /Stopped receiving the response/);
   }, data);
 });
+
+test("history renders before a slow activity refresh finishes", async () => {
+  const data = fixture([{ ...record, message_sequence: 1 }]);
+  let finishActivity: () => void = () => {};
+  data.client.conversationHistory = async () => ({ items: [{ id: "message-slow", conversation_id: record.id, sequence: 1, text: "Recovered promptly", selected_sources: [], resource_links: [], created_at: timestamp }] });
+  Object.assign(data.client, { conversationActivityHistory: () => new Promise(resolve => { finishActivity = () => resolve({ items: [], message_sequence: 1 }); }) });
+  await mount(async tree => {
+    try {
+      assert.match(JSON.stringify(tree.toJSON()), /Recovered promptly/);
+    } finally {
+      await act(async () => { finishActivity(); });
+    }
+  }, data);
+});
