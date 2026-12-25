@@ -1,9 +1,9 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { loadEnv } from "vite";
+import { publicAuthConfig } from "../../../packages/auth/src/public-config.mjs";
 
-function flag(name) {
-  return String(process.env[name] ?? "").toLowerCase() === "true";
-}
+const env = { ...loadEnv("production", process.cwd(), ""), ...process.env };
 
 const revision =
   process.env.VERCEL_GIT_COMMIT_SHA
@@ -15,8 +15,9 @@ const manifest = {
   schema_version: 1,
   app: "shuddho-web-editor",
   source_revision: revision,
-  coworker_enabled: String(process.env.VITE_COWORKER_ENABLED ?? "true").toLowerCase() !== "false",
-  microsoft_actions_enabled: flag("VITE_MICROSOFT_ACTIONS_ENABLED"),
+  coworker_enabled: env.VITE_COWORKER_ENABLED !== "false",
+  microsoft_actions_enabled: env.VITE_MICROSOFT_ACTIONS_ENABLED === "true",
+  auth_configured: publicAuthConfig(env.VITE_SUPABASE_URL, env.VITE_SUPABASE_PUBLISHABLE_KEY),
 };
 
 const outdir = join(process.cwd(), "dist");

@@ -30,6 +30,7 @@ from .conversation_schemas import ConversationReplyCreate, ConversationCreate, C
 from .task_brief_schemas import MAX_TASK_MEMORY_PINS, TaskBriefProposeRequest, TaskBriefPreviewRequest
 from .errors import CoworkerError
 from .schemas import PreferencesRequest, TaskCreate, UploadRequest
+from .document_lifecycle_schemas import DocumentTransition, DocumentVersionCreate, DocumentVersionRestore
 from .skills import available_skills
 from .action_schemas import ActionApproval, ActionPrepare, OAuthFinish, OAuthStart
 from .agent_schemas import ActionProposalPromotion, ActionProposalReview, AgentRunCreate
@@ -1411,7 +1412,8 @@ def runtime_manifest(
         return {**runtime_manifest_payload(settings, reviewed_skills), "chat_access_policy": evidence}
     if not editor_route_support:
         return runtime_manifest_payload(settings, reviewed_skills)
-    # Opt-in API route availability is distinct from configured authority.
+    # Editor-only route support; newly gated document routes advertise false
+    # until their own capability is enabled.
     # Keep the canonical v2 response and frozen API/worker v3 identity intact.
     # Older APIs ignore the query; newer editors fail closed if omitted.
     return {
@@ -1421,6 +1423,8 @@ def runtime_manifest(
             "weekly_briefing_create": True,  # atomic goal + schedule admission
             "document_metadata": True,
             "artifact_metadata": True,
+            "document_versions": settings.document_lifecycle_enabled,
+            "document_trash": settings.document_lifecycle_enabled,
         },
     }
 
@@ -2712,6 +2716,11 @@ def create_document(payload: UploadRequest, identity: Identity, services: Servic
     return services.repository.create_upload(identity.account_id, payload, idempotency_key)
 
 
+@router.get("/documents/trash")
+def trashed_documents(identity: Identity, services: Services):
+    return services.repository.list_trashed_documents(identity.account_id)
+
+
 @router.get("/documents/{document_id}")
 def document_metadata(document_id: UUID, identity: Identity, services: Services):
     item = services.repository.get_upload(identity.account_id, str(document_id))
@@ -2723,9 +2732,46 @@ def delete_document(document_id: UUID, identity: Identity, services: Services):
     return services.repository.delete_document(identity.account_id, str(document_id))
 
 
+@router.get("/documents/{document_id}/versions")
+def document_versions(document_id: UUID, identity: Identity, services: Services):
+    return services.repository.list_document_versions(identity.account_id, str(document_id))
+
+
+@router.post("/documents/{document_id}/versions", status_code=201)
+def create_document_version(document_id: UUID, payload: DocumentVersionCreate, identity: Identity, services: Services,
+                            idempotency_key: Annotated[str, Header(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")]):
+    return services.repository.create_document_version(identity.account_id, str(document_id), payload, idempotency_key)
+
+
+@router.post("/documents/{document_id}/trash")
+def trash_document(document_id: UUID, payload: DocumentTransition, identity: Identity, services: Services,
+                   idempotency_key: Annotated[str, Header(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")]):
+    return services.repository.transition_document(identity.account_id, str(document_id), payload, idempotency_key)
+
+
+@router.post("/documents/{document_id}/restore")
+def restore_document(document_id: UUID, payload: DocumentTransition, identity: Identity, services: Services,
+                     idempotency_key: Annotated[str, Header(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")]):
+    return services.repository.transition_document(identity.account_id, str(document_id), payload, idempotency_key, restore=True)
+
+
 @router.put("/documents/{document_id}/content")
 async def upload_content(document_id: UUID, request: Request, identity: Identity, services: Services):
-    item = await run_in_threadpool(services.repository.get_upload, identity.account_id, str(document_id))
+    return await _upload_document_content(str(document_id), None, request, identity, services)
+
+
+@router.put("/documents/{document_id}/versions/{version_id}/content")
+async def upload_version_content(document_id: UUID, version_id: UUID, request: Request, identity: Identity, services: Services):
+    services.repository.require_document_lifecycle()
+    return await _upload_document_content(str(document_id), str(version_id), request, identity, services)
+
+
+async def _upload_document_content(document_id, version_id, request, identity, services):
+    if version_id:
+        item = await run_in_threadpool(services.repository.get_upload, identity.account_id, document_id, version_id)
+    else:
+        item = await run_in_threadpool(services.repository.get_initial_upload, identity.account_id, document_id)
+    version_id = item["version_id"]
     if item["state"] != "uploaded":
         await work_account(identity, services)
     body = bytearray()
@@ -2742,18 +2788,27 @@ async def upload_content(document_id: UUID, request: Request, identity: Identity
     if item["state"] == "uploaded":
         # A response-lost retry must contain the same bytes. Recheck lifetime
         # after reading them, and avoid rewriting an already verified object.
-        current = await run_in_threadpool(services.repository.get_upload, identity.account_id, str(document_id))
+        current = await run_in_threadpool(services.repository.get_upload, identity.account_id, document_id, version_id)
         return {key: value for key, value in current.items() if key != "object_key"}
     if item["kind"] == "pdf" and not body.startswith(b"%PDF-") or item["kind"] in {"docx", "pptx", "xlsx"} and not body.startswith(b"PK\x03\x04"):
         raise CoworkerError("file_type_mismatch", "The file content does not match its extension.", 415)
     await work_account(identity, services)
     await run_in_threadpool(services.storage.put, item["object_key"], bytes(body), "application/octet-stream")
-    return await run_in_threadpool(services.repository.finish_upload, identity.account_id, str(document_id))
+    return await run_in_threadpool(services.repository.finish_upload, identity.account_id, document_id, version_id)
 
 
 @router.get("/documents/{document_id}/content")
 async def download_document_content(document_id: UUID, identity: Identity, services: Services):
-    item = await run_in_threadpool(services.repository.get_upload, identity.account_id, str(document_id))
+    return await _download_document_content(str(document_id), None, identity, services)
+
+
+@router.get("/documents/{document_id}/versions/{version_id}/content")
+async def download_version_content(document_id: UUID, version_id: UUID, identity: Identity, services: Services):
+    services.repository.require_document_lifecycle()
+    return await _download_document_content(str(document_id), str(version_id), identity, services)
+
+
+async def _verified_document_bytes(item, identity, services):
     if item["state"] != "uploaded":
         raise CoworkerError("upload_incomplete", "This document upload has not completed.", 409)
     try:
@@ -2769,6 +2824,17 @@ async def download_document_content(document_id: UUID, identity: Identity, servi
     digest = hashlib.sha256(body).hexdigest()
     if len(body) != item["byte_size"] or not hmac.compare_digest(digest, item["sha256"]):
         raise CoworkerError("document_invalid", "The stored document failed its integrity check. Upload it again.", 503)
+    # Storage I/O must not turn a concurrently deleted, trashed, revoked or
+    # expired source into an authorized response or restoration.
+    current = await run_in_threadpool(services.repository.get_upload, identity.account_id, item["id"], item["version_id"])
+    if current["state"] != "uploaded" or any(current[key] != item[key] for key in ("object_key", "sha256", "byte_size")):
+        raise CoworkerError("document_invalid", "The stored document changed during verification. Reload it before trying again.", 503)
+    return body
+
+
+async def _download_document_content(document_id, version_id, identity, services):
+    item = await run_in_threadpool(services.repository.get_upload, identity.account_id, document_id, version_id)
+    body = await _verified_document_bytes(item, identity, services)
     kind = item["kind"].lower()
     media_type = "text/plain; charset=utf-8" if kind == "txt" else "text/csv; charset=utf-8" if kind == "csv" else "application/octet-stream"
     headers = {
@@ -2778,6 +2844,22 @@ async def download_document_content(document_id: UUID, identity: Identity, servi
         "ETag": '"' + item["sha256"] + '"',
     }
     return Response(content=body, media_type=media_type, headers=headers)
+
+
+@router.post("/documents/{document_id}/versions/{version_id}/restore", status_code=201)
+async def restore_document_version(document_id: UUID, version_id: UUID, payload: DocumentVersionRestore, identity: Identity, services: Services,
+                                   idempotency_key: Annotated[str, Header(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")]):
+    prepared = await run_in_threadpool(
+        services.repository.prepare_document_version_restore, identity.account_id,
+        str(document_id), str(version_id), str(payload.expected_version_id), idempotency_key,
+    )
+    item = prepared["version"]
+    if item["state"] == "uploaded":
+        return {key: value for key, value in item.items() if key != "object_key"}
+    body = await _verified_document_bytes(prepared["source"], identity, services)
+    await work_account(identity, services)
+    await run_in_threadpool(services.storage.put, item["object_key"], body, "application/octet-stream")
+    return await run_in_threadpool(services.repository.finish_upload, identity.account_id, str(document_id), item["version_id"])
 
 
 @router.post("/tasks", status_code=202)

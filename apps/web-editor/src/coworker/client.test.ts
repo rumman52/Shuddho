@@ -4,6 +4,93 @@ import { createHash } from "node:crypto";
 import { CoworkerClient, WorkspaceError, parseProgress, sourceLink, trustedBase } from "./client";
 import { publicAuthConfig } from "./authConfig";
 
+test("document lifecycle requests bind exact versions, lifecycle revisions, and operation keys", async () => {
+  const original = globalThis.fetch;
+  const seen: Array<{ url: string; options?: RequestInit }> = [];
+  const id = "00000000-0000-4000-8000-000000000001";
+  const version = "00000000-0000-4000-8000-000000000002";
+  const previous = "00000000-0000-4000-8000-000000000003";
+  const source = { id, version_id: version, revision: 4, filename: "draft.txt", state: "uploaded", byte_size: 5 };
+  globalThis.fetch = (async (url, options) => {
+    seen.push({ url: String(url), options });
+    return new Response(JSON.stringify(source), { headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const client = new CoworkerClient("/backend", async () => "owner-document-token");
+    await client.documentVersions(id);
+    await client.trashedDocuments();
+    await client.trashDocument(source, "trash-once");
+    await client.restoreTrashedDocument(source, "restore-once");
+    await client.restoreDocumentVersion(id, previous, version, "restore-version-once");
+    assert.equal(seen[0].url, `/backend/api/v1/documents/${id}/versions`);
+    assert.equal(seen[1].url, "/backend/api/v1/documents/trash");
+    assert.equal(seen[2].url, `/backend/api/v1/documents/${id}/trash`);
+    assert.equal(seen[3].url, `/backend/api/v1/documents/${id}/restore`);
+    assert.deepEqual(JSON.parse(String(seen[2].options?.body)), { expected_version_id: version, expected_revision: 4 });
+    assert.deepEqual(JSON.parse(String(seen[4].options?.body)), { expected_version_id: version });
+    assert.equal(seen[4].url, `/backend/api/v1/documents/${id}/versions/${previous}/restore`);
+    assert.equal(new Headers(seen[4].options?.headers).get("Idempotency-Key"), "restore-version-once");
+    assert.ok(seen.every(item => new Headers(item.options?.headers).get("Authorization") === "Bearer owner-document-token"));
+    assert.throws(() => client.trashDocument({ ...source, revision: undefined }, "trash-once"), /Reload/);
+    assert.throws(() => client.restoreTrashedDocument({ ...source, version_id: undefined }, "restore-once"), /Reload/);
+    assert.throws(() => client.documentVersions("../foreign"));
+    assert.throws(() => client.restoreDocumentVersion(id, previous, version, ""));
+    assert.equal(seen.length, 5);
+  } finally { globalThis.fetch = original; }
+});
+
+test("new document version upload completes its exact reservation and replays without another PUT", async () => {
+  const original = globalThis.fetch;
+  const id = "00000000-0000-4000-8000-000000000001";
+  const versionId = "00000000-0000-4000-8000-000000000002";
+  const expected = "00000000-0000-4000-8000-000000000003";
+  const body = "Updated বাংলা draft";
+  const file = new File([body], "draft.txt", { type: "text/plain" });
+  const requests: any[] = [];
+  let published = false;
+  globalThis.fetch = (async (url, options) => {
+    requests.push({ url: String(url), options });
+    if (options?.method === "PUT") published = true;
+    return new Response(JSON.stringify({ id, version_id: versionId, filename: file.name, state: published ? "uploaded" : "awaiting_upload", byte_size: file.size }), { headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const client = new CoworkerClient("/backend", async () => "owner-token");
+    const controller = new AbortController();
+    const saved = await client.uploadDocumentVersion(id, file, expected, "version-upload-once", controller.signal);
+    assert.equal(saved.version_id, versionId);
+    assert.equal(requests[1].url, `/backend/api/v1/documents/${id}/versions/${versionId}/content`);
+    const payload = JSON.parse(String(requests[0].options.body));
+    assert.equal(payload.expected_version_id, expected);
+    assert.equal(payload.sha256, createHash("sha256").update(body).digest("hex"));
+    await client.uploadDocumentVersion(id, file, expected, "version-upload-once", controller.signal);
+    assert.equal(requests.filter(item => item.options.method === "PUT").length, 1);
+    assert.equal(new Headers(requests[2].options.headers).get("Idempotency-Key"), "version-upload-once");
+    controller.abort();
+    await assert.rejects(client.uploadDocumentVersion(id, file, expected, "version-upload-once", controller.signal), /abort/i);
+    assert.equal(requests.length, 3);
+  } finally { globalThis.fetch = original; }
+});
+
+test("historical previews read the selected immutable version and reject altered bytes", async () => {
+  const original = globalThis.fetch;
+  const id = "00000000-0000-4000-8000-000000000001";
+  const version = "00000000-0000-4000-8000-000000000002";
+  const body = "Earlier draft";
+  let content = body;
+  const requests: string[] = [];
+  globalThis.fetch = (async url => { requests.push(String(url)); return new Response(content); }) as typeof fetch;
+  try {
+    const client = new CoworkerClient("/backend", async () => "owner-token");
+    const source = { id, version_id: version, filename: "draft.txt", kind: "txt", state: "uploaded", byte_size: body.length,
+      sha256: createHash("sha256").update(body).digest("hex") };
+    assert.equal(await client.readTextDocumentVersion(source), body);
+    assert.equal(requests[0], `/backend/api/v1/documents/${id}/versions/${version}/content`);
+    content = "Changed draft";
+    await assert.rejects(client.readTextDocumentVersion(source), /integrity check/);
+    assert.throws(() => client.readTextDocumentVersion({ ...source, version_id: undefined }), /Select a saved/);
+  } finally { globalThis.fetch = original; }
+});
+
 test("Fly client binds review, application and test admissions to explicit owned identities", async () => {
   const original = globalThis.fetch;
   const seen: Array<{ url: string; options?: RequestInit }> = [];

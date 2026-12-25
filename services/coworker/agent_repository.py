@@ -944,11 +944,11 @@ class AgentRepository:
                     Document.owner_id == owner,
                     Document.deleted.is_(False),
                     DocumentVersion.owner_id == owner,
-                    DocumentVersion.state == "uploaded",
+                    or_(DocumentVersion.state.in_(["uploaded", "revoked"]), DocumentVersion.published_at.is_not(None)),
                 ).order_by(DocumentVersion.version.desc())).first()
                 # Fail closed when the latest upload has expired; never silently
                 # resurrect an older version that the goal owner did not review.
-                if row is None or (row[0].expires_at is not None
+                if row is None or row[0].state != "uploaded" or (row[0].expires_at is not None
                                    and aware(row[0].expires_at) <= utcnow()):
                     raise not_found()
                 versions.append(row[0].id)

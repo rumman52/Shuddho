@@ -4,6 +4,7 @@ import { CoworkerClient, WorkspaceError, type ActionInput, type ActionRecipient,
 import { beginGoogleConnection, finishGoogleCallback } from "./googleCallback";
 import { beginMicrosoftConnection, finishMicrosoftCallback } from "./microsoftCallback";
 import { beginLinkedInConnection, finishLinkedInCallback } from "./linkedinCallback";
+import type { PluginConnectionFocus } from "./pluginNavigation";
 
 const labels: Record<ExternalAction["state"], string> = { awaiting_approval: "Needs your approval", queued: "Approved · queued", executing: "Executing", succeeded: "Confirmed", failed: "Not completed", cancelled: "Cancelled", expired: "Expired", outcome_unknown: "Result uncertain" };
 const message = (error: unknown) => error instanceof Error ? error.message : "This action could not finish. Please try again.";
@@ -30,7 +31,7 @@ export function actionReceiptTimestamp(
   return timestamp && Number.isFinite(Date.parse(timestamp)) ? timestamp : null;
 }
 
-export default function ActionWorkspace({ client, account, emailDraft, socialDraft, focusActionId, onFocused, onConnectionsChanged }: { client: CoworkerClient; account: string; emailDraft: EmailDraft | null; socialDraft: string | null; focusActionId?: string | null; onFocused?: () => void; onConnectionsChanged?: (connections: ConnectedAccount[]) => void }) {
+export default function ActionWorkspace({ client, account, emailDraft, socialDraft, focusActionId, onFocused, onConnectionsChanged, connectionFocus }: { client: CoworkerClient; account: string; emailDraft: EmailDraft | null; socialDraft: string | null; focusActionId?: string | null; onFocused?: () => void; onConnectionsChanged?: (connections: ConnectedAccount[]) => void; connectionFocus?: PluginConnectionFocus | null }) {
   const { canStartWork } = useWorkspaceAccess();
   const [enabled, setEnabled] = useState(false);
   const [connections, setConnections] = useState<ConnectedAccount[]>([]);
@@ -57,6 +58,9 @@ export default function ActionWorkspace({ client, account, emailDraft, socialDra
   const [mode, setMode] = useState<"email" | "negotiation" | "calendar" | "drive" | "social">("email");
   const microsoftEnabled = import.meta.env.VITE_MICROSOFT_ACTIONS_ENABLED === "true";
   const [provider, setProvider] = useState<"google" | "microsoft" | "linkedin">("google");
+  const [connectionProvider, setConnectionProvider] = useState<PluginConnectionFocus["provider"]>("google");
+  const connectionRows = useRef<Record<string, HTMLDivElement | null>>({});
+  const handledConnectionFocus = useRef<PluginConnectionFocus | null>(null);
   const [to, setTo] = useState(""); const [cc, setCc] = useState(""); const [bcc, setBcc] = useState("");
   const [subject, setSubject] = useState(emailDraft?.subject ?? ""); const [body, setBody] = useState(emailDraft?.body ?? "");
   const [socialText, setSocialText] = useState(socialDraft ?? "");
@@ -80,6 +84,25 @@ export default function ActionWorkspace({ client, account, emailDraft, socialDra
     value => value.provider === provider && value.capability === currentCapability,
   );
   const pending = action?.state === "queued" || action?.state === "executing";
+  const connectionProviderEnabled = enabled
+    && (connectionProvider !== "microsoft" || microsoftEnabled)
+    && (connectionProvider !== "linkedin" || socialPublishingEnabled);
+
+  useEffect(() => { setConnectionProvider(provider); }, [provider]);
+
+  useEffect(() => {
+    if (!connectionFocus || !loaded || handledConnectionFocus.current === connectionFocus) return;
+    if (connectionProvider !== connectionFocus.provider) {
+      setConnectionProvider(connectionFocus.provider);
+      return;
+    }
+    const row = connectionRows.current[`${connectionFocus.provider}:${connectionFocus.capability}`];
+    if (row) {
+      row.scrollIntoView({ block: "nearest" });
+      row.focus({ preventScroll: true });
+      handledConnectionFocus.current = connectionFocus;
+    }
+  }, [connectionFocus, connectionProvider, loaded]);
 
   useEffect(() => {
     let alive = true;
@@ -308,44 +331,39 @@ export default function ActionWorkspace({ client, account, emailDraft, socialDra
     <div className="cw-action-intro"><div><span className="cw-eyebrow">Your final say</span><h2>From a good draft to done.</h2><p>Prepare an external action, review every detail, then approve it.</p></div></div>
     {error && <p className="cw-error" role="alert">{error}</p>}{notice && <p className="cw-notice" role="status">{notice}</p>}
     {!loaded ? <p role="status">Loading connections…</p> : !enabled && <p className="cw-notice">New actions are not enabled in this workspace. Saved previews and receipts remain available.</p>}
-    {(microsoftEnabled || socialPublishingEnabled) && <label>Provider<select aria-label="Action provider" value={provider} onChange={event => {
-      const next = event.target.value as "google" | "microsoft" | "linkedin";
-      setProvider(next);
-      setReplyParentId(null);
-      if (next === "linkedin") setMode("social");
-      else if (mode === "social" || (next === "microsoft" && mode === "drive")) setMode("email");
-    }} disabled={Boolean(busy) || Boolean(replyParentId)}>
+    <label>Connection provider<select aria-label="Connection provider" value={connectionProvider} onChange={event => setConnectionProvider(event.target.value as PluginConnectionFocus["provider"])} disabled={Boolean(busy)}>
       <option value="google">Google</option>
-      {microsoftEnabled && <option value="microsoft">Microsoft</option>}
-      {socialPublishingEnabled && <option value="linkedin">LinkedIn</option>}
-    </select></label>}
+      {(microsoftEnabled || connectionProvider === "microsoft" || connections.some(value => value.provider === "microsoft" && value.active)) && <option value="microsoft">Microsoft</option>}
+      {(socialPublishingEnabled || connectionProvider === "linkedin" || connections.some(value => value.provider === "linkedin" && value.active)) && <option value="linkedin">LinkedIn</option>}
+    </select></label>
+    {loaded && !connectionProviderEnabled && <p className="cw-notice">New connections for this provider are not enabled in this workspace. Existing connections can still be disconnected.</p>}
     <div className="cw-connection-grid">{(
-      provider === "google"
+      connectionProvider === "google"
         ? (readsEnabled
           ? (["email", "calendar", "drive", "email_read", "calendar_read"] as const)
           : (["email", "calendar", "drive"] as const))
-        : provider === "microsoft"
+        : connectionProvider === "microsoft"
           ? (readsEnabled
             ? (["email", "calendar", "email_read", "calendar_read"] as const)
             : (["email", "calendar"] as const))
           : (["social"] as const)
     ).map(capability => {
-      const connected = connections.find(value => value.provider === provider && value.capability === capability);
-      const label = provider === "linkedin"
+      const connected = connections.find(value => value.provider === connectionProvider && value.capability === capability && value.active);
+      const label = connectionProvider === "linkedin"
         ? "LinkedIn"
         : capability === "email"
-          ? (provider === "google" ? "Gmail" : "Outlook / Microsoft Mail")
+          ? (connectionProvider === "google" ? "Gmail" : "Outlook / Microsoft Mail")
           : capability === "calendar"
-            ? (provider === "google" ? "Google Calendar" : "Microsoft Calendar")
+            ? (connectionProvider === "google" ? "Google Calendar" : "Microsoft Calendar")
             : capability === "email_read"
-              ? (provider === "google" ? "Gmail read context" : "Outlook read context")
+              ? (connectionProvider === "google" ? "Gmail read context" : "Outlook read context")
               : capability === "calendar_read"
-                ? (provider === "google" ? "Google Calendar read context" : "Microsoft Calendar read context")
+                ? (connectionProvider === "google" ? "Google Calendar read context" : "Microsoft Calendar read context")
                 : "Google Drive";
-      const google = provider === "google";
-      const controlLabel = provider === "linkedin"
+      const google = connectionProvider === "google";
+      const controlLabel = connectionProvider === "linkedin"
         ? "LinkedIn"
-        : microsoftEnabled
+        : microsoftEnabled || connectionProvider === "microsoft"
           ? label
           : capability === "email"
             ? "Gmail"
@@ -356,7 +374,7 @@ export default function ActionWorkspace({ client, account, emailDraft, socialDra
                 : capability === "calendar_read"
                   ? "Calendar read"
                   : "Google Drive";
-      const accountLabel = provider === "linkedin" ? "Connected personal member" : connected?.email;
+      const accountLabel = connectionProvider === "linkedin" ? "Connected personal member" : connected?.email;
       const description = capability === "social"
         ? "Publish public text posts only after explicit approval"
         : capability === "email"
@@ -364,31 +382,42 @@ export default function ActionWorkspace({ client, account, emailDraft, socialDra
           : capability === "calendar"
             ? "Create events in your primary calendar"
             : capability === "email_read"
-              ? (provider === "google"
+              ? (connectionProvider === "google"
                 ? "Read bounded Gmail metadata/snippets only after a separate Agent read grant"
                 : "Read bounded Outlook mail metadata only after a separate Agent read grant")
               : capability === "calendar_read"
                 ? "Read bounded calendar events only after a separate Agent read grant"
                 : "Share one approved Shuddho artifact";
-      return <div className="cw-connection" key={provider + capability}><div><strong>{label}</strong><small>{connected ? accountLabel : description}</small></div>
+      return <div className="cw-connection" key={connectionProvider + capability} ref={node => { connectionRows.current[`${connectionProvider}:${capability}`] = node; }} role="group" tabIndex={-1} aria-label={`${label} connection`}><div><strong>{label}</strong><small>{connected ? accountLabel : description}</small></div>
         {connected ? <button className="cw-text-button" disabled={Boolean(busy)} onClick={() => {
-          const confirmation = provider === "linkedin"
+          const confirmation = connectionProvider === "linkedin"
             ? `Disconnect LinkedIn? Pending actions will be cancelled. An action already executing may still finish.`
             : `Disconnect ${connected.email} for ${capability}? Pending actions will be cancelled. An action already executing may still finish.`;
           if (!window.confirm(confirmation)) return;
           void run("disconnect", async () => { const result = await client.disconnect(connected.id); setNotice(result.message); setReload(x => x + 1); if (action) updateAction(await client.action(action.id)); });
-        }}>Disconnect {controlLabel}</button> : <button className="cw-secondary" disabled={!canStartWork || !enabled || Boolean(busy)} onClick={() => void run("connect", () => google
+        }}>Disconnect {controlLabel}</button> : <button className="cw-secondary" disabled={!canStartWork || !connectionProviderEnabled || (capability === "drive" && !documentSharingEnabled) || Boolean(busy)} onClick={() => void run("connect", () => google
           ? beginGoogleConnection(client, account, capability as "email" | "calendar" | "drive" | "email_read" | "calendar_read")
-          : provider === "microsoft"
+          : connectionProvider === "microsoft"
             ? beginMicrosoftConnection(client, account, capability as "email" | "calendar" | "email_read" | "calendar_read")
             : beginLinkedInConnection(client, account))}>Connect {controlLabel}</button>}
       </div>;
     })}</div>
-    <p className="cw-fineprint">{provider === "google"
+    <p className="cw-fineprint">{connectionProvider === "google"
       ? <>Google permissions can also be removed in your <a href="https://myaccount.google.com/connections" target="_blank" rel="noreferrer">Google Account</a>.</>
-      : provider === "microsoft"
+      : connectionProvider === "microsoft"
         ? <>Microsoft permissions can also be reviewed in your Microsoft account's app permissions.</>
         : <>LinkedIn publishing uses only your connected personal member and the post text you explicitly approve. No feed-read, company-page, media, comments, likes, scheduling, edit, or delete permission is used.</>}</p>
+    {(microsoftEnabled || socialPublishingEnabled) && <label>Action provider<select aria-label="Action provider" value={provider} onChange={event => {
+      const next = event.target.value as "google" | "microsoft" | "linkedin";
+      setProvider(next);
+      setReplyParentId(null);
+      if (next === "linkedin") setMode("social");
+      else if (mode === "social" || (next === "microsoft" && mode === "drive")) setMode("email");
+    }} disabled={Boolean(busy) || Boolean(replyParentId)}>
+      <option value="google">Google</option>
+      {microsoftEnabled && <option value="microsoft">Microsoft</option>}
+      {socialPublishingEnabled && <option value="linkedin">LinkedIn</option>}
+    </select></label>}
     <div className="cw-layout"><div className="cw-compose cw-action-compose">
       <div className="cw-card-title"><span className="cw-step-number">01</span><div><h2>{composing ? "Prepare an action" : "Action details"}</h2><p>{composing ? "Nothing is sent when you prepare a preview." : "This preview is saved exactly as shown."}</p></div></div>
       {composing ? <form onSubmit={prepare}>

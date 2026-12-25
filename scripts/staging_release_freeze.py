@@ -24,7 +24,7 @@ from scripts.staging_release_evidence import (
 
 SCHEMA_VERSION = 1  # PA-10 rollout / freeze evidence version
 RUNTIME_SCHEMA_VERSION = 3  # /api/v1/runtime-manifest/v3
-EXPECTED_SCHEMA_REVISION = "0074_chat_access_and_capacity"
+EXPECTED_SCHEMA_REVISION = "0075_document_lifecycle"
 from services.coworker.runtime_identity import WORKER_IDENTITY_KEYS
 EVIDENCE_KIND = "pa10_staging_release_freeze"
 PRODUCTION_ENVIRONMENTS = {"prod", "production"}

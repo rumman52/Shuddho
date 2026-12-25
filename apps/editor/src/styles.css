@@ -1002,13 +1002,18 @@ body { margin: 0; overflow: hidden; background: var(--rukh-bg); color: var(--ruk
     flex: 1 1 100%;
     width: 100%;
     max-width: 100%;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     justify-content: flex-start;
     gap: 7px;
-    overflow-x: auto;
-    scrollbar-width: none;
+    overflow: visible;
   }
-  .rukh-editor-app:has(.rukh-editor-library) .rukh-editor-top-actions::-webkit-scrollbar { display: none; }
+  .rukh-editor-app:has(.rukh-editor-library) .rukh-editor-save-status,
+  .rukh-editor-app:has(.rukh-editor-library) .rukh-editor-save-error {
+    flex: 0 0 100%;
+    order: 1;
+    overflow: visible;
+    overflow-wrap: anywhere;
+  }
   .rukh-editor-canvas .app-header { align-items: flex-start; }
   .rukh-editor-canvas .brand-text { flex: 1 1 100%; }
   .rukh-editor-canvas .header-actions { width: 100%; justify-content: flex-start; }
@@ -1430,6 +1435,40 @@ body { margin: 0; overflow: hidden; background: var(--rukh-bg); color: var(--ruk
   line-height: 1.7;
 }
 .rukh-document-empty-state__actions { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 9px; }
+.rukh-save-version-button {
+  min-height: 34px; padding: 7px 12px; border: 1px solid var(--rukh-border-strong);
+  border-radius: 8px; color: var(--rukh-text); background: var(--rukh-surface); cursor: pointer;
+}
+.rukh-save-version-button:disabled { opacity: .5; cursor: not-allowed; }
+.rukh-lifecycle { min-width: 0; display: grid; gap: 16px; }
+.rukh-lifecycle-toolbar { display: flex; align-items: end; gap: 14px; flex-wrap: wrap; }
+.rukh-lifecycle-toolbar label { display: grid; gap: 7px; color: var(--rukh-text); font-size: 13px; flex: 1; min-width: 180px; }
+.rukh-lifecycle-toolbar select {
+  min-height: 40px; width: 100%; padding: 8px 12px; border: 1px solid var(--rukh-border-strong);
+  border-radius: 8px; color: var(--rukh-text); background: var(--rukh-surface); font: inherit;
+}
+.rukh-lifecycle-retention { margin: 0; font-size: 13px; line-height: 1.6; color: var(--rukh-muted); }
+.rukh-lifecycle-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.rukh-lifecycle-item {
+  min-width: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 20px; border: 1px solid var(--rukh-border-strong); border-radius: 12px; background: var(--rukh-surface);
+}
+.rukh-lifecycle-detail { min-width: 0; }
+.rukh-lifecycle-detail h2 { margin: 0 0 8px; font-size: 15px; color: var(--rukh-text); overflow-wrap: anywhere; }
+.rukh-lifecycle-detail p { margin: 4px 0; font-size: 12px; color: var(--rukh-muted); line-height: 1.6; }
+.rukh-lifecycle-badge { margin-inline-start: 10px; padding: 3px 7px; border-radius: 6px; font-size: 11px; color: var(--rukh-accent); background: var(--rukh-accent-soft); }
+.rukh-lifecycle-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.rukh-lifecycle-actions button, .rukh-version-preview button {
+  min-height: 40px; padding: 8px 12px; border: 1px solid var(--rukh-border-strong); border-radius: 8px;
+  color: var(--rukh-text); background: var(--rukh-surface); font-size: 12px; cursor: pointer;
+}
+.rukh-lifecycle-actions button.rukh-document-button--primary { background: var(--rukh-accent); color: white; border-color: var(--rukh-accent); }
+.rukh-lifecycle-actions button:disabled { opacity: .5; cursor: not-allowed; }
+.rukh-version-preview { min-width: 0; padding: 20px; border: 1px solid var(--rukh-border-strong); border-radius: 12px; background: var(--rukh-surface); }
+.rukh-version-preview header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.rukh-version-preview h2 { font-size: 15px; overflow-wrap: anywhere; }
+.rukh-version-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 420px; overflow-y: auto; font: inherit; font-size: 14px; line-height: 1.7; }
+.rukh-lifecycle select:focus-visible, .rukh-save-version-button:focus-visible { outline: 2px solid var(--rukh-accent); outline-offset: 3px; }
 .rukh-document-dashboard button:focus-visible,
 .rukh-document-dashboard input:focus-visible {
   outline: 2px solid var(--rukh-accent);
@@ -1461,6 +1500,10 @@ body { margin: 0; overflow: hidden; background: var(--rukh-bg); color: var(--ruk
   .rukh-document-card { min-height: 208px; }
   .rukh-document-empty-state__actions { width: 100%; }
   .rukh-document-empty-state__actions .rukh-document-button { width: 100%; }
+  .rukh-lifecycle-item { padding: 16px; }
+  .rukh-lifecycle-actions { width: 100%; }
+  .rukh-lifecycle-actions button { flex: 1 1 140px; min-height: 44px; }
+  .rukh-document-card__actions { flex-wrap: wrap; justify-content: end; }
 }
 @media (prefers-reduced-motion: reduce) {
   .rukh-document-card,

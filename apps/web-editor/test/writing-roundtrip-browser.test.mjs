@@ -53,11 +53,19 @@ async function fixture(options = {}) {
     documents: new Map(), conversations: new Map(options.existing ? [[chatId, chat()]] : []),
     messages: new Map(), uploadKeys: new Map(), createKeys: new Map(), messageKeys: new Map(),
     uploads: 0, creates: 0, appends: 0, metadataReads: 0, loseMessage: Boolean(options.loseMessage),
+    versions: new Map(), versionKeys: new Map(), lifecycleKeys: new Map(), versionWrites: 0,
     loseUpload: Boolean(options.loseUpload), stale: options.stale,
     project: { id: projectId, name: "Writing project", description: "Keep this project context.", revision: 1,
       created_at: now, updated_at: now, resources: options.existing ? [link("conversation", chatId)] : [] },
     artifactText: "পুরোনো খসড়াটি একই প্রকল্পে সম্পাদনা করুন।",
   };
+  if (options.lifecycle) {
+    const body = "Original বাংলা document";
+    const source = { id: "00000000-0000-4000-8000-000000000006", version_id: randomUUID(), filename: "source.txt", body,
+      kind: "txt", state: "uploaded", byte_size: Buffer.byteLength(body), sha256: digest(body), created_at: now,
+      version: 1, current_version: true, revision: 1, expires_at: new Date(Date.now() + 3600000).toISOString(), restorable: true };
+    state.documents.set(source.id, source); state.versions.set(source.id, [source]);
+  }
   const page = await context.newPage();
   page.setDefaultTimeout(15000);
   const errors = [];
@@ -70,7 +78,7 @@ async function fixture(options = {}) {
     const denied = (message = "This item was not found in your workspace.", status = 404, code = "not_found") => json({ error: { message, code } }, status);
     if (path === "/api/v1/tasks") return json({ tasks: [] });
     if (path === "/api/v1/documents") {
-      if (method === "GET") return json({ documents: [...state.documents.values()].filter(item => item.state === "uploaded") });
+      if (method === "GET") return json({ documents: [...state.documents.values()].filter(item => item.state === "uploaded" && !item.trashed_at) });
       const payload = request.postDataJSON();
       const key = request.headers()["idempotency-key"];
       if (key && state.uploadKeys.has(key)) return json(state.documents.get(state.uploadKeys.get(key)), 201);
@@ -79,6 +87,40 @@ async function fixture(options = {}) {
       state.documents.set(record.id, record);
       if (key) state.uploadKeys.set(key, record.id);
       return json(record, 201);
+    }
+    if (path === "/api/v1/documents/trash") return json({ documents: [...state.documents.values()].filter(item => item.trashed_at) });
+    const lifecycle = path.match(/^\/api\/v1\/documents\/([^/]+)\/(trash|restore)$/);
+    if (lifecycle && method === "POST") {
+      const source = state.documents.get(lifecycle[1]);
+      const key = request.headers()["idempotency-key"];
+      if (state.lifecycleKeys.has(key)) return json(state.lifecycleKeys.get(key));
+      const payload = request.postDataJSON();
+      if (!source || source.version_id !== payload.expected_version_id || source.revision !== payload.expected_revision) return denied("Document changed.", 409);
+      source.trashed_at = lifecycle[2] === "trash" ? new Date().toISOString() : null; source.revision++;
+      state.lifecycleKeys.set(key, { ...source }); return json(source);
+    }
+    const versionMatch = path.match(/^\/api\/v1\/documents\/([^/]+)\/versions(?:\/([^/]+)\/(content|restore))?$/);
+    if (versionMatch) {
+      const source = state.documents.get(versionMatch[1]);
+      if (!source || source.trashed_at) return denied();
+      const versions = state.versions.get(source.id) ?? [];
+      if (!versionMatch[2] && method === "GET") return json({ document_id: source.id, versions: [...versions].reverse().map(item => ({ ...item, current_version: item.version_id === source.version_id })) });
+      const selected = versions.find(item => item.version_id === versionMatch[2]);
+      if (versionMatch[3] === "content") {
+        if (!selected) return denied();
+        if (method === "GET") return route.fulfill({ contentType: "text/plain; charset=utf-8", body: selected.body });
+        selected.body = request.postDataBuffer().toString("utf8"); selected.state = "uploaded";
+        state.documents.set(source.id, selected); state.versionWrites++; return json(selected);
+      }
+      const key = request.headers()["idempotency-key"];
+      if (state.versionKeys.has(key)) return json(state.versionKeys.get(key));
+      const payload = request.postDataJSON();
+      if (payload.expected_version_id !== source.version_id) return denied("Document changed.", 409);
+      const next = { ...(selected ?? source), ...(selected ? {} : payload), version_id: randomUUID(), version: versions.length + 1,
+        state: selected ? "uploaded" : "awaiting_upload", created_at: new Date().toISOString(), current_version: true };
+      versions.push(next); state.versions.set(source.id, versions); state.versionKeys.set(key, next);
+      if (selected) { state.documents.set(source.id, next); state.versionWrites++; }
+      return json(next, 201);
     }
     const docMatch = path.match(/^\/api\/v1\/documents\/([^/]+)(\/content)?$/);
     if (docMatch) {
@@ -90,6 +132,7 @@ async function fixture(options = {}) {
         record.state = "uploaded";
         if (state.loseUpload) { state.loseUpload = false; return route.abort("connectionreset"); }
       }
+      if (docMatch[2] && method === "GET") return route.fulfill({ contentType: "text/plain; charset=utf-8", body: record.body });
       return json(record);
     }
     if (path === "/api/v1/workspace-manifest") return json({
@@ -156,7 +199,8 @@ async function fixture(options = {}) {
       const requested = new URL(request.url()).searchParams.get("editor_route_support") === "true";
       return json({
         capabilities: { conversation_replies: false, grounded_conversation_replies: false, projects: true },
-        ...(requested && !options.staleMetadata ? { editor_route_support: { document_metadata: true, artifact_metadata: true } } : {}),
+        ...(requested && !options.staleMetadata ? { editor_route_support: { document_metadata: true, artifact_metadata: true,
+          document_versions: Boolean(options.lifecycle), document_trash: Boolean(options.lifecycle) } } : {}),
       });
     }
     if (path === "/api/v1/memory") return json({ enabled: false, facts: [] });
@@ -174,6 +218,53 @@ async function draft(page, query = `?project=${projectId}`, text = "A reviewed d
   await page.getByRole("textbox", { name: "Bangla editor", exact: true }).fill(text);
 }
 const send = page => page.getByRole("button", { name: "Send to AI Coworker ↗", exact: true }).click();
+
+for (const width of [1365, 390]) {
+  test(`Writing versions and Trash complete the same document journey at ${width}px`, async () => {
+    const f = await fixture({ lifecycle: true });
+    try {
+      await f.page.setViewportSize({ width, height: 960 });
+      f.page.on("dialog", dialog => dialog.accept());
+      await f.page.goto(base + "/writing");
+      await f.page.getByRole("button", { name: "Open", exact: true }).click();
+      await f.page.evaluate(async () => { await document.fonts.ready; });
+      const editor = f.page.getByRole("textbox", { name: "Bangla editor", exact: true });
+      assert.equal(await editor.inputValue(), "Original বাংলা document");
+      await editor.fill("Updated বাংলা document");
+      await f.page.getByRole("button", { name: "Save a new version of this document", exact: true }).click();
+      const savedStatus = f.page.getByRole("status").filter({ hasText: /^Saved to workspace$/ });
+      await savedStatus.waitFor();
+      const feedback = await savedStatus.boundingBox();
+      assert.ok(feedback && feedback.width > 0 && feedback.height > 0, "save confirmation remains visible after fonts load");
+      assert.ok(feedback.x >= 0 && feedback.x + feedback.width <= width + 1 && feedback.y >= 0 && feedback.y + feedback.height <= 961,
+        "save confirmation stays inside the viewport without scrolling the action row");
+      assert.equal(f.state.documents.size, 1); assert.equal(f.state.versionWrites, 1);
+      await f.page.getByRole("button", { name: "← Documents", exact: true }).click();
+      await f.page.getByRole("button", { name: "Version history for source.txt", exact: true }).click();
+      await f.page.getByRole("button", { name: "Preview version 1", exact: true }).click();
+      await f.page.getByRole("region", { name: "Version preview" }).getByText("Original বাংলা document", { exact: true }).waitFor();
+      await f.page.getByRole("button", { name: "Restore version 1", exact: true }).click();
+      await f.page.getByRole("heading", { name: /Version 3/ }).waitFor();
+      assert.equal(f.state.versionWrites, 2);
+      assert.equal([...f.state.documents.values()][0].body, "Original বাংলা document");
+      const navigate = async name => {
+        const menu = f.page.getByRole("button", { name: "Open navigation", exact: true });
+        if (await menu.isVisible()) await menu.click();
+        await f.page.getByRole("navigation", { name: "Writing Assistant document sections" }).getByRole("button", { name, exact: true }).click();
+      };
+      await navigate("Documents");
+      await f.page.getByRole("button", { name: "Move source.txt to Trash", exact: true }).click();
+      await f.page.getByRole("heading", { name: "No documents yet", exact: true }).waitFor();
+      await navigate("Trash");
+      await f.page.getByRole("button", { name: "Restore source.txt", exact: true }).click();
+      await f.page.getByRole("heading", { name: "Trash is empty", exact: true }).waitFor();
+      await navigate("Documents");
+      await f.page.getByRole("button", { name: "Version history for source.txt", exact: true }).waitFor();
+      assert.equal(await f.page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false, "document actions fit the viewport");
+      assert.deepEqual(f.errors, []);
+    } finally { await f.close(); }
+  });
+}
 
 test("project-only Writing handoff links its new conversation and exact saved copy before navigation", async () => {
   const f = await fixture();

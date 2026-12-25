@@ -30,8 +30,9 @@ def seeded_versions(directory: Path) -> Path:
 
 def test_actual_migration_graph_flags_the_observed_staging_0070_as_older():
     graph, head = migration_graph()
-    assert head == "0074_chat_access_and_capacity"
-    assert set(graph[head]) == {"0073_worker_runtime_identity"}
+    assert head == "0075_document_lifecycle"
+    assert set(graph[head]) == {"0074_chat_access_and_capacity"}
+    assert set(graph["0074_chat_access_and_capacity"]) == {"0073_worker_runtime_identity"}
     assert set(graph["0073_worker_runtime_identity"]) == {"0072_merge_0071_heads"}
     assert set(graph["0072_merge_0071_heads"]) == {"0071", "0071_project_scoped_goals"}
     outcome = source_schema_alignment("0070")
@@ -41,7 +42,7 @@ def test_actual_migration_graph_flags_the_observed_staging_0070_as_older():
         "code_head": head,
         "source_is_current": False,
         "pending_migrations": [
-            "0071", "0071_project_scoped_goals", "0072_merge_0071_heads", "0073_worker_runtime_identity", "0074_chat_access_and_capacity"
+            "0071", "0071_project_scoped_goals", "0072_merge_0071_heads", "0073_worker_runtime_identity", "0074_chat_access_and_capacity", "0075_document_lifecycle"
         ],
         "release_qualified": False,
     }
@@ -120,14 +121,23 @@ def test_read_only_cli_reports_stale_migration_as_failure_without_claiming_acces
     assert main(["--observed-revision", "0070"]) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "migration_required"
-    assert report["code_head"] == "0074_chat_access_and_capacity"
+    assert report["code_head"] == "0075_document_lifecycle"
     assert report["observation_authenticity_verified"] is False
     assert report["release_qualified"] is False
 
 
 def test_read_only_cli_current_revision_does_not_imply_release_approval(capsys):
-    assert main(["--observed-revision", "0074_chat_access_and_capacity"]) == 0
+    assert main(["--observed-revision", "0075_document_lifecycle"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["source_is_current"] is True
     assert report["observation_authenticity_verified"] is False
     assert report["release_qualified"] is False
+
+
+def test_document_lifecycle_is_required_after_chat_access_migration():
+    outcome = source_schema_alignment("0074_chat_access_and_capacity")
+    assert outcome["status"] == "migration_required"
+    assert outcome["code_head"] == "0075_document_lifecycle"
+    assert outcome["pending_migrations"] == ["0075_document_lifecycle"]
+    assert outcome["source_is_current"] is False
+    assert outcome["release_qualified"] is False

@@ -31,9 +31,17 @@ pytestmark = pytest.mark.coworker_integration
 
 MERGE = "0072_merge_0071_heads"
 LEGACY_HEAD = "0073_worker_runtime_identity"
-HEAD = "0074_chat_access_and_capacity"
+CHAT_ACCESS_HEAD = "0074_chat_access_and_capacity"
+HEAD = "0075_document_lifecycle"
 CHAT_ACCESS_TABLES = {
     "cw_account_entitlements", "cw_provider_quota_windows", "cw_provider_route_health",
+}
+DOCUMENT_LIFECYCLE_TABLES = {"cw_document_lifecycle_receipts"}
+DOCUMENT_LIFECYCLE_COLUMNS = {
+    ("cw_documents", "trashed_at"), ("cw_documents", "lifecycle_revision"),
+    *(("cw_document_versions", name) for name in (
+        "created_at", "base_version_id", "restored_from_version_id", "operation_fingerprint", "published_at",
+    )),
 }
 IDENTITY_COLUMNS = {("cw_worker_instances", key) for key in (
     "build_digest", "schema_revision", "model_provider", "model_id", "runtime_identity_sha256",
@@ -259,24 +267,40 @@ def test_dual_0071_first_parent_upgrade_merge_rollback_and_replay(first_parent):
             check_current_revision(url)
         _old_reader(url, sample)
 
-        command.upgrade(config, "head")
-        current, columns, indexes, constraints = _readback(url, expect_worker_identity=True)
-        assert current["revision"] == HEAD
-        assert (NEW_COLUMNS | IDENTITY_COLUMNS) <= columns
-        assert INDEX in indexes and FK in constraints
-        expected_data = {
+        command.upgrade(config, CHAT_ACCESS_HEAD)
+        access, columns, indexes, constraints = _readback(url, expect_worker_identity=True)
+        assert access["revision"] == CHAT_ACCESS_HEAD
+        expected_access_data = {
             **_data_only(baseline),
             **{name: {"rows": 0, "sha256": sha256(b"").hexdigest()} for name in CHAT_ACCESS_TABLES},
         }
+        assert _data_only(access) == expected_access_data
+        assert not (DOCUMENT_LIFECYCLE_COLUMNS & columns)
+        with pytest.raises(DatabaseReadinessError, match="migration revision"):
+            check_current_revision(url)
+        with pytest.raises(RuntimeError, match="Retain Chat access receipts"):
+            command.downgrade(config, "0070")
+        assert _readback(url, expect_worker_identity=True)[0] == access
+        _old_reader(url, sample)
+
+        command.upgrade(config, "head")
+        current, columns, indexes, constraints = _readback(url, expect_worker_identity=True)
+        assert current["revision"] == HEAD
+        assert (NEW_COLUMNS | IDENTITY_COLUMNS | DOCUMENT_LIFECYCLE_COLUMNS) <= columns
+        assert INDEX in indexes and FK in constraints
+        expected_data = {
+            **expected_access_data,
+            **{name: {"rows": 0, "sha256": sha256(b"").hexdigest()} for name in DOCUMENT_LIFECYCLE_TABLES},
+        }
         # Exact equality preserves every old row/digest and permits only these
-        # three empty tables; arbitrary extra tables or seeded grants fail.
+        # four empty receipt/accounting tables; extra tables or seeded grants fail.
         assert _data_only(current) == expected_data
         check_current_revision(url)
         _old_reader(url, sample)
         command.upgrade(config, "head")
         assert _readback(url, expect_worker_identity=True)[0] == current
 
-        with pytest.raises(RuntimeError, match="Retain Chat access receipts"):
+        with pytest.raises(RuntimeError, match="Retain document history and deletion receipts"):
             command.downgrade(config, "0070")
         assert _readback(url, expect_worker_identity=True)[0] == current
         check_current_revision(url)

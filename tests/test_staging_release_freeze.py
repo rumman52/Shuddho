@@ -209,7 +209,7 @@ def test_verify_freezes_exact_runtime_identity(tmp_path):
 def test_prepare_binds_build_digest_schema_model_and_queue(tmp_path):
     state = prepared(tmp_path)
     assert state["expected_build_digest"] == "b" * 64
-    assert state["expected_schema_revision"] == "0074_chat_access_and_capacity"
+    assert state["expected_schema_revision"] == "0075_document_lifecycle"
     assert state["expected_model_provider"] == "deepseek"
     assert state["expected_model_id"] == "deepseek-flash"
     assert state["expected_task_queue"] == "shuddho-documents-v1"
@@ -231,6 +231,7 @@ def test_verify_freezes_api_and_worker_build_identity(tmp_path):
 @pytest.mark.parametrize("field,value", [
     ("build_digest", "f" * 64),
     ("schema_revision", "0072_merge_0071_heads"),
+    ("schema_revision", "0074_chat_access_and_capacity"),
     ("model_provider", "gemma"),
     ("model_id", "another-model"),
     ("task_queue", "unreviewed-queue"),

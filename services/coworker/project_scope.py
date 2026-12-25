@@ -4,6 +4,7 @@ from __future__ import annotations
 from sqlalchemy import select
 
 from .errors import CoworkerError
+from .document_lifecycle import current_document_version
 from .models import (
     Account, AgentRun, AutomationRevision, ConnectorSubscription, Document, DocumentVersion,
     PersonalGoal, PersonalGoalRevision, Project, ProjectResource, utcnow,
@@ -91,10 +92,7 @@ def validate_project_document_scope(
 
     now = utcnow()
     for document in documents:
-        latest = db.scalar(select(DocumentVersion).where(
-            DocumentVersion.document_id == document.id,
-            DocumentVersion.owner_id == owner,
-        ).order_by(DocumentVersion.version.desc()).limit(1).with_for_update())
+        latest = current_document_version(db, document.id, owner, lock=True)
         if (
             latest is None
             or latest.state != "uploaded"
