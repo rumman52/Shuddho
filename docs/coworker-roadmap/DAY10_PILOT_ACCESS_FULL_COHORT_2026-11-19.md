@@ -45,8 +45,9 @@ It fails closed unless all of these are true:
    no blockers and no claimed activation by the decision CLI. The current
    decision CLI scorecard must record a recognized measured Day 8 profile,
    its freeze hash, the original Day 8 development and Day 9 first-run
-   artifact hashes, and the final runtime readbacks artifact hash. A legacy
-   READY summary is insufficient. The successful access receipt records the
+   artifact hashes, the final runtime readbacks artifact hash, and the exact
+   native protected-main CI observation and separate native-governance digests.
+   A legacy READY summary or hand-entered job-success map is insufficient. The successful access receipt records the
    exact SHA-256 of the decision bytes that were read; the operator must
    compare this against the separately authenticated decision and evidence.
 3. An independently owner-controlled, private (0600), non-symlink JSON file

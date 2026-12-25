@@ -127,7 +127,7 @@ class RetentionService:
             "object_deleted": True, "object_cleanup_pending": False,
         }
 
-    def erase_task(self, owner: str, task_id: str) -> dict:
+    def erase_task(self, owner: str, task_id: str, *, expected_object_keys: frozenset[str] | None = None) -> dict:
         with self.sessions.begin() as db:
             task = db.scalar(select(Task).where(
                 Task.id == task_id, Task.owner_id == owner,
@@ -145,6 +145,8 @@ class RetentionService:
             steps = list(db.scalars(select(Step).where(Step.task_id == task_id)).all())
             object_keys = {item.object_key for item in artifacts}
             object_keys.update(self._step_object_keys(steps))
+            if expected_object_keys is not None and object_keys != expected_object_keys:
+                raise CoworkerError("erasure_scope_changed", "Task object set differs from the reviewed erasure scope.", 409)
 
             db.execute(delete(Artifact).where(Artifact.task_id == task_id, Artifact.owner_id == owner))
             db.execute(delete(ModelAttempt).where(ModelAttempt.task_id == task_id, ModelAttempt.owner_id == owner))
@@ -157,7 +159,7 @@ class RetentionService:
         deleted, failed = self._delete_objects(object_keys)
         return {"task_id": task_id, "database_erased": True, "objects_deleted": deleted, "objects_failed": failed}
 
-    def erase_account(self, owner: str) -> dict:
+    def erase_account(self, owner: str, *, expected_object_keys: frozenset[str] | None = None) -> dict:
         with self.sessions.begin() as db:
             account = db.scalar(select(Account).where(Account.id == owner).with_for_update())
             if account is None:
@@ -224,7 +226,7 @@ class RetentionService:
             # Revoke provider tokens before deleting their encrypted local
             # copies. If GitHub cannot confirm revocation, abort account
             # erasure rather than leave a live credential without a retry path.
-            if self.github is not None:
+            if expected_object_keys is None and self.github is not None:
                 self.github.revoke_installations_in_transaction(db, owner)
 
             documents = list(db.scalars(select(DocumentVersion).where(DocumentVersion.owner_id == owner)).all())
@@ -236,6 +238,13 @@ class RetentionService:
             object_keys.update(self._step_object_keys(steps))
             fly_patches = list(db.scalars(select(FlyPatchProposal).where(FlyPatchProposal.owner_id == owner)).all())
             object_keys.update(item.patch_object_key for item in fly_patches if item.patch_object_key)
+            if expected_object_keys is not None:
+                # A scoped synthetic erasure must not revoke external authority
+                # or remove object keys that were absent from the reviewed scope.
+                if (object_keys != expected_object_keys
+                        or db.scalar(select(GitHubInstallation.id).where(GitHubInstallation.owner_id == owner).limit(1)) is not None
+                        or db.scalar(select(Connection.id).where(Connection.owner_id == owner).limit(1)) is not None):
+                    raise CoworkerError("erasure_scope_changed", "Account object set or connection differs from the reviewed erasure scope.", 409)
 
             run_ids = list(db.scalars(select(AgentRun.id).where(AgentRun.owner_id == owner)).all())
             step_ids = list(db.scalars(select(AgentStep.id).where(AgentStep.owner_id == owner)).all())
@@ -464,8 +473,12 @@ class RetentionService:
             })
         return result
 
-    def cleanup_orphans(self, *, prefix: str = "", min_age_seconds: int = 3600, dry_run: bool = True) -> dict:
+    def cleanup_orphans(self, *, prefix: str = "", min_age_seconds: int = 3600, dry_run: bool = True,
+                        expected_keys: frozenset[str] | None = None) -> dict:
         candidates = self.orphan_candidates(prefix=prefix, min_age_seconds=min_age_seconds)
+        if expected_keys is not None and (len(candidates) != len(expected_keys)
+                                           or {item["key"] for item in candidates} != expected_keys):
+            raise CoworkerError("orphan_inventory_changed", "Orphan candidate set differs from the reviewed inventory.", 409)
         if dry_run:
             return {"dry_run": True, "candidates": candidates, "deleted": 0, "failed": []}
         failed: list[str] = []

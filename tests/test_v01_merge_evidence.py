@@ -299,3 +299,157 @@ def test_cli_rejects_unrelated_requested_response_identity(monkeypatch, capsys, 
                                    "--pr", "519", "--run", "123"])
     assert audit.main() == 2
     assert json.loads(capsys.readouterr().out)["classification"] == "evidence_unavailable"
+
+
+@pytest.mark.parametrize("defect", [None, "wrong_repo", "wrong_sha", "wrong_event", "wrong_workflow",
+    "wrong_job_run", "wrong_attempt", "duplicate_job", "missing_job", "skipped_required",
+    "future_job", "early_gate", "truncated_jobs", "ref_changed", "rerun_changed"])
+def test_staging_ci_receipt_is_bound_to_current_main_and_one_complete_attempt(defect):
+    import copy
+    from datetime import datetime, timedelta, timezone
+    import httpx
+    from scripts import staging_release_ci_evidence as collector
+    from scripts.ruke_pilot_eval import REQUIRED_DAY9_CI
+
+    now = datetime.now(timezone.utc)
+    at = lambda seconds: (now + timedelta(seconds=seconds)).isoformat()
+    revision = "a" * 40
+    repo = {"id": 1178653125, "full_name": "rumman52/Shuddho"}
+    branch = {"name": "main", "protected": True, "commit": {"sha": revision}}
+    workflow = {"id": 42, "name": "CI", "path": ".github/workflows/ci.yml", "state": "active"}
+    run_id = 123
+    run = {"id": run_id, "run_attempt": 2, "workflow_id": 42, "name": "CI",
+           "path": workflow["path"], "head_sha": revision, "head_branch": "main",
+           "event": "push", "status": "completed", "conclusion": "success",
+           "repository": repo, "head_repository": repo, "created_at": at(-120),
+           "run_started_at": at(-110), "updated_at": at(-10),
+           "html_url": f"https://github.com/rumman52/Shuddho/actions/runs/{run_id}"}
+    jobs = [{"id": index + 1, "run_id": run_id, "run_attempt": 2, "head_sha": revision,
+             "name": key, "status": "completed", "conclusion": "success",
+             "started_at": at(-30 if key == "ci-merge-gate" else -100),
+             "completed_at": at(-20 if key == "ci-merge-gate" else -40)}
+            for index, key in enumerate(sorted(REQUIRED_DAY9_CI))]
+    jobs.append({"id": 99, "run_id": run_id, "run_attempt": 2, "head_sha": revision,
+                 "name": "PR head ancestry", "status": "completed", "conclusion": "skipped",
+                 "started_at": None, "completed_at": None})
+    if defect == "wrong_repo": run["repository"] = {**repo, "id": 12}
+    if defect == "wrong_sha": run["head_sha"] = "b" * 40
+    if defect == "wrong_event": run["event"] = "pull_request"
+    if defect == "wrong_workflow": run["workflow_id"] = 43
+    if defect == "wrong_job_run": jobs[0]["run_id"] = 124
+    if defect == "wrong_attempt": jobs[0]["run_attempt"] = 1
+    if defect == "duplicate_job": jobs.append({**jobs[0], "id": 100})
+    if defect == "missing_job": jobs.pop(0)
+    if defect == "skipped_required": jobs[0]["conclusion"] = "skipped"
+    if defect == "future_job": jobs[0]["completed_at"] = at(60)
+    if defect == "early_gate": next(j for j in jobs if j["name"] == "ci-merge-gate")["started_at"] = at(-90)
+    responses = []
+    def handler(request):
+        assert request.method == "GET" and request.url.host == "api.github.com"
+        path = request.url.path
+        responses.append(path)
+        if path.endswith("/branches/main"):
+            observed = copy.deepcopy(branch)
+            if defect == "ref_changed" and responses.count(path) == 2:
+                observed["commit"]["sha"] = "b" * 40
+            return httpx.Response(200, json=observed)
+        if path.endswith("/workflows/ci.yml"):
+            return httpx.Response(200, json=workflow)
+        if path.endswith("/runs/123"):
+            observed = copy.deepcopy(run)
+            if defect == "rerun_changed" and responses.count(path) == 2:
+                observed["run_attempt"] = 3
+            return httpx.Response(200, json=observed)
+        if path.endswith("/runs/123/attempts/2/jobs"):
+            return httpx.Response(200, json={"total_count": len(jobs) + (1 if defect == "truncated_jobs" else 0), "jobs": jobs})
+        raise AssertionError(path)
+    context = {"release_id": "pilot", "source_revision": revision, "rollout_manifest_sha256": "b" * 64}
+    with httpx.Client(base_url="https://api.github.com", transport=httpx.MockTransport(handler)) as client:
+        if defect is None:
+            receipt = collector.build_release_ci_receipt(client, context, run_id, now=now)
+            assert receipt["status"] == "passed"
+            assert receipt["required_checks"] == dict.fromkeys(sorted(REQUIRED_DAY9_CI), "success")
+            assert receipt["rollout_manifest_sha256"] == context["rollout_manifest_sha256"]
+            assert receipt["exercise_started_at"] == run["run_started_at"]
+            assert receipt["workflow_run_url"] == run["html_url"]
+            assert receipt["native_governance_verified"] is False
+            assert receipt["evidence_ref"].startswith("sha256:")
+        else:
+            with pytest.raises(collector.CIReceiptError):
+                collector.build_release_ci_receipt(client, context, run_id, now=now)
+
+
+def test_staging_ci_release_inputs_hash_original_reviewed_rollout(tmp_path):
+    import hashlib
+    import json
+    from scripts import staging_release_ci_evidence as collector
+    from scripts.staging_release_freeze import RUNTIME_CAPABILITY_KEYS
+    from test_cohort_release_gate import rollout
+    candidate = rollout(users=5)
+    for key in RUNTIME_CAPABILITY_KEYS:
+        candidate["capabilities"].setdefault(key, False)
+    raw = json.dumps(candidate, indent=4).encode()
+    path = tmp_path / "rollout.json"
+    path.write_bytes(raw)
+    context = collector.release_inputs(path, "a" * 40)
+    assert context["rollout_manifest_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert context["source_revision"] == "a" * 40
+    candidate["capabilities"].pop("projects")
+    path.write_text(json.dumps(candidate))
+    with pytest.raises(collector.CIReceiptError):
+        collector.release_inputs(path, "a" * 40)
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_ci_cli_writes_only_fresh_private_receipts_without_claiming_governance(monkeypatch, tmp_path, failure):
+    import json
+    import stat
+    import sys
+    from contextlib import nullcontext
+    from scripts import staging_release_ci_evidence as collector
+    token = "synthetic-not-real"
+    base, out, standalone = tmp_path / "old.json", tmp_path / "new.json", tmp_path / "ci.json"
+    base.write_text('{"ci":{"status":"passed","evidence":"old"},"database":{"status":"partial"}}')
+    monkeypatch.setenv("GITHUB_TOKEN", token)
+    monkeypatch.setattr(collector, "release_inputs", lambda *_: {})
+    def client(**kwargs):
+        assert kwargs["base_url"] == collector.API_ORIGIN
+        assert kwargs["follow_redirects"] is False and kwargs["trust_env"] is False
+        return nullcontext(object())
+    monkeypatch.setattr(collector.httpx, "Client", client)
+    calls = []
+    def collect(*_args):
+        calls.append("collect")
+        if failure:
+            raise collector.CIReceiptError("CI attempt incomplete")
+        return {"status": "passed", "evidence": "synthetic current",
+                "native_governance_verified": False}
+    monkeypatch.setattr(collector, "build_release_ci_receipt", collect)
+    monkeypatch.setattr(sys, "argv", ["ci", "--rollout", str(tmp_path / "rollout.json"),
+        "--source-revision", "a" * 40, "--run-id", "123", "--base-evidence", str(base),
+        "--output", str(out), "--ci-output", str(standalone)])
+    assert collector.main() == int(failure)
+    if failure:
+        assert not out.exists() and not standalone.exists()
+    else:
+        report = json.loads(out.read_bytes())
+        receipt = json.loads(standalone.read_bytes())
+        assert report["ci"] == receipt and report["database"]["status"] == "partial"
+        assert receipt["native_governance_verified"] is False
+        assert "native_governance" not in receipt
+        assert stat.S_IMODE(out.stat().st_mode) == stat.S_IMODE(standalone.stat().st_mode) == 0o600
+        original = out.read_bytes()
+        assert collector.main() == 1
+        assert out.read_bytes() == original
+    assert calls == ["collect"] and token not in base.read_text()
+    assert base.read_text() == '{"ci":{"status":"passed","evidence":"old"},"database":{"status":"partial"}}'
+
+
+def test_ci_collector_refuses_unapproved_http_origin_before_request():
+    import httpx
+    from scripts import staging_release_ci_evidence as collector
+    def handler(_request):
+        pytest.fail("credentials must not reach another origin")
+    with httpx.Client(base_url="https://other.example.test", transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(collector.CIReceiptError, match="pinned repository"):
+            collector.read_native_json(client, collector.ROOT + "/branches/main")
