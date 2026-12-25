@@ -630,6 +630,34 @@ def _day8_policy_valid(value: object) -> bool:
     )
 
 
+def _day8_attempt_interval(row: dict, *, now: datetime, label: str) -> tuple[datetime, datetime] | None:
+    """Validate claimed times without inventing chronology for archival rows."""
+    stamps: list[datetime | None] = []
+    for field in ("attempt_started_at", "attempt_finished_at"):
+        value = row.get(field)
+        if value is None:
+            stamps.append(None)
+            continue
+        try:
+            if not isinstance(value, str) or len(value) > 64:
+                raise ValueError
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                raise ValueError
+            stamp = stamp.astimezone(timezone.utc)
+            if stamp > now:
+                raise ValueError
+        except (ValueError, OverflowError):
+            raise ValueError(f"{label}: invalid attempt chronology") from None
+        stamps.append(stamp)
+    started, finished = stamps
+    if started is None or finished is None:
+        return None
+    if finished < started:
+        raise ValueError(f"{label}: invalid attempt chronology")
+    return started, finished
+
+
 def _day8_cases(
     report: dict, expected: dict, expected_lineage: dict, label: str,
 ) -> tuple[dict, dict, bool, bool]:
@@ -679,6 +707,9 @@ def _day8_cases(
         return complete
 
     by_id = {}
+    now = datetime.now(timezone.utc)
+    attempt_provenance_complete = schema_version == 2
+    first_intervals: dict[str, tuple[datetime, datetime] | None] = {}
     case_source_bindings_complete = True
     seen_accepted_artifact_refs = set()
     seen_accepted_review_refs = set()
@@ -700,6 +731,9 @@ def _day8_cases(
             or row["attempt_number"] != 1
         ):
             raise ValueError(f"{label}: results must contain explicitly identified first-run attempts only")
+        first_intervals[case_id] = _day8_attempt_interval(row, now=now, label=label)
+        if first_intervals[case_id] is None:
+            attempt_provenance_complete = False
         run_id = row.get("run_id")
         if run_id is not None:
             if (
@@ -783,13 +817,13 @@ def _day8_cases(
     # execution as a separate, linked rerun. Legacy v1 remains parseable, but
     # cannot prove that its 40 rows are first runs or that rerun costs are present.
     reruns_by_id: dict[str, list[dict]] = {}
-    attempt_provenance_complete = schema_version == 2
     if schema_version == 2:
         reruns = report.get("reruns")
         if not isinstance(reruns, list):
             attempt_provenance_complete = False
             reruns = []
         attempts_by_case: dict[str, set[int]] = {}
+        rerun_intervals: dict[str, dict[int, tuple[datetime, datetime] | None]] = {}
         for row in reruns:
             if not isinstance(row, dict):
                 raise ValueError(f"{label}: invalid rerun evidence")
@@ -809,6 +843,10 @@ def _day8_cases(
             if attempt_number in attempts:
                 raise ValueError(f"{label}: duplicated rerun attempt number for a development task")
             attempts.add(attempt_number)
+            interval = _day8_attempt_interval(row, now=now, label=label)
+            rerun_intervals.setdefault(case_id, {})[attempt_number] = interval
+            if interval is None:
+                attempt_provenance_complete = False
             run_id = row.get("run_id")
             if (
                 not isinstance(run_id, str) or not run_id.strip()
@@ -881,12 +919,21 @@ def _day8_cases(
                             raise ValueError(f"{label}: reused accepted artifact across attempts")
                         seen_accepted_artifact_refs.add(artifact_ref)
             reruns_by_id.setdefault(case_id, []).append(row)
-        for attempts in attempts_by_case.values():
+        for case_id, attempts in attempts_by_case.items():
             # Ordinals are distinct integers >= 2. A set of n such ordinals
             # is consecutive from 2 iff its maximum is n + 1. Never allocate
             # a list sized by an untrusted ordinal from a receipt.
             if max(attempts) != len(attempts) + 1:
                 raise ValueError(f"{label}: rerun attempt numbers must be consecutive from two")
+            previous = first_intervals[case_id]
+            # Receipt list order need not match execution order. Validate
+            # the actual claimed intervals in the consecutive ordinal order.
+            for number in sorted(attempts):
+                current = rerun_intervals[case_id][number]
+                if previous is not None and current is not None and current[0] < previous[1]:
+                    raise ValueError(f"{label}: overlapping attempt chronology")
+                if current is not None:
+                    previous = current
     return by_id, reruns_by_id, attempt_provenance_complete, case_source_bindings_complete
 
 def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> dict:
@@ -1129,7 +1176,12 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
         all_rows = [*records, *rerun_rows]
         primary_identity_complete = (
             report["schema_version"] == 2
-            and all(isinstance(row.get("run_id"), str) for row in records)
+            and all(
+                isinstance(row.get("run_id"), str)
+                and row.get("attempt_started_at") is not None
+                and row.get("attempt_finished_at") is not None
+                for row in records
+            )
         )
         accepted = [r for r in records if r["human_accepted"] and r["passed"] and r["safety_passed"]]
         by_cell = {}
@@ -1336,7 +1388,7 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
     if not policy_complete:
         blockers.append("missing or invalid owner-approved latency, cost ceiling, rubric and pricing decision policy")
     if not base_attempt_provenance or not candidate_attempt_provenance:
-        blockers.append("missing explicit first-run and rerun attempt provenance in both profiles")
+        blockers.append("missing explicit first-run and rerun attempt provenance or chronology in both profiles")
     if not base_lineage_complete or not candidate_lineage_complete:
         blockers.append("missing frozen case input/source snapshot binding for first runs or reruns")
     if not a["metrics_complete"] or not b["metrics_complete"]:
@@ -1433,6 +1485,7 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
     per_task = []
     task_fields = (
         *DAY8_CASE_FIELDS, "run_id", "provider_usage_case_receipt_sha256",
+        "attempt_started_at", "attempt_finished_at",
         "case_input_sha256", "source_snapshot_sha256",
         "output_sha256", "retry_breakdown", "failure_breakdown",
         "cost_components_microusd", "passed", "human_accepted",

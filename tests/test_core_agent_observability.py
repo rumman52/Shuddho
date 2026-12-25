@@ -543,6 +543,8 @@ def _day8_fixture():
             "reruns": [],
             "results": [{
                 "execution_kind": "first_run", "attempt_number": 1,
+                "attempt_started_at": "2026-01-01T00:00:00+00:00",
+                "attempt_finished_at": "2026-01-01T00:00:00.300+00:00",
                 "id": case["id"], "workflow": case["workflow"],
                 "language": case["language"],
                 "case_input_sha256": hashlib.sha256(json.dumps(
@@ -1055,6 +1057,8 @@ def _day8_synthetic_rerun(report, *, cost=500):
         **first,
         "execution_kind": "rerun",
         "attempt_number": 2,
+        "attempt_started_at": "2026-01-01T00:00:01+00:00",
+        "attempt_finished_at": "2026-01-01T00:00:01.300+00:00",
         "rerun_of_run_id": first["run_id"],
         "run_id": f"{first['run_id']}:rerun-2",
         "provider_usage_case_receipt_sha256": hashlib.sha256(
@@ -1556,6 +1560,8 @@ def test_day8_accepts_out_of_order_but_consecutive_rerun_receipts():
     third = {
         **second,
         "attempt_number": 3,
+        "attempt_started_at": "2026-01-01T00:00:02+00:00",
+        "attempt_finished_at": "2026-01-01T00:00:02.300+00:00",
         "run_id": second["run_id"] + ":third",
         "provider_usage_case_receipt_sha256": hashlib.sha256(b"third-attempt").hexdigest(),
     }
@@ -2257,6 +2263,8 @@ def test_day8_private_report_preserves_individual_rerun_measurements_and_lineage
     second["raw_response"] = "private synthetic text not allowed in report"
     third = {
         **second, "attempt_number": 3,
+        "attempt_started_at": "2026-01-01T00:00:02+00:00",
+        "attempt_finished_at": "2026-01-01T00:00:02.300+00:00",
         "run_id": second["run_id"] + ":third",
         "provider_usage_case_receipt_sha256": hashlib.sha256(b"third-attempt").hexdigest(),
         "passed": True, "human_accepted": True,
@@ -2597,3 +2605,57 @@ def test_sli_candidate_bound_receipts_cannot_omit_candidate_manifest(tmp_path, m
     assert err.value.code == 2
     assert "Invalid SLI evidence" in capsys.readouterr().err
     assert not paths["report"].exists()
+
+@pytest.mark.parametrize("field", ["attempt_started_at", "attempt_finished_at"])
+def test_day8_missing_original_attempt_chronology_cannot_freeze(field):
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    candidate["results"][0].pop(field)
+    result = compare_day8_development(baseline, candidate, suite)
+    assert result["status"] == "BLOCKED"
+    assert result["freeze"] is None
+    summary = result["profile_summaries"]["bounded_context_compact_observations"]
+    assert summary["error_rate_evidence"]["primary_attempts"]["any_error_rate"] is None
+
+
+@pytest.mark.parametrize("field,value", [
+    ("attempt_started_at", "2026-01-01T00:00:01+00:00"),
+    ("attempt_finished_at", "2026-01-01T00:00:00"),
+    ("attempt_finished_at", "2099-01-01T00:00:00+00:00"),
+])
+def test_day8_rejects_invalid_original_attempt_chronology(field, value):
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    candidate["results"][0][field] = value
+    with pytest.raises(ValueError, match="attempt chronology"):
+        compare_day8_development(baseline, candidate, suite)
+
+
+def test_day8_rejects_rerun_started_before_original_finished():
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    row = _day8_synthetic_rerun(candidate)
+    row["attempt_started_at"] = "2026-01-01T00:00:00.100+00:00"
+    candidate["reruns"] = [row]
+    with pytest.raises(ValueError, match="attempt chronology"):
+        compare_day8_development(baseline, candidate, suite)
+
+
+def test_day8_missing_rerun_chronology_blocks_freeze():
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    row = _day8_synthetic_rerun(candidate)
+    row.pop("attempt_finished_at")
+    candidate["reruns"] = [row]
+    result = compare_day8_development(baseline, candidate, suite)
+    assert result["status"] == "BLOCKED"
+    assert result["freeze"] is None
+
+
+def test_day8_reports_original_and_rerun_intervals():
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    row = _day8_synthetic_rerun(candidate, cost=1)
+    candidate["reruns"] = [row]
+    result = compare_day8_development(baseline, candidate, suite)
+    assert result["status"] == "FROZEN_FOR_DAY9"
+    case = next(item for item in result["per_task_comparison"] if item["id"] == row["id"])
+    measurement = case["bounded_context_compact_observations"]
+    for field in ("attempt_started_at", "attempt_finished_at"):
+        assert measurement[field] == candidate["results"][0][field]
+        assert measurement["rerun_evidence"][0][field] == row[field]
