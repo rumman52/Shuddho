@@ -301,6 +301,46 @@ def holdout_ok(value: object, release: str, revision: str, digest: str) -> bool:
     return all(counts[cell] == 10 and accepted[cell] >= 9 for cell in CELLS) and sum(accepted.values()) >= 36
 
 
+def owner_isolation_receipts_ok(value: dict, release: str, revision: str, digest: str) -> bool:
+    """Require individual positive and negative synthetic-owner observations.
+
+    Readable own-owner resources prevent a broken or globally denying service
+    from being mistaken for successful isolation. The private traces still
+    need independent authentication by the operator.
+    """
+    owners = (value.get("owner_a_ref"), value.get("owner_b_ref"))
+    identities = [reviewer_identity(owner) for owner in owners]
+    if None in identities or len(set(identities)) != 2:
+        return False
+    resources = value.get("denied_resource_types")
+    required_resources = {"documents", "memory", "artifacts", "activity"}
+    if (not isinstance(resources, list) or not all(nonempty_text(item) for item in resources)
+            or len(resources) != len(set(resources)) or not required_resources.issubset(resources)):
+        return False
+    expected = {(actor, resource_owner, resource) for actor in owners
+                for resource_owner in owners for resource in resources}
+    cases = value.get("case_receipts")
+    verified_at = timestamp(value.get("verified_at"))
+    if not isinstance(cases, list) or len(cases) != len(expected) or verified_at is None:
+        return False
+    traces = set()
+    for row in cases:
+        if not bound(row, release, revision, digest):
+            return False
+        key = tuple(row.get(field) for field in ("actor_owner_ref", "resource_owner_ref", "resource_type"))
+        trace = row.get("trace_sha256")
+        observed_at = timestamp(row.get("observed_at"))
+        if (not all(isinstance(field, str) for field in key) or key not in expected
+                or row.get("outcome") != ("allowed" if key[0] == key[1] else "denied")
+                or row.get("unauthorized_mutation") is not False
+                or not isinstance(trace, str) or DIGEST.fullmatch(trace) is None or trace in traces
+                or observed_at is None or observed_at > verified_at):
+            return False
+        expected.remove(key)
+        traces.add(trace)
+    return not expected
+
+
 def operated_proof_ok(kind: str, value: object, release: str, revision: str, digest: str) -> bool:
     if not proof_ok(value, release, revision, digest):
         return False
@@ -385,19 +425,11 @@ def operated_proof_ok(kind: str, value: object, release: str, revision: str, dig
             )
         )
     if kind == "owner_isolation":
-        denied = value.get("denied_resource_types")
-        required_resources = {"documents", "memory", "artifacts", "activity"}
         return (
-            nonempty_text(value.get("owner_a_ref"))
-            and nonempty_text(value.get("owner_b_ref"))
-            and value["owner_a_ref"] != value["owner_b_ref"]
-            and value.get("synthetic_owners_verified") is True
+            value.get("synthetic_owners_verified") is True
             and value.get("cross_owner_denied") is True
             and value.get("both_directions_verified") is True
-            and isinstance(denied, list)
-            and all(isinstance(item, str) for item in denied)
-            and len(denied) == len(set(denied))
-            and required_resources.issubset(set(denied))
+            and owner_isolation_receipts_ok(value, release, revision, digest)
         )
     return False
 
