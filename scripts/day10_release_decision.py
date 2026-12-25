@@ -966,6 +966,23 @@ def final_runtime_matches_frozen_day9(
         return False
 
 
+def qualification_evidence_sha256(artifacts: dict, release: str, revision: str, digest: str) -> str | None:
+    """Fingerprint the exact reviewed qualification inputs, excluding approval itself.
+
+    This is a canonical payload digest, not a signature or a statement that
+    the evidence was independently authenticated. It remains stable when
+    the same inputs are evaluated before and after the separate signoffs.
+    """
+    try:
+        return canonical_sha256({
+            "schema_version": 1, "release_id": release, "source_revision": revision,
+            "rollout_manifest_sha256": digest,
+            "evidence": {key: value for key, value in artifacts.items() if key != "approval"},
+        })
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def reviewed_editor_readback_ok(
     first: object, final: object, api: object, rollout: dict,
     release: str, revision: str, rollout_hash: str,
@@ -1037,6 +1054,7 @@ def separate_pilot_authorization_ok(
     rollout: dict, final_readbacks: object,
     cancellation: object, paused_schedule: object, owner_isolation: object,
     schema: object, worker: object, model: object, quality: object,
+    qualification_evidence_digest: str | None,
     capacity: object = None, sli_evidence: object = None,
 ) -> bool:
     """Check two distinct, dated *claimed* owner decisions, never signer authenticity.
@@ -1047,6 +1065,9 @@ def separate_pilot_authorization_ok(
     """
     if (not proof_ok(approval, release, revision, digest)
             or approval.get("explicit_separate_authorization") is not True
+            or not isinstance(qualification_evidence_digest, str)
+            or DIGEST.fullmatch(qualification_evidence_digest) is None
+            or approval.get("qualification_evidence_sha256") != qualification_evidence_digest
             or not nonempty_text(approval.get("reference"))
             or type(cohort_limit) is not int or not 5 <= cohort_limit <= 10
             or type(approval.get("max_users")) is not int
@@ -1109,6 +1130,7 @@ def separate_pilot_authorization_ok(
         signoff_at = timestamp(receipt.get("verified_at"))
         if (reviewer_identity(receipt.get("signer_id")) != identity
                 or receipt.get("decision") != "approve_controlled_pilot"
+                or receipt.get("qualification_evidence_sha256") != qualification_evidence_digest
                 or type(receipt.get("max_users")) is not int
                 or receipt["max_users"] != cohort_limit
                 or pilot_authorization_terms(receipt, rollout, now=now) != terms
@@ -1683,6 +1705,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
     # A shared summary receipt cannot substitute for two independent,
     # dated decisions; release authority still requires human authentication.
     approval = artifacts.get("approval")
+    approval_evidence_digest = qualification_evidence_sha256(artifacts, release, revision, rollout_hash)
     approved = separate_pilot_authorization_ok(
         approval, artifacts.get("rollback"), ci, golden,
         release, revision, rollout_hash, cohort_limit,
@@ -1691,6 +1714,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         paused_schedule=artifacts.get("paused_schedule"),
         owner_isolation=artifacts.get("owner_isolation"),
         schema=schema, worker=worker, model=model, quality=artifacts.get("quality"),
+        qualification_evidence_digest=approval_evidence_digest,
         capacity=capacity if capacity_qualified else None,
         sli_evidence=sli if sli_qualified else None,
     )
@@ -1704,6 +1728,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         "rollout_manifest_sha256": rollout_hash,
         "reviewed_skills_sha256": canonical_sha256(reviewed_skills) if skill_readback_ok else None,
         "scorecard": {
+            "qualification_evidence_sha256": approval_evidence_digest,
             "native_governance_sha256": canonical_sha256(ci["native_governance"]) if native_governance_qualified else None,
             "editor_readback_sha256": canonical_sha256(final_readbacks["editor_readback"]) if editor_qualified else None,
             "sli_observations": sli["report"] if sli_qualified else None,
