@@ -161,10 +161,23 @@ class GroqReplyModel:
         payload = self._payload(messages, stream=True)
         response_bytes = output_bytes = 0
         finished = done = usage_seen = has_visible_text = False
-        usage = None
+        measured_tokens = None
+        measurement_seen = measurement_untrusted = False
         data_lines: list[str] = []
         buffer = ""
         decoder = codecs.getincrementaldecoder("utf-8")("strict")
+
+        def measure_usage(receipt):
+            nonlocal measured_tokens, measurement_seen, measurement_untrusted
+            tokens = _usage_tokens(receipt)
+            # A later measurement cannot erase an invalid or contradictory one.
+            # Keep the full reservation whenever the actual total is ambiguous.
+            if tokens is None or (measurement_seen and measured_tokens != tokens):
+                measurement_untrusted = True
+            if not measurement_seen:
+                measured_tokens = tokens
+            measurement_seen = True
+
         try:
             async with asyncio.timeout(self.settings.free_chat_timeout_seconds):
                 async with self._client() as client:
@@ -200,7 +213,8 @@ class GroqReplyModel:
                                 if not choices:
                                     if not finished or usage_seen or not isinstance(envelope.get("usage"), dict):
                                         raise GroqReplyError()
-                                    usage_seen, usage = True, envelope["usage"]
+                                    usage_seen = True
+                                    measure_usage(envelope["usage"])
                                     continue
                                 if finished:
                                     raise GroqReplyError()
@@ -219,19 +233,18 @@ class GroqReplyModel:
                                     finished = True
                                     # Groq may include its measured usage on the
                                     # terminal chunk rather than a separate trailer.
-                                    terminal_usage = envelope.get("usage")
                                     extra = envelope.get("x_groq")
-                                    if terminal_usage is None and isinstance(extra, dict):
-                                        terminal_usage = extra.get("usage")
-                                    if terminal_usage is not None:
-                                        if not isinstance(terminal_usage, dict):
-                                            raise GroqReplyError()
-                                        usage = terminal_usage
+                                    for terminal_usage in (envelope.get("usage"),
+                                            extra.get("usage") if isinstance(extra, dict) else None):
+                                        if terminal_usage is not None:
+                                            if not isinstance(terminal_usage, dict):
+                                                raise GroqReplyError()
+                                            measure_usage(terminal_usage)
                             if done:
                                 break
             if not done or not finished or not has_visible_text:
                 raise GroqReplyError()
-            self.usage_tokens = _usage_tokens(usage)
+            self.usage_tokens = None if measurement_untrusted else measured_tokens
         except GroqReplyError:
             raise
         except (TimeoutError, httpx.HTTPError, ValueError, UnicodeError, TypeError):

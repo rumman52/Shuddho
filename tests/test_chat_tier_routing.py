@@ -523,6 +523,34 @@ def test_validated_free_usage_settles_free_quota_without_paid_allocation(contain
     assert len(calls["free"]) == 1 and not calls["premium"]
 
 
+def test_conflicting_free_stream_usage_keeps_full_reservation(container):
+    service, owner, conversation, calls = configured(container)
+    message = append(container, owner, conversation)
+    reserved = []
+
+    def conflicting(request):
+        calls["free"].append(request)
+        with service.sessions() as db:
+            reserved.extend(db.scalars(select(ProviderQuotaWindow.allocated_tokens)))
+        frames = [
+            {"choices": [{"index": 0, "delta": {"content": "Answer with ambiguous usage"}, "finish_reason": "stop"}],
+             "usage": {"prompt_tokens": 70, "completion_tokens": 30, "total_tokens": 100}},
+            {"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 0, "total_tokens": 1}},
+        ]
+        body = "".join("data: " + json.dumps(frame) + "\n\n" for frame in frames) + "data: [DONE]\n\n"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+
+    service.groq_model = GroqReplyModel(service.settings, httpx.MockTransport(conflicting))
+    result = asyncio.run(invoke(service, owner, conversation, message, "free", True))
+    assert result["state"] == "completed"
+    with service.sessions() as db:
+        assert reserved and sorted(db.scalars(select(ProviderQuotaWindow.allocated_tokens))) == sorted(reserved)
+        assert db.scalar(select(ProviderLease)) is None
+        assert db.get(DailyUsage, (owner, utcnow().date().isoformat())) is None
+        assert db.scalar(select(ProviderDailyUsage)) is None
+    assert len(calls["free"]) == 1 and not calls["premium"]
+
+
 def test_detached_stream_completes_with_bounded_coalesced_queue(container):
     service, owner, conversation, calls = configured(container)
     message = append(container, owner, conversation)

@@ -214,6 +214,7 @@ class AgentRepository:
 
     def prepare_code_proposal(
         self, owner: str, run_id: str, proposal: CodeProposalEnvelope, request_key: str,
+        *, admitted_planner_call: int | None = None,
     ) -> tuple[dict, bool]:
         """Persist an exact review snapshot only; no approval or sandbox claim."""
         if proposal.owner_id != owner or str(proposal.run_id) != run_id:
@@ -256,7 +257,13 @@ class AgentRepository:
                         "code_proposal_changed", "Stored proposal identity is invalid.", 409,
                     )
                 return self._code_proposal_dto(previous), False
-            require_work_access(db, self.settings, owner, operation="agent.code_proposal")
+            if getattr(self.settings, "access_policy_enabled", False) and admitted_planner_call is not None:
+                from .planner_settlement import require_planner_settlement
+                require_planner_settlement(
+                    db, run, admitted_planner_call, purpose="code_proposal", result_key=request_key,
+                )
+            else:
+                require_work_access(db, self.settings, owner, operation="agent.code_proposal")
             # Cap retained private code snapshots per bounded run. The run
             # row is locked above, so concurrent submissions cannot evade it.
             count = db.scalar(select(func.count()).select_from(AgentCodeProposal).where(
@@ -1374,7 +1381,13 @@ class AgentRepository:
         ))
         return max(0, limit - int(reserved))
 
-    def reserve_planner(self, run_id: str, reserve_tokens: int) -> dict:
+    def reserve_planner(self, run_id: str, reserve_tokens: int, *,
+                        result_purpose: str = "planner", result_key: str | None = None) -> dict:
+        if (result_purpose not in {"planner", "code_proposal"}
+                or result_purpose == "planner" and result_key is not None
+                or result_purpose == "code_proposal" and (
+                    not isinstance(result_key, str) or not 1 <= len(result_key) <= 128)):
+            raise ValueError("Invalid planner result binding.")
         with self.sessions.begin() as db:
             run = db.scalar(select(AgentRun).where(AgentRun.id == run_id).with_for_update())
             if run is None:
@@ -1432,7 +1445,7 @@ class AgentRepository:
                 raise not_found()
             # Resolve after the owner lock: a downgrade may commit while this
             # reservation waits behind the entitlement publisher.
-            require_work_access(db, self.settings, run.owner_id, operation="agent.planner_dispatch")
+            access = require_work_access(db, self.settings, run.owner_id, operation="agent.planner_dispatch")
             require_admitted_briefing_sources(db, run, self.settings)
             goal_remaining = self._goal_planner_tokens_remaining(db, run, lock=True)
             if goal_remaining is not None and reserve_tokens > goal_remaining:
@@ -1462,6 +1475,15 @@ class AgentRepository:
             run.planner_calls = call
             run.planner_tokens += reserve_tokens
             run.planner_mode = "intelligent"
+            if getattr(self.settings, "access_policy_enabled", False):
+                from .planner_settlement import PLANNER_ADMISSION_KIND, result_key_digest
+                self._checkpoint(db, run, PLANNER_ADMISSION_KIND, resource_id=str(call), evidence={
+                    "schema_version": 1, "planner_call": call, "purpose": result_purpose,
+                    "result_key_sha256": result_key_digest(result_key), "route_lane": "legacy_paid",
+                    "entitlement_tier": access.tier, "entitlement_revision": access.revision,
+                    "access_policy_version": access.policy_version,
+                    "reserved_tokens": reserve_tokens,
+                })
             self._audit(db, run.owner_id, run.id, "agent_planner_budget_reserved")
             return {"call": run.planner_calls, "reserved_tokens": reserve_tokens, "day": day}
 
@@ -2470,8 +2492,10 @@ class AgentRepository:
             )
             run.planner_mode = "v3"
             if decision.memory_proposal is not None:
+                settlement = ({"admitted_planner_call": planner_call}
+                              if getattr(self.settings, "access_policy_enabled", False) else {})
                 memory_repository.propose_from_agent(
-                    run.owner_id, run_id, decision.memory_proposal, context_sources, _db=db,
+                    run.owner_id, run_id, decision.memory_proposal, context_sources, _db=db, **settlement,
                 )
             result = {"decision": decision.decision}
             if decision.decision == "next_step":

@@ -6,6 +6,7 @@ No provider, Temporal server, or browser executor is contacted.
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import shutil
 from dataclasses import replace
@@ -514,3 +515,109 @@ def test_connector_transport_is_not_contacted_after_downgrade(work):
     assert_denied("paid_access_required", lambda: asyncio.run(container.connector_reads.sync(owner, grant["id"])))
     assert_denied("paid_access_required", lambda: asyncio.run(container.connector_reads.subscribe(owner, grant["id"])))
     assert transport.requests == []
+
+
+def test_dispatched_code_output_survives_downgrade_without_authorizing_approval_or_execution(work):
+    from pydantic import ValidationError
+    from test_sandbox_control_plane import enable_sandbox
+    from services.coworker.agent_planning_model import DeepSeekAgentPlanner
+    from services.coworker.code_proposal_schemas import CodeProposalEnvelope, CodeProposalHumanDecision
+    from services.coworker.model_code_producer import ModelCodeProposalService
+    from services.coworker.models import AgentCheckpoint
+    container, owner = work
+    enable_sandbox(container)
+    settings = replace(container.settings, agent_sandbox_tool_enabled=True,
+                       model_code_proposals_enabled=True, code_proposal_dispatch_enabled=True)
+    settings.validate()
+    container.settings = container.agent.settings = container.repository.settings = container.sandbox.settings = settings
+    publish(container, owner, "PAID")
+    run = make_agent(container, owner)
+    calls = []
+    def transport(request):
+        calls.append(request)
+        publish(container, owner, "FREE")
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"source": "print('retained output')\n"})}}],
+            "usage": {"total_tokens": 35},
+        })
+    service = ModelCodeProposalService(container, DeepSeekAgentPlanner(settings, httpx.MockTransport(transport)))
+    result, created = asyncio.run(service.generate(owner, run["id"], "code-settlement-key"))
+    assert created and result["proposal"]["source"] == "print('retained output')\n"
+    assert result["state"] == "unreviewed" and not result["code_executed"]
+    replay, created = asyncio.run(service.generate(owner, run["id"], "code-settlement-key"))
+    assert not created and replay["id"] == result["id"] and len(calls) == 1
+    approval = CodeProposalHumanDecision(
+        decision="approve", review_sha256=result["review_sha256"],
+        expires_at=utcnow() + timedelta(minutes=1),
+    )
+    assert_denied("paid_access_required", lambda: container.agent.decide_code_proposal(owner, run["id"], result["id"], approval))
+    envelope = CodeProposalEnvelope.model_validate(result["proposal"])
+    # A valid call number alone cannot authorize another request or a client field.
+    assert_denied("planner_admission_missing", lambda: container.agent.prepare_code_proposal(
+        owner, run["id"], envelope, "other-result-key", admitted_planner_call=1,
+    ))
+    with pytest.raises(ValidationError):
+        CodeProposalEnvelope.model_validate(result["proposal"] | {"admitted_planner_call": 1})
+    with container.repository.sessions() as db:
+        receipt = db.scalar(select(AgentCheckpoint).where(AgentCheckpoint.run_id == run["id"], AgentCheckpoint.kind == "planner_work_admitted"))
+        assert receipt.evidence["purpose"] == "code_proposal"
+        assert receipt.evidence["entitlement_tier"] == "PAID"
+        assert db.scalar(select(func.count()).select_from(ProviderLease)) == 0
+        assert db.get(AgentRun, run["id"]).planner_actual_tokens == 35
+    # A later reviewed approval cannot be used for new execution after another downgrade.
+    publish(container, owner, "PAID")
+    container.agent.decide_code_proposal(owner, run["id"], result["id"], approval)
+    publish(container, owner, "FREE")
+    assert_denied("paid_access_required", lambda: container.sandbox.dispatch_reviewed_proposal(
+        owner, run["id"], result["id"], result["review_sha256"],
+    ))
+    with container.repository.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(SandboxExecution)) == 0
+
+
+def test_dispatched_planner_memory_output_is_retained_but_cannot_be_accepted_or_executed(work):
+    from test_context_memory import enable_pa04
+    from services.coworker.agent_planning_model import DeepSeekAgentPlanner
+    from services.coworker.agent_runtime import AgentRuntime
+    from services.coworker.agent_schemas import AgentMemoryProposal
+    from services.coworker.models import AgentDecision, MemoryFact, MemoryProposal
+    container, owner = work
+    enable_pa04(container)
+    publish(container, owner, "PAID")
+    run, _ = container.agent.create(owner, AgentRunCreate(goal="Create a concise weekly update."), "memory-settlement-run")
+    payload = {
+        "decision": "next_step", "tool": "email.draft", "objective": "Draft a concise weekly update.",
+        "memory_proposal": {"namespace": "preferences", "key": "update_style", "value": "Use concise updates.",
+                            "language": "en", "source_ids": ["goal"]},
+    }
+    calls = []
+    def transport(request):
+        calls.append(request)
+        publish(container, owner, "FREE")
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(payload)}}],
+            "usage": {"total_tokens": 24},
+        })
+    runtime = AgentRuntime(container, None, planner=DeepSeekAgentPlanner(container.settings, httpx.MockTransport(transport)))
+    result = asyncio.run(runtime.decide_v3(run["id"], activity_key="memory-settlement-activity"))
+    assert result == {"decision": "next_step", "ordinal": 1}
+    assert asyncio.run(runtime.decide_v3(run["id"], activity_key="memory-settlement-activity")) == result
+    assert len(calls) == 1
+    with container.repository.sessions() as db:
+        proposal = db.scalar(select(MemoryProposal).where(MemoryProposal.run_id == run["id"]))
+        proposal_id = proposal.id
+        assert proposal.state == "proposed" and proposal.value == "Use concise updates."
+        decision = db.scalar(select(AgentDecision).where(AgentDecision.run_id == run["id"]))
+        assert decision.payload["memory_proposal"] == payload["memory_proposal"]
+        assert db.scalar(select(func.count()).select_from(MemoryFact)) == 0
+        assert db.get(AgentRun, run["id"]).planner_actual_tokens == 24
+    assert_denied("paid_access_required", lambda: container.memory.accept_proposal(owner, proposal_id))
+    assert_denied("paid_access_required", lambda: container.agent.begin_invocation(run["id"], 1))
+    _context, sources = container.context.planner_context(owner, run["id"])
+    changed = AgentMemoryProposal.model_validate(payload["memory_proposal"] | {"key": "forged", "value": "Different output"})
+    assert_denied("planner_result_mismatch", lambda: container.memory.propose_from_agent(
+        owner, run["id"], changed, sources, admitted_planner_call=1,
+    ))
+    assert_denied("planner_admission_missing", lambda: container.memory.propose_from_agent(
+        owner, run["id"], changed, sources, admitted_planner_call=2,
+    ))

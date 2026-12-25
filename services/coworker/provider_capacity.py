@@ -50,8 +50,8 @@ def acquire_provider_lease(
         raise CoworkerError("provider_reservation", "The provider reservation is invalid.", 500)
 
     key = lease_key(kind, resource_id, sequence)
-    now = utcnow()
     _serialize(db)
+    now = utcnow()  # The advisory-lock wait may cross a quota or expiry boundary.
     _cleanup_expired(db, now)
 
     existing = db.scalar(
@@ -232,8 +232,8 @@ def acquire_free_chat_lease(db, settings, *, owner_id: str, resource_id: str,
     if isinstance(reserved_tokens, bool) or not isinstance(reserved_tokens, int) or reserved_tokens < 1:
         raise CoworkerError("provider_reservation", "The provider reservation is invalid.", 500)
     key = lease_key("chat", resource_id, sequence)
-    now = utcnow()
     _serialize(db)
+    now = utcnow()  # Use admission time, not the start of an advisory-lock wait.
     _cleanup_expired(db, now)
     existing = db.scalar(select(ProviderLease).where(ProviderLease.lease_key == key))
     if existing is not None:

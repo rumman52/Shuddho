@@ -11,6 +11,7 @@ import pytest
 pytest.importorskip("sqlalchemy", reason="Install the coworker extra for backup/restore tests")
 
 from scripts import staging_backup_restore as backup
+from scripts.staging_release_freeze import EXPECTED_SCHEMA_REVISION
 from services.coworker.storage import LocalObjectStore
 
 
@@ -748,7 +749,7 @@ def test_isolated_restore_requires_complete_bucket_and_authenticated_api_readbac
         "source_revision": settings.source_revision,
         "build_digest": "a" * 64, "runtime_identity_sha256": "b" * 64,
         "runtime_manifest_sha256": "c" * 64,
-        "schema_revision": "0073_worker_runtime_identity",
+        "schema_revision": EXPECTED_SCHEMA_REVISION,
         "model_provider": "deepseek", "model_id": "deepseek-flash",
         "task_queue": "shuddho-documents-v1",
     }

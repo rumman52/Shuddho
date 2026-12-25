@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -88,11 +88,16 @@ def test_ordered_projection_cannot_resurrect_paid_grant(foundation):
 
 
 def test_flag_off_never_resolves_entitlements():
+    from types import SimpleNamespace
+
     class NoDatabase:
         def get(self, *args, **kwargs):
             pytest.fail("Legacy path read subscription data")
     settings = Settings(database_url="sqlite://", auth_issuer="fixture")
-    require_work_access(NoDatabase(), settings, "owner")
+    for legacy in (settings, SimpleNamespace(agent_memory_enabled=True)):
+        decision = require_work_access(NoDatabase(), legacy, "owner")
+        assert decision.tier == "UNKNOWN" and decision.source == "legacy-disabled"
+        assert not decision.is_fresh()
     assert access_projection(NoDatabase(), settings, "owner")["enabled"] is False
 
 
@@ -186,6 +191,54 @@ def test_shared_cooldown_does_not_block_paid(foundation):
             admit(db, settings)
         assert err.value.code == "free_chat_cooldown"
         acquire_provider_lease(db, settings, owner_id="paid", kind="draft", resource_id="p", sequence=1, reserved_tokens=10)
+
+
+def test_free_admission_uses_time_after_provider_lock_wait(foundation, monkeypatch):
+    from services.coworker import provider_capacity as capacity
+
+    sessions, settings = foundation
+    before = datetime(2026, 12, 25, 23, 59, 59, tzinfo=timezone.utc)
+    after = before + timedelta(seconds=2)
+    clock = {"now": before}
+    monkeypatch.setattr(capacity, "utcnow", lambda: clock["now"])
+    monkeypatch.setattr(capacity, "_serialize", lambda _db: clock.update(now=after))
+    with sessions.begin() as db:
+        db.add(ProviderRouteHealth(route_lane="groq_free", cooldown_until=before + timedelta(seconds=1)))
+        db.add(ProviderLease(id="expired-during-wait", lease_key="chat:old:1", owner_id="free",
+            kind="chat", resource_id="old", sequence=1, reserved_tokens=100, route_lane="groq_free",
+            created_at=before, expires_at=before + timedelta(seconds=1)))
+    with sessions.begin() as db:
+        lease_id = admit(db, settings, resource="after-wait")
+    with sessions() as db:
+        lease = db.get(ProviderLease, lease_id)
+        assert lease.expires_at.replace(tzinfo=timezone.utc) == after + timedelta(seconds=settings.provider_lease_seconds)
+        assert db.get(ProviderLease, "expired-during-wait") is None
+        windows = list(db.scalars(select(ProviderQuotaWindow)))
+        midnight = after.replace(hour=0, minute=0, second=0, microsecond=0)
+        assert len(windows) == 3
+        assert all(row.window_start.replace(tzinfo=timezone.utc) == midnight for row in windows)
+        assert all(datetime.fromisoformat(row["window_start"]) == midnight for row in lease.quota_windows)
+        assert list(db.scalars(select(ProviderDailyUsage))) == []
+
+
+def test_paid_admission_uses_time_after_provider_lock_wait(foundation, monkeypatch):
+    from services.coworker import provider_capacity as capacity
+
+    sessions, settings = foundation
+    before = datetime(2026, 12, 25, 23, 59, 59, tzinfo=timezone.utc)
+    after = before + timedelta(seconds=2)
+    clock = {"now": before}
+    monkeypatch.setattr(capacity, "utcnow", lambda: clock["now"])
+    monkeypatch.setattr(capacity, "_serialize", lambda _db: clock.update(now=after))
+    with sessions.begin() as db:
+        receipt(db, settings, "paid", "PAID")
+        lease_id = acquire_provider_lease(db, settings, owner_id="paid", kind="draft",
+            resource_id="after-wait", sequence=1, reserved_tokens=200)
+    with sessions() as db:
+        lease = db.get(ProviderLease, lease_id)
+        assert lease.expires_at.replace(tzinfo=timezone.utc) == after + timedelta(seconds=settings.provider_lease_seconds)
+        assert db.get(ProviderDailyUsage, before.date().isoformat()) is None
+        assert db.get(ProviderDailyUsage, after.date().isoformat()).allocated_tokens == 200
 
 
 @pytest.mark.parametrize("change", [{"groq_api_key": ""}, {"free_chat_rpm": 0},

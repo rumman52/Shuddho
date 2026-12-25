@@ -118,8 +118,12 @@ windows. Current and previous windows are counted conservatively to cover rollin
 limits; this can keep a minute/day allowance closed longer than a provider's own
 reset. It intentionally does not promise maximum utilization of a free plan.
 
-Known consistent total usage can settle a reservation. Unknown/failed usage
-remains fully charged; request counts are never refunded. The lease key stays
+Known consistent total usage can settle a reservation. Conflicting or invalid
+terminal/trailer usage is untrusted even when the visible answer is valid, so it
+never earns a quota refund. Unknown/failed usage remains fully charged; request
+counts are never refunded. Admission captures its time after obtaining the shared
+lock, so waiting across a window boundary cannot charge an old bucket or shorten
+a new lease. The lease key stays
 logical-message/attempt based, with no provider in its uniqueness. A durable
 route cooldown bounds repeated provider failures across replicas. It closes
 only the free route and does not call or debit the paid provider.
@@ -144,13 +148,26 @@ Guards complement existing ownership, grants, approval, source-currentness,
 capability and budget checks. They do not replace any of them. Replay-capable
 services check stored immutable bindings before authorizing a new allocation.
 Pure readback/cleanup routes do not use a blanket paid-only identity dependency.
+The endpoint-to-service-to-worker mapping and the retained-operation exceptions
+are recorded in [CHAT_ACCESS_COVERAGE.md](CHAT_ACCESS_COVERAGE.md).
 
 UNKNOWN pre-dispatch task/Agent work remains queued with bounded leases/deadlines.
 Automation UNKNOWN uses the existing occurrence ledger and bounded recovery/catch-
-up behavior. A confirmed FREE downgrade pauses active schedules persistently;
-a later upgrade does not resume them or replay a backlog. The owner must use
-existing explicit resume controls. Already dispatched work can settle its result;
-new planner/tool/child/external mutation admissions recheck paid access.
+up behavior. When a worker or reconciler observes a confirmed FREE decision, it
+pauses the active schedule persistently; a later upgrade does not resume that
+schedule or replay its backlog. The owner must use existing explicit resume
+controls. The projection stores the latest authoritative state: a FREE-to-PAID
+interval entirely between checks is not a separate durable cutoff, and publishing
+an entitlement does not synchronously fan out cancellation to every resource.
+Already dispatched work can settle its result; new planner/tool/child/external
+mutation admissions recheck paid access.
+
+Generated code drafts and memory suggestions from an already admitted paid model
+call can be retained for owner review after a downgrade. A durable, server-authored
+planner admission checkpoint binds that inert settlement to the owner, run, call
+and purpose; memory suggestions also match the persisted decision. A client field
+cannot authorize this path. Approval, accepted memory and execution still require
+fresh paid access, and existing cancellation/deadline/source checks still apply.
 
 ## Schema, runtime identity and qualification
 

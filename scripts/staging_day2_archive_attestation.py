@@ -16,6 +16,7 @@ import stat
 from pathlib import Path
 
 from scripts.staging_object_backup import ObjectArchiveError, _manifest
+from scripts.staging_migration_alignment import MigrationAlignmentError, migration_graph
 
 
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -24,6 +25,7 @@ _ACCESS_KEYS = (
     "anon_table_privilege_count", "authenticated_table_privilege_count",
     "anon_default_table_privileges", "authenticated_default_table_privileges",
 )
+_HISTORICAL_CODE_HEAD = "0073_worker_runtime_identity"
 
 
 class ArchiveAttestationFailure(RuntimeError):
@@ -172,6 +174,66 @@ def _inventory(value: object) -> dict:
     return inv
 
 
+def _schema_alignment(value: object, source_revision: str) -> dict:
+    """Verify a receipt at its recorded code head without rewriting old evidence.
+
+    Original 0070 archives were reviewed against 0073. New backups record the
+    checked-out head. Neither receipt alone qualifies a current release; that
+    requires the separate exact API/worker/source-schema checks.
+    """
+    alignment = _object(value, "PostgreSQL schema alignment")
+    try:
+        graph, current_head = migration_graph()
+    except MigrationAlignmentError:
+        raise ArchiveAttestationFailure("PostgreSQL migration graph is unavailable or invalid.") from None
+    code_head = alignment.get("code_head")
+    if (not isinstance(code_head, str)
+            or code_head not in {_HISTORICAL_CODE_HEAD, current_head}
+            or code_head not in graph or source_revision not in graph):
+        raise ArchiveAttestationFailure("PostgreSQL backup has an unreviewed migration code head or source revision.")
+
+    def ancestors(revision: str) -> set[str]:
+        found: set[str] = set()
+        pending = [revision]
+        while pending:
+            current = pending.pop()
+            if current not in found:
+                found.add(current)
+                pending.extend(graph[current])
+        return found
+
+    if source_revision not in ancestors(code_head):
+        raise ArchiveAttestationFailure("PostgreSQL source revision is newer than or unrelated to its recorded code head.")
+    is_current = source_revision == code_head
+    if (alignment.get("source_revision") != source_revision
+            or alignment.get("status") != ("current" if is_current else "migration_required")
+            or type(alignment.get("source_is_current")) is not bool
+            or alignment.get("source_is_current") is not is_current
+            or alignment.get("release_qualified") is not False):
+        raise ArchiveAttestationFailure("PostgreSQL migration-graph evidence is inconsistent.")
+
+    applied = ancestors(source_revision)
+    visited: set[str] = set()
+    expected_pending: list[str] = []
+
+    def visit(revision: str) -> None:
+        if revision in visited:
+            return
+        visited.add(revision)
+        for parent in sorted(graph[revision]):
+            visit(parent)
+        if revision not in applied:
+            expected_pending.append(revision)
+
+    visit(code_head)
+    # Early retained receipts did not require this field. If present, it must
+    # still describe their historical head, not today's migration inventory.
+    if ("pending_migrations" not in alignment and code_head != _HISTORICAL_CODE_HEAD
+            or "pending_migrations" in alignment and alignment["pending_migrations"] != expected_pending):
+        raise ArchiveAttestationFailure("PostgreSQL pending migration evidence does not match its recorded code head.")
+    return alignment
+
+
 def attest_archives(
     state: dict,
     target_fingerprints: dict,
@@ -197,15 +259,7 @@ def attest_archives(
     if _hash(pg.get("archive_sha256"), "PostgreSQL archive sha") != _file_sha(postgres_archive):
         raise ArchiveAttestationFailure("PostgreSQL archive bytes differ from the verification receipt.")
     source_inventory = _inventory(pg.get("source"))
-    alignment = _object(pg.get("schema_alignment"), "PostgreSQL schema alignment")
-    if (alignment.get("source_revision") != source_inventory["revision"]
-            or alignment.get("status") not in ("migration_required", "current")
-            or type(alignment.get("source_is_current")) is not bool
-            or alignment.get("source_is_current") is not (alignment.get("status") == "current")
-            or alignment.get("release_qualified") is not False):
-        raise ArchiveAttestationFailure("PostgreSQL migration-graph evidence is inconsistent.")
-    if alignment.get("code_head") != "0073_worker_runtime_identity":
-        raise ArchiveAttestationFailure("PostgreSQL backup was not reconciled with both 0071 parents, 0072 merge and the 0073 code head.")
+    _schema_alignment(pg.get("schema_alignment"), source_inventory["revision"])
 
     try:
         object_manifest, verified_archive, object_manifest_sha = _manifest(object_archive)

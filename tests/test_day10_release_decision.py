@@ -200,7 +200,7 @@ def _bind_synthetic_approval_evidence(artifacts):
             approval[role]["qualification_evidence_sha256"] = digest
 
 
-def evidence(schema_revision="0073_worker_runtime_identity"):
+def evidence(schema_revision=day10.EXPECTED_SCHEMA_REVISION):
     # A schema-v2 release must enumerate every runtime capability (including false).
     capabilities = {key: key in {"coworker", "agent_runtime"}
                     for key in day10.RUNTIME_CAPABILITY_KEYS}
@@ -2434,7 +2434,7 @@ def test_day10_cli_malformed_holdout_writes_private_nogo(tmp_path, field, bad, c
     assert "Traceback" not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("revision", ["0070", "0072_merge_0071_heads", "0074_unreviewed"])
+@pytest.mark.parametrize("revision", ["0070", "0072_merge_0071_heads", "0073_worker_runtime_identity", "0074_unreviewed"])
 def test_day10_rejects_consistent_nonrelease_schema(monkeypatch, revision):
     rollout, artifacts = evidence(schema_revision=revision)
     result = decision(monkeypatch, rollout, artifacts)

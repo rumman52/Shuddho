@@ -81,7 +81,7 @@ def require_chat_access(decision: EntitlementDecision, mode: str | None = None) 
 
 
 def require_work_access(db, settings, owner: str, *, operation: str = "work") -> EntitlementDecision:
-    if not settings.access_policy_enabled:
+    if not getattr(settings, "access_policy_enabled", False):
         # No entitlement read on legacy deployments. This is not persisted as an
         # authoritative grant and must never be used by the routed Chat path.
         return EntitlementDecision(owner, "UNKNOWN", source="legacy-disabled")

@@ -177,6 +177,36 @@ def test_untrustworthy_usage_is_not_refunded():
     assert model.usage_tokens is None
 
 
+@pytest.mark.parametrize("terminal_usage,extra_usage,trailer_usage,expected", [
+    (USAGE, None, USAGE, 42),
+    (USAGE, None, {"prompt_tokens": 1, "completion_tokens": 0, "total_tokens": 1}, None),
+    ({"total_tokens": 1}, None, USAGE, None),
+    (USAGE, None, {"total_tokens": 1}, None),
+    (USAGE, USAGE, None, 42),
+    (USAGE, {"prompt_tokens": 1, "completion_tokens": 0, "total_tokens": 1}, None, None),
+    ({"total_tokens": 1}, USAGE, None, None),
+    (USAGE, {"total_tokens": 1}, None, None),
+    (None, USAGE, None, 42),
+])
+def test_stream_usage_receipts_must_all_agree_before_refund(terminal_usage, extra_usage, trailer_usage, expected):
+    terminal = {"choices": STOP["choices"]}
+    if terminal_usage is not None:
+        terminal["usage"] = terminal_usage
+    if extra_usage is not None:
+        terminal["x_groq"] = {"usage": extra_usage}
+    frames = [START, terminal]
+    if trailer_usage is not None:
+        frames.append({"choices": [], "usage": trailer_usage})
+    model = GroqReplyModel(settings(), httpx.MockTransport(lambda _: httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=sse(*frames))))
+
+    async def collect():
+        return "".join([part async for part in model.stream(MESSAGES)])
+
+    assert asyncio.run(collect()) == "বাংলা উত্তর"
+    assert model.usage_tokens == expected
+
+
 def test_groq_total_deadline_covers_a_stalled_stream():
     class Stalled(httpx.AsyncByteStream):
         async def __aiter__(self):
