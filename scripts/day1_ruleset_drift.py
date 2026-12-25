@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 import stat
 
-from scripts.main_protection_audit import _review_settings_valid
+from scripts.main_protection_audit import _original_check_policy_valid, _review_settings_valid
 
 REPOSITORY = "rumman52/Shuddho"
 RULESET_ID = 27324410
@@ -74,7 +74,7 @@ def validate_reviewed_policy(policy: object) -> dict:
         or refs.get("exclude") != []
     ):
         raise EvidenceError("reviewed policy must target only main without exclusions")
-    for name in ("deletion", "non_fast_forward", "pull_request"):
+    for name in ("deletion", "non_fast_forward", "pull_request", "required_status_checks"):
         if _rule(p, name) is None:
             raise EvidenceError(f"reviewed policy missing unique {name} rule")
     rev = _parameters(p, "pull_request")
@@ -85,8 +85,8 @@ def validate_reviewed_policy(policy: object) -> dict:
         raise EvidenceError("reviewed policy has malformed rules")
     if len({rule["type"] for rule in rules}) != len(rules):
         raise EvidenceError("reviewed policy has duplicate rules")
-    if any(rule["type"] == "required_status_checks" for rule in rules):
-        raise EvidenceError("reviewed policy must keep CI optional without required status checks")
+    if not _original_check_policy_valid(_parameters(p, "required_status_checks")):
+        raise EvidenceError("reviewed policy must require only the original test-and-build check")
     return p
 
 
@@ -138,7 +138,7 @@ def analyze(branch: object, live_ruleset: object, policy: object, *, expected_ma
     rules = r.get("rules")
     require(isinstance(rules, list), "ruleset.rules_present")
     if isinstance(rules, list):
-        for name in ("deletion", "non_fast_forward", "pull_request"):
+        for name in ("deletion", "non_fast_forward", "pull_request", "required_status_checks"):
             require(_rule(r, name) is not None, f"ruleset.unique_{name}")
     reviews = _parameters(r, "pull_request")
     expected_reviews = _parameters(reviewed, "pull_request")
@@ -156,9 +156,8 @@ def analyze(branch: object, live_ruleset: object, policy: object, *, expected_ma
         "ruleset.unambiguous_rules",
     )
     require(
-        isinstance(rules, list)
-        and not any(isinstance(rule, dict) and rule.get("type") == "required_status_checks" for rule in rules),
-        "checks.optional",
+        _original_check_policy_valid(_parameters(r, "required_status_checks")),
+        "checks.original_test_and_build",
     )
     return {
         "schema_version": 1,

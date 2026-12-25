@@ -2,7 +2,7 @@ name: Audit native Shuddho main protection
 description: Verify the current main ruleset using a repository-scoped GitHub App installation token.
 inputs:
   policy:
-    description: Both modes audit the no-required-CI policy; main-ci is restricted to the main push workflow.
+    description: Both modes audit the original test-and-build-only policy; main-ci is restricted to the main push workflow.
     default: release
     required: false
   client-id:

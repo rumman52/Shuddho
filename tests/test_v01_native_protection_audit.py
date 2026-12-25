@@ -13,7 +13,9 @@ JOBS = ('test-and-build', 'ci-merge-gate', 'coworker')
 
 def protection(**changes):
     p = {
-        'required_status_checks': None,
+        'required_status_checks': {'strict': True, 'checks': [
+            {'context': 'test-and-build', 'app_id': 15368}
+        ]},
         'required_pull_request_reviews': {
             'required_approving_review_count': 1,
             'dismiss_stale_reviews': True,
@@ -41,6 +43,11 @@ def ruleset(**changes):
             {'type': 'pull_request', 'parameters': {'required_approving_review_count': 1,
                 'dismiss_stale_reviews_on_push': True, 'require_last_push_approval': True,
                 'required_review_thread_resolution': True}},
+            {'type': 'required_status_checks', 'parameters': {
+                'strict_required_status_checks_policy': True,
+                'do_not_enforce_on_create': False,
+                'required_status_checks': [{'context': 'test-and-build', 'integration_id': 15368}],
+            }},
             {'type': 'non_fast_forward'},
             {'type': 'deletion'},
         ],
@@ -57,10 +64,11 @@ def legacy_protection():
 
 def legacy_ruleset():
     value = ruleset()
-    value['rules'].insert(1, {'type': 'required_status_checks', 'parameters': {
+    value['rules'][1] = {'type': 'required_status_checks', 'parameters': {
         'strict_required_status_checks_policy': True,
+        'do_not_enforce_on_create': False,
         'required_status_checks': [{'context': name, 'integration_id': 15368} for name in JOBS],
-    }})
+    }}
     return value
 
 
@@ -81,7 +89,7 @@ def test_each_required_job_must_be_status_context():
     weak = protection(required_status_checks={'strict': True, 'contexts': ['test-and-build', 'coworker']})
     result = assess_native_policy(branch_protection=weak)
     assert result['classification'] == 'blocked'
-    assert 'ci_checks_must_be_optional' in result['findings']
+    assert 'required_checks_must_match_original_test_and_build' in result['findings']
 
 
 def test_no_weak_or_bypassed_review_approval():
@@ -117,7 +125,7 @@ def test_ruleset_disabled_bypassed_wrong_branch_or_missing_rule_is_blocked():
         assert assess_native_policy(rulesets=[case])['classification'] == 'blocked'
 
 
-def test_branch_check_objects_are_rejected_under_optional_ci():
+def test_extra_branch_check_objects_are_rejected_under_original_ci_policy():
     value = legacy_protection()
     assert assess_native_policy(branch_protection=value)['classification'] == 'blocked'
 
@@ -156,7 +164,7 @@ def test_legacy_contexts_alone_do_not_prove_trusted_ci_source():
     value = protection(required_status_checks={'strict': True, 'contexts': list(JOBS)})
     result = assess_native_policy(branch_protection=value)
     assert result['classification'] == 'blocked'
-    assert 'ci_checks_must_be_optional' in result['findings']
+    assert 'required_checks_must_match_original_test_and_build' in result['findings']
 
 
 def test_branch_check_requires_correct_first_party_app_id_on_every_job():
@@ -166,7 +174,7 @@ def test_branch_check_requires_correct_first_party_app_id_on_every_job():
         value = protection(required_status_checks={'strict': True, 'checks': checks})
         report = assess_native_policy(branch_protection=value)
         assert report['classification'] == 'blocked'
-        assert 'ci_checks_must_be_optional' in report['findings']
+        assert 'required_checks_must_match_original_test_and_build' in report['findings']
 
 
 def test_ruleset_check_requires_correct_first_party_integration_id():
@@ -176,7 +184,7 @@ def test_ruleset_check_requires_correct_first_party_integration_id():
         checks[0]['integration_id'] = integration_id
         report = assess_native_policy(rulesets=[rule])
         assert report['classification'] == 'blocked'
-        assert 'ci_checks_must_be_optional' in report['findings']
+        assert 'required_checks_must_match_original_test_and_build' in report['findings']
 
 
 def test_duplicate_check_with_untrusted_source_is_not_a_configuration_candidate():
@@ -185,7 +193,7 @@ def test_duplicate_check_with_untrusted_source_is_not_a_configuration_candidate(
     value = protection(required_status_checks={'strict': True, 'checks': checks})
     report = assess_native_policy(branch_protection=value)
     assert report['classification'] == 'blocked'
-    assert 'ci_checks_must_be_optional' in report['findings']
+    assert 'required_checks_must_match_original_test_and_build' in report['findings']
 
 def test_day1_coworker_is_required_by_native_policy_diagnostic():
     rule = legacy_ruleset()
@@ -195,7 +203,7 @@ def test_day1_coworker_is_required_by_native_policy_diagnostic():
     ]
     result = assess_native_policy(rulesets=[rule])
     assert result["classification"] == "blocked"
-    assert "ci_checks_must_be_optional" in result["findings"]
+    assert "required_checks_must_match_original_test_and_build" in result["findings"]
 
 
 def test_day1_coworker_branch_protection_must_be_pinned_to_actions_app():
@@ -206,7 +214,7 @@ def test_day1_coworker_branch_protection_must_be_pinned_to_actions_app():
     ]
     result = assess_native_policy(branch_protection=missing)
     assert result['classification'] == 'blocked'
-    assert 'ci_checks_must_be_optional' in result['findings']
+    assert 'required_checks_must_match_original_test_and_build' in result['findings']
 
     untrusted = legacy_protection()
     for entry in untrusted['required_status_checks']['checks']:
@@ -214,7 +222,7 @@ def test_day1_coworker_branch_protection_must_be_pinned_to_actions_app():
             entry['app_id'] = 98765
     result = assess_native_policy(branch_protection=untrusted)
     assert result['classification'] == 'blocked'
-    assert 'ci_checks_must_be_optional' in result['findings']
+    assert 'required_checks_must_match_original_test_and_build' in result['findings']
 
 
 def test_live_inventory_requests_100_and_loads_rule_details(monkeypatch):
@@ -364,12 +372,12 @@ def test_saved_native_audit_rejects_linked_evidence(tmp_path):
 
 
 @pytest.mark.parametrize("include", [["~ALL"], ["refs/heads/*"], ["refs/heads/m*"]])
-def test_overlapping_active_ci_requirement_blocks_optional_policy_candidate(include):
+def test_overlapping_extra_ci_requirements_block_original_policy_candidate(include):
     other = legacy_ruleset()
     other["conditions"]["ref_name"]["include"] = include
     result = assess_native_policy(rulesets=[ruleset(), other])
     assert result["classification"] == "blocked"
-    assert "ci_checks_must_be_optional" in result["findings"]
+    assert "required_checks_must_match_original_test_and_build" in result["findings"]
 
 
 @pytest.mark.parametrize("change", [
@@ -382,7 +390,7 @@ def test_irrelevant_ci_requirements_do_not_veto_main_candidate(change):
     assert assess_native_policy(rulesets=[ruleset(), other])["classification"] == "configuration_candidate"
 
 
-def test_classic_required_checks_cannot_hide_behind_optional_ruleset():
+def test_extra_classic_required_checks_cannot_hide_behind_original_ruleset():
     result = assess_native_policy(branch_protection=legacy_protection(), rulesets=[ruleset()])
     assert result["classification"] == "blocked"
-    assert "ci_checks_must_be_optional" in result["findings"]
+    assert "required_checks_must_match_original_test_and_build" in result["findings"]

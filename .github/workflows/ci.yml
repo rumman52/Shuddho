@@ -1,6 +1,6 @@
 name: CI
-# CI reports diagnostic results. No job is a required native status check or
-# a prerequisite for staging source validation (owner policy, 2026-12-26).
+# The original test-and-build check is the sole native merge requirement.
+# Other jobs remain diagnostic; staging source validation does not wait for CI.
 # Keep genuine failures visible; do not turn failed tests into successful jobs.
 run-name: >-
   ${{ github.event.pull_request.number && format('PR #{0} CI at {1}', github.event.pull_request.number, github.sha) || '' }}
@@ -1219,10 +1219,10 @@ jobs:
           check_result browser-qualification "$BROWSER_QUALIFICATION_RESULT" "$frontend_policy"
           check_result coworker "$COWORKER_RESULT" "$backend_policy"
           check_result postgres-18-qualification "$POSTGRES18_RESULT" "$backend_policy"
-          echo "All scheduled verification checks passed. CI remains advisory."
+          echo "All scheduled verification checks passed. This aggregate is informational."
 
   # Diagnostic post-merge audit. Its failure stays visible in the CI aggregate.
-  # The native policy requires no CI checks; this audit cannot undo a merge.
+  # Only test-and-build is required by native policy; this audit cannot undo a merge.
   governance-audit:
     name: governance-audit
     if: github.event_name == 'push' && github.repository == 'rumman52/Shuddho' && github.ref == 'refs/heads/main'

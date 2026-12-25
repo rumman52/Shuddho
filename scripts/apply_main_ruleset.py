@@ -104,7 +104,7 @@ def _validate_candidate(policy: object) -> dict:
         or not _has_required_rules(policy)
         or policy.get("bypass_actors") != []
     ):
-        raise ApplyMainRulesetError("candidate policy does not satisfy V-01 pull request, optional-CI, and no-bypass rules")
+        raise ApplyMainRulesetError("candidate policy does not satisfy V-01 pull request, original test-and-build, and no-bypass rules")
     return policy
 
 

@@ -25,28 +25,31 @@ def policy():
                 "required_review_thread_resolution": True,
                 "require_code_owner_review": False,
             }},
+            required_status_rule([{ "context": "test-and-build", "integration_id": 15368 }]),
         ],
     }
 
 
-def required_status_rule():
+def required_status_rule(rows=None):
     return {"type": "required_status_checks", "parameters": {
         "strict_required_status_checks_policy": True,
         "do_not_enforce_on_create": False,
-        "required_status_checks": [{"context": name, "integration_id": 15368}
-                                   for name in ("test-and-build", "coworker", "ci-merge-gate")],
+        "required_status_checks": rows if rows is not None else [
+            {"context": name, "integration_id": 15368}
+            for name in ("test-and-build", "coworker", "ci-merge-gate")
+        ],
     }}
 
 
 def legacy_policy():
     value = policy()
-    value["rules"].append(required_status_rule())
+    value["rules"][-1] = required_status_rule()
     return value
 
 
 def legacy_live():
     value = live()
-    value["rules"].append(required_status_rule())
+    value["rules"][-1] = required_status_rule()
     return value
 
 
@@ -75,7 +78,7 @@ def test_live_day1_drift_is_explicit_and_never_qualified():
     assert report["merge_enforcement_verified"] is False
     for gap in ("reviews.independent_approval_count", "reviews.dismiss_stale_reviews_on_push",
                 "reviews.require_last_push_approval", "reviews.required_review_thread_resolution",
-                "checks.optional"):
+                "checks.original_test_and_build"):
         assert gap in report["drift"]
 
 
@@ -113,7 +116,7 @@ def test_status_check_wrong_integration_or_boolean_id_fails_closed():
     item = legacy_live()
     item["rules"][-1]["parameters"]["required_status_checks"][0]["integration_id"] = True
     report = analyze(branch(), item, policy(), expected_main_sha=SHA)
-    assert "checks.optional" in report["drift"]
+    assert "checks.original_test_and_build" in report["drift"]
 
 
 def test_cli_writes_one_private_report_and_will_not_overwrite(tmp_path, capsys):
@@ -187,7 +190,7 @@ def test_live_ruleset_missing_mandatory_coworker_cannot_be_ignored():
     ]
     report = analyze(branch(), weakened_live, policy(), expected_main_sha=SHA)
     assert report["status"] == "blocked_configuration"
-    assert "checks.optional" in report["drift"]
+    assert "checks.original_test_and_build" in report["drift"]
     assert report["qualified"] is False
 
     good = analyze(branch(), live(), policy(), expected_main_sha=SHA)
@@ -232,9 +235,9 @@ def test_cli_rejects_duplicate_json_keys_and_nonfinite_values(
     assert report["status"] == "blocked_input"
 
 
-def test_reviewed_policy_cannot_reintroduce_ci_requirements_to_hide_drift():
+def test_reviewed_policy_cannot_add_ci_requirements_to_hide_drift():
     # Reintroducing checks in both the template and captured rule cannot
-    # make the optional-CI operating policy look compliant.
+    # make additional CI requirements look compliant.
     weakened_policy = legacy_policy()
     checks = weakened_policy["rules"][-1]["parameters"]["required_status_checks"]
     weakened_policy["rules"][-1]["parameters"]["required_status_checks"] = [
@@ -245,7 +248,7 @@ def test_reviewed_policy_cannot_reintroduce_ci_requirements_to_hide_drift():
     weakened_live["rules"][-1]["parameters"]["required_status_checks"] = [
         entry for entry in checks if entry["context"] != "coworker"
     ]
-    with pytest.raises(EvidenceError, match="keep CI optional"):
+    with pytest.raises(EvidenceError, match="original test-and-build"):
         analyze(branch(), weakened_live, weakened_policy, expected_main_sha=SHA)
 
 
@@ -285,7 +288,7 @@ def test_live_untrusted_or_ambiguous_extra_status_rows_are_blocked(extra_rows):
     snapshot["rules"][-1]["parameters"]["required_status_checks"].extend(extra_rows)
     report = analyze(branch(), snapshot, policy(), expected_main_sha=SHA)
     assert report["status"] == "blocked_configuration"
-    assert "checks.optional" in report["drift"]
+    assert "checks.original_test_and_build" in report["drift"]
     assert report["qualified"] is False
 
 
@@ -293,7 +296,7 @@ def test_unexpected_keys_on_mandatory_native_status_row_are_detected():
     snapshot = legacy_live()
     snapshot["rules"][-1]["parameters"]["required_status_checks"][0]["unknown"] = "ignored-before"
     report = analyze(branch(), snapshot, policy(), expected_main_sha=SHA)
-    assert "checks.optional" in report["drift"]
+    assert "checks.original_test_and_build" in report["drift"]
 
 
 def test_reviewed_policy_rejects_extra_unrecognized_status_row_keys():
@@ -303,12 +306,12 @@ def test_reviewed_policy_rejects_extra_unrecognized_status_row_keys():
         analyze(branch(), live(), altered, expected_main_sha=SHA)
 
 
-def test_one_first_party_native_requirement_is_still_optional_ci_drift():
+def test_additional_first_party_native_requirements_are_policy_drift():
     snapshot = live()
     snapshot["rules"].append(required_status_rule())
     report = analyze(branch(), snapshot, policy(), expected_main_sha=SHA)
     assert report["status"] == "blocked_configuration"
-    assert "checks.optional" in report["drift"]
+    assert "checks.original_test_and_build" in report["drift"]
     assert report["qualified"] is False
     assert report["merge_enforcement_verified"] is False
 
@@ -479,5 +482,5 @@ def test_empty_status_check_rule_is_drift():
     snapshot = live()
     check = required_status_rule()
     check["parameters"]["required_status_checks"] = []
-    snapshot["rules"].append(check)
-    assert "checks.optional" in analyze(branch(), snapshot, policy(), expected_main_sha=SHA)["drift"]
+    snapshot["rules"][-1] = check
+    assert "checks.original_test_and_build" in analyze(branch(), snapshot, policy(), expected_main_sha=SHA)["drift"]

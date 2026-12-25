@@ -1,6 +1,23 @@
 # Rukh frontend-to-backend integration | PR #1228
 
-## Current CI policy update — 26 December 2026 (Asia/Dhaka)
+## Current CI restoration — 26 December 2026 (Asia/Dhaka)
+
+The owner clarified that the previous build entry should be restored with
+nothing extra. The original entry is `test-and-build`, published by GitHub
+Actions (`15368`). The live ruleset `27324410` now contains exactly that one
+required check, with its original strict/up-to-date setting and no creation
+exception. Administrator UI save and API readback confirmed the change.
+
+The checked-in template and policy tools follow that same single-check setup.
+No CI workflow or job is added. The existing staging source guard still checks
+the current `main` revision without waiting for Actions run/job results.
+Historical three-check release receipts keep their prior interpretation.
+This restoration supersedes the zero-check policy recorded below. The focused
+policy/operator/diagnostic checks passed 348 tests, and the six historical
+receipt-consumer cases passed unchanged. Independent review found no blocking
+issue. The published revision is recorded on the existing PR.
+
+## Previous CI policy update — 26 December 2026 (Asia/Dhaka)
 
 The owner explicitly requested no CI requirements. This supersedes the
 CI-related prerequisites in the earlier checkpoints below.

@@ -4,18 +4,18 @@ Use the combined React application in `apps/web-editor`. Its Vite dev server and
 
 ## Current CI policy — 26 December 2026
 
-The owner requires no CI checks for merging or staging source validation.
-GitHub ruleset `27324410` has no required status-check rule, and
-`infra/github/main-ruleset.json` records the same policy. CI continues to report
-real test/build results; its completion, success, credentials and aggregate
-`ci-merge-gate` result are not merge prerequisites. The aggregate keeps its
-historical name for existing result consumers.
+The owner clarified that the original **`test-and-build`** entry should be
+restored, with nothing extra. GitHub ruleset `27324410` and
+`infra/github/main-ruleset.json` require only that existing GitHub Actions check
+with the original up-to-date branch setting. No new workflow or job is added.
+`coworker`, `ci-merge-gate` and the other jobs remain diagnostic; they are not
+additional merge requirements. CI continues to report actual results.
 
 The staging source guard validates the exact current `main` revision without
 querying Actions runs or jobs. Continue the approved staging work without
 waiting for CI. The staging workflow's own source identity, environment approval,
 writer freeze, archive verification, database and access checks still apply.
-Optional CI does not establish hosted acceptance or production qualification.
+CI results do not establish hosted acceptance or production qualification.
 
 ## Clean setup
 

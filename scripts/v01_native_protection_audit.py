@@ -27,10 +27,10 @@ import re
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from scripts.main_protection_audit import _may_target_main, _review_settings_valid
+from scripts.main_protection_audit import _may_target_main, _original_check_policy_valid, _review_settings_valid
 from scripts.day1_ruleset_drift import _read_json_value
 
-# Historical release-evidence schema; these are not native merge requirements.
+# Historical release-evidence schema; current native policy requires only test-and-build.
 # day10_release_decision consumes this constant for existing receipt validation.
 REQUIRED_JOBS = frozenset({'test-and-build', 'coworker', 'ci-merge-gate'})
 REPO_PATTERN = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z')
@@ -67,9 +67,11 @@ def _review_fields(review: object, *, ruleset: bool) -> list[str]:
     return issues
 
 
-def _required_checks_findings(policy: object) -> list[str]:
-    """Absent native CI requirements are the intentional operating policy."""
-    return [] if policy is None else ['ci_checks_must_be_optional']
+def _required_checks_findings(policy: object, *, ruleset: bool = False) -> list[str]:
+    """Require the existing test-and-build check without adding other jobs."""
+    if policy is None:
+        return ['required_status_checks_missing']
+    return [] if _original_check_policy_valid(policy, ruleset=ruleset) else ['required_checks_must_match_original_test_and_build']
 
 
 def _branch_protection_findings(protection: object) -> list[str]:
@@ -115,7 +117,8 @@ def _ruleset_findings(ruleset: object, branch: str) -> list[str]:
             return issues + ['malformed_or_duplicate_rules']
         grouped[item['type']] = item.get('parameters', {})
     issues.extend(_review_fields(grouped.get('pull_request'), ruleset=True))
-    issues.extend(['ci_checks_must_be_optional'] if 'required_status_checks' in grouped and _may_target_main(ruleset) else [])
+    if _may_target_main(ruleset):
+        issues.extend(_required_checks_findings(grouped.get('required_status_checks'), ruleset=True))
     for rule in ('non_fast_forward', 'deletion'):
         if rule not in grouped:
             issues.append(f'missing_ruleset_rule:{rule}')
@@ -146,8 +149,8 @@ def assess_native_policy(*, branch_protection: object = None, rulesets: object =
                     findings.extend(problems)
     if branch_protection is None and rulesets is None:
         findings.append('no_readable_native_policy')
-    # Another applicable policy must not hide reintroduced CI requirements.
-    candidate = candidates[0] if candidates and 'ci_checks_must_be_optional' not in findings else None
+    # Another applicable policy must not hide additional CI requirements.
+    candidate = candidates[0] if candidates and 'required_checks_must_match_original_test_and_build' not in findings else None
     return {
         'classification': 'configuration_candidate' if candidate else 'blocked',
         'candidate_source': candidate,

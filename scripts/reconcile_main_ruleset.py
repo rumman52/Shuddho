@@ -1,8 +1,8 @@
 """Administrator-only, fail-closed reconciliation of the EXISTING main ruleset.
 
 Dry-run is the default. This never creates a replacement ruleset, changes
-deployment state, or declares release qualification. It removes only the status-
-check rule under the reviewed optional-CI policy. Operated negative
+deployment state, or declares release qualification. It restores only the original
+required test-and-build check under the reviewed operating policy. Operated negative
 and positive merge controls and independent review remain separate requirements.
 
 The existing creation-only operator deliberately refuses to update a weak
@@ -62,7 +62,7 @@ def ruleset_fingerprint(ruleset: dict) -> str:
 
 
 def _require_unambiguous_existing_checks(existing: dict) -> None:
-    """Inspect every check before removing the explicitly superseded CI rule."""
+    """Inspect every check before restoring the original required CI check."""
     rules = existing.get("rules")
     if not isinstance(rules, list):
         raise ApplyMainRulesetError("existing rules are not inspectable")
@@ -109,7 +109,7 @@ def _require_unambiguous_existing_checks(existing: dict) -> None:
             type(publisher) is not int or publisher < 1
         ):
             # Malformed publisher metadata is still ambiguous. Well-formed
-            # checks from any publisher are removed, never re-bound.
+            # checks are reconciled to the explicitly reviewed original requirement.
             raise ApplyMainRulesetError(
                 "unexpected required status check publisher needs manual reconciliation"
             )

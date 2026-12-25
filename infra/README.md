@@ -145,9 +145,10 @@ it does not query CI runs or require CI completion or success. The privileged au
 protection. The post-approval audit rechecks that protection before the worker
 workflow uses staging credentials to access the database or mutate Render.
 
-CI is advisory under the owner's 26 December 2026 policy. The checked-in
-ruleset has no required status checks, and both `main-ci` and `release`
-audit modes verify that policy alongside the existing PR, review-thread,
+The owner's latest 26 December 2026 instruction restores only the original
+`test-and-build` check from GitHub Actions, with the original up-to-date branch
+setting. Both `main-ci` and `release` audit modes verify that single-check
+policy alongside the existing PR, review-thread,
 deletion, force-push and bypass protections. Before **PA-10 staging prerequisite preflight**, verify both
 environments and the [current native protection policy](../docs/V01_GOVERNANCE_RULESET_AUDIT.md#main-ci-and-release-qualification).
 No successful CI run is a staging source prerequisite. Do not

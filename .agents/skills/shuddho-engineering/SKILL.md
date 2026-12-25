@@ -19,7 +19,7 @@ description: Plan, implement, debug, review and qualify Shuddho coworker changes
 2. Record the task contract using docs/coworker-roadmap/TASK_TEMPLATE.md.
 3. Reproduce a bug before fixing it; for a meaningful new feature, pin acceptance behavior with tests.
 4. Implement the smallest coherent patch. Do not weaken production behavior to satisfy an invalid new test.
-5. Run focused checks with the needed extras and report available CI results. CI is advisory: do not require its completion or success for merging or staging source validation. Report skipped/unavailable checks. Inspect exact final-head results and surrounding code before claiming repository verification.
+5. Run focused checks with the needed extras and report available CI results. The owner restored only the existing `test-and-build` merge check; do not add other required checks. Staging source validation does not wait for CI results. Report skipped/unavailable checks. Inspect exact final-head results and surrounding code before claiming repository verification.
 6. Open a draft PR when requested/authorized; never treat a draft as merged.
 7. Save a checkpoint with branch/SHA/PR/checks/blocker and next exact action before handoff.
 

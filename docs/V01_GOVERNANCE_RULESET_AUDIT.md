@@ -14,24 +14,26 @@ Official documentation: https://docs.github.com/en/rest/repos/rules#get-a-reposi
 
 ## Main CI and release qualification
 
-The owner's 26 December 2026 instruction makes CI advisory. There are **no
-required native status checks** and no successful-CI prerequisite for staging
-source validation. This supersedes the earlier one-check merge policy and
-three-check release source policy. The live ruleset `27324410` and checked-in
-`infra/github/main-ruleset.json` omit `required_status_checks` entirely.
+The owner's latest 26 December 2026 instruction restores the original
+**`test-and-build`** entry with nothing extra. The live ruleset `27324410` and
+checked-in `infra/github/main-ruleset.json` contain exactly that GitHub Actions
+check (`15368`), with the original strict/up-to-date policy and no creation
+exception. No new workflow, job or additional check is required. Staging source
+validation continues without a successful-CI prerequisite.
 
 The protected `main` push in `ci.yml` selects `main-ci`; staging callers retain
-the `release` selector for compatibility. Both modes verify the same no-required-CI
+the `release` selector for compatibility. Both modes verify the same single-check
 policy. The audit still requires a protected main branch, an active repository
 ruleset with the exact main selector, an explicitly empty bypass list,
 pull requests, resolved review conversations and protection against
 deletion and force pushes. Missing credentials and failed audits remain visible
-as failed diagnostics; CI failure does not prevent a merge.
+as failed diagnostics; only the original `test-and-build` result is a required
+native merge check.
 
-The drift report flags a reintroduced required status-check rule. A green main
+The drift report flags missing, changed or additional required checks. A green main
 push always reports `qualified=false`. It grants no staging or production
 authority. Historical release qualification receipts remain evidence of the
-checks actually performed; making CI optional does not manufacture a passing
+checks actually performed; restoring one check does not manufacture a passing
 receipt or complete hosted acceptance.
 
 ## Operator-controlled credential prerequisite
@@ -49,7 +51,7 @@ receipt or complete hosted acceptance.
 4. Verify the native policy audit against the exact protected `main` SHA before
    staging operations. Pending, failed, cancelled, skipped or absent CI results
    are not source-validation blockers; a wrong repository, ref or stale SHA is.
-5. Inspect effective native protection to confirm zero required status checks,
+5. Inspect effective native protection to confirm only `test-and-build` is required,
    zero required approvals and retained review-thread, deletion and force-push
    rules. Do not describe a read-only configuration check as an actual merge
    exercise. No merge is required to adopt this policy.
@@ -87,12 +89,13 @@ receipt or complete hosted acceptance.
   `infra/github/main-ruleset.json`.
 - Keep the current **Shuddho main review and CI** ruleset at zero required
   approvals, with stale-review dismissal and last-push approval off. Keep the
-  no-required-CI policy above. Do not re-add `test-and-build`, `coworker`,
-  `ci-merge-gate` or other status-check requirements without a new explicit owner
+  single-check policy above. Keep the existing `test-and-build` entry; do not add
+  `coworker`, `ci-merge-gate` or other status-check requirements without a new explicit owner
   instruction. Review the offline drift report before any future change.
 - Re-run the protected main governance audit only once the App inputs are
   configured. The read-only audit is not native merge-control proof. Verify
-  that unresolved threads still block merges and CI results are not required.
+  that unresolved threads and the original `test-and-build` check retain their
+  existing merge behavior. Other CI checks are informational.
   Record the rule and source identity without secrets in the existing task note.
   No actual merge or production activation is authorized by this checklist.
 
@@ -107,9 +110,8 @@ approved spending boundary.
 
 If an audit fails with "redacted bypass_actors", correct the GitHub
 credential's **ruleset inspection access**. Do not change the code to
-assume an empty bypass list or add an undocumented bypass actor. The removal of
-CI requirements is an explicit owner policy change, not a claim that failed or
-unrun tests passed.
+assume an empty bypass list or add an undocumented bypass actor. Restoring only
+the original build check does not imply that failed or unrun tests passed.
 
 
 ## Day 1: reproducible, non-mutating ruleset drift evidence
@@ -137,12 +139,12 @@ The tool exits **1** for configuration drift, **2** for untrusted/malformed
 input, and **0** only for a configuration *candidate*. Even a zero exit
 prints \`qualified=false\`: administrator-authenticated effective-rule
 inspection and protected GitHub App audit credentials remain separate evidence.
-Exact-head CI is optional. This is a diagnostic complement to
+Only the original `test-and-build` check is required for merging. This is a diagnostic complement to
 \`main_protection_audit.py\`, not an alternate release gate.
 
 The compared policy is always loaded from the checked-in
 \`infra/github/main-ruleset.json\` by default. The diagnostic rejects policies
-with inconsistent review settings or reintroduced required checks. Inputs are bounded and output is
+with inconsistent review settings or checks beyond the original build entry. Inputs are bounded and output is
 created once with private permissions. Never commit the captured
 administrator readbacks or evidence files.
 
@@ -173,7 +175,7 @@ requested inventory ID, and continues to refuse a potentially truncated page.
 A matched saved inventory is **only** a consistency check of the supplied
 snapshots. It does not prove the capture is complete, current, administrator
 authenticated, correctly applied or enforced; independent effective-rule and
-native protection evidence remain separate. CI is advisory. The diagnostic stays nonzero (2 for
+native protection evidence remain separate. Additional CI checks are advisory. The diagnostic stays nonzero (2 for
 blocked, 3 for a configuration candidate) and `enforcement_verified=false`.
 It never changes a rule, approval, credential, branch, merge or deployment.
 Keep raw administrator snapshots private.

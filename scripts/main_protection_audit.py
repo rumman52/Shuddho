@@ -1,7 +1,7 @@
 """Read-only V-01 configuration audit for Shuddho's default branch.
 
-CI is optional under the current operating policy. This read-only inspection
-checks retained PR, deletion, history and no-bypass safeguards; it does not prove
+Only the original test-and-build check is required by the operating policy.
+This read-only inspection also checks PR, deletion, history and no-bypass safeguards; it does not prove
 effective native merge enforcement or establish release qualification.
 """
 from __future__ import annotations
@@ -44,7 +44,7 @@ def _targets_main(rule: dict) -> bool:
 
 
 def _may_target_main(rule: object) -> bool:
-    """Conservatively detect overlapping policies that could reintroduce CI."""
+    """Conservatively detect overlapping policies that could add CI requirements."""
     if (
         not isinstance(rule, dict)
         or rule.get("target") != "branch"
@@ -122,6 +122,28 @@ def _review_settings_valid(parameters: dict, dismiss_key: str = "dismiss_stale_r
     return last_push is True and dismiss_stale is True
 
 
+
+def _original_check_policy_valid(parameters: object, *, ruleset: bool = True) -> bool:
+    """Accept exactly the restored test-and-build check from GitHub Actions."""
+    if not isinstance(parameters, dict):
+        return False
+    strict_key = "strict_required_status_checks_policy" if ruleset else "strict"
+    if parameters.get(strict_key) is not True:
+        return False
+    if ruleset and parameters.get("do_not_enforce_on_create") is not False:
+        return False
+    rows = parameters.get("required_status_checks" if ruleset else "checks")
+    if not isinstance(rows, list) or len(rows) != 1:
+        return False
+    row = rows[0]
+    source = "integration_id" if ruleset else "app_id"
+    return (
+        isinstance(row, dict) and set(row) == {"context", source}
+        and row.get("context") == "test-and-build"
+        and type(row.get(source)) is int and row[source] == 15368
+        and (ruleset or "contexts" not in parameters or parameters["contexts"] == ["test-and-build"])
+    )
+
 def _has_required_rules(
     rule: dict, *, main_ci: bool = False, legacy_receipt: bool = False,
 ) -> bool:
@@ -141,12 +163,11 @@ def _has_required_rules(
         return False
     if not {"deletion", "non_fast_forward", "pull_request"}.issubset(types):
         return False
-    # CI remains observable but optional. Reject even an empty status-check
-    # rule so later edits cannot silently restore merge or freshness gates.
-    if legacy_receipt:
-        if "required_status_checks" not in types:
-            return False
-    elif "required_status_checks" in types:
+    if "required_status_checks" not in types:
+        return False
+    if not legacy_receipt and not _original_check_policy_valid(next(
+        entry.get("parameters") for entry in rules if entry["type"] == "required_status_checks"
+    )):
         return False
 
     reviews = [
@@ -209,23 +230,33 @@ def _audit_governance(
     if not legacy_receipt and classic is not None:
         if not isinstance(classic, dict):
             raise GovernanceAuditError("classic status-check summary is malformed")
+        contexts = classic.get("contexts", [])
+        rows = classic.get("checks", [])
         if (
-            classic.get("contexts") or classic.get("checks")
-            or classic.get("enforcement_level") not in (None, "off")
+            not isinstance(contexts, list) or len(contexts) > 1
+            or any(context != "test-and-build" for context in contexts)
+            or not isinstance(rows, list) or len(rows) > 1
+            or any(
+                not isinstance(row, dict) or row.get("context") != "test-and-build"
+                or type(row.get("app_id")) is not int or row["app_id"] != 15368
+                for row in rows
+            )
         ):
             raise GovernanceAuditError(
-                "classic branch protection requires status checks; CI must remain optional"
+                "classic branch protection must require only the original test-and-build check"
             )
     for item in rulesets:
-        if (
-            not legacy_receipt and _may_target_main(item)
-            and isinstance(item.get("rules"), list)
-            and any(
-                isinstance(entry, dict) and entry.get("type") == "required_status_checks"
-                for entry in item["rules"]
-            )
-        ):
-            raise GovernanceAuditError("main ruleset requires status checks; CI must remain optional")
+        if not legacy_receipt and _may_target_main(item) and isinstance(item.get("rules"), list):
+            status_rules = [
+                entry for entry in item["rules"]
+                if isinstance(entry, dict) and entry.get("type") == "required_status_checks"
+            ]
+            if len(status_rules) > 1 or any(
+                not _original_check_policy_valid(entry.get("parameters")) for entry in status_rules
+            ):
+                raise GovernanceAuditError(
+                    "main ruleset must require only the original test-and-build check"
+                )
     for item in rulesets:
         if (
             not _repository_owned_ruleset(item, repository)
@@ -260,7 +291,7 @@ def audit_governance(
     branch: dict, rulesets: list[dict], *, repository: str = "rumman52/Shuddho",
     main_ci: bool = False,
 ) -> int:
-    """Verify current optional-CI policy and the retained branch safeguards."""
+    """Verify the original test-and-build requirement and retained branch safeguards."""
     return _audit_governance(branch, rulesets, repository=repository, main_ci=main_ci)
 
 
@@ -270,7 +301,7 @@ def audit_legacy_receipt_governance(
     """Interpret existing release-receipt schema v1 without changing its claims.
 
     This is historical receipt validation only, not current merge/staging policy.
-    Optional CI cannot be presented as the old required-CI enforcement proof.
+    The single operating check cannot be presented as the old three-check proof.
     """
     return _audit_governance(branch, rulesets, repository=repository, legacy_receipt=True)
 

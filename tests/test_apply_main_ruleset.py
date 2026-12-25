@@ -342,23 +342,24 @@ def test_ruleset_writer_never_replays_bearer_on_cross_origin_redirect():
 
     assert recipient_auth == []
 
-def test_policy_template_preserves_branch_safeguards_without_ci_requirements():
+def test_policy_template_preserves_branch_safeguards_with_only_original_ci():
     policy = candidate()
     assert {rule["type"] for rule in policy["rules"]} == {
-        "deletion", "non_fast_forward", "pull_request",
+        "deletion", "non_fast_forward", "pull_request", "required_status_checks",
+    }
+    check = next(rule["parameters"] for rule in policy["rules"] if rule["type"] == "required_status_checks")
+    assert check == {
+        "strict_required_status_checks_policy": True,
+        "do_not_enforce_on_create": False,
+        "required_status_checks": [{"context": "test-and-build", "integration_id": 15368}],
     }
     assert policy["bypass_actors"] == []
 
 
-def test_operator_cannot_reintroduce_required_ci_checks(monkeypatch):
+def test_operator_cannot_add_required_ci_checks():
+    from scripts.apply_main_ruleset import _validate_candidate
     policy = candidate()
-    policy["rules"].append({"type": "required_status_checks", "parameters": {
-        "strict_required_status_checks_policy": True,
-        "do_not_enforce_on_create": False,
-        "required_status_checks": [{"context": "test-and-build", "integration_id": 15368}],
-    }})
-    def never_call(*args, **kwargs):
-        raise AssertionError("CI requirements must fail policy validation before network")
-    monkeypatch.setattr("scripts.apply_main_ruleset._request_json", never_call)
-    with pytest.raises(ApplyMainRulesetError, match="optional-CI"):
-        apply_main_ruleset(REPO, "fake-token", policy, apply=False)
+    checks = next(rule["parameters"]["required_status_checks"] for rule in policy["rules"] if rule["type"] == "required_status_checks")
+    checks.append({"context": "coworker", "integration_id": 15368})
+    with pytest.raises(ApplyMainRulesetError, match="original test-and-build"):
+        _validate_candidate(policy)
