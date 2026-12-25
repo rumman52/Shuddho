@@ -1283,3 +1283,16 @@ test("post-send history renders before a slow activity reload finishes", async (
     }
   }, data);
 });
+
+
+test("reconnect does not redispatch an uncertain reply claim", async () => {
+  const { data } = handoffFixture();
+  let inferences = 0;
+  Object.assign(data.client, { replyToConversationMessage: async () => { inferences++; throw new Error("Lost stream"); } });
+  await mount(async tree => {
+    await send(tree, "What was agreed?");
+    await act(async () => tree.root.findByProps({ "aria-label": "Retry AI reply" }).props.onClick());
+    assert.equal(inferences, 1);
+    assert.equal(data.calls.messages.length, 1);
+  }, data);
+});
