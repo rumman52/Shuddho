@@ -102,6 +102,16 @@ The user's separate native-rule decision has been applied: ruleset `27324410` no
 
 The hosted database remains untouched at `0070`. Read-only GitHub environment inspection found `PA10_STAGING_DATABASE_URL` and the paired staging S3 secrets, but `pa10-staging` lacks `PA10_STAGING_BACKUP_PASSPHRASE` and `V01_RULESET_APP_PRIVATE_KEY`. The audit key exists only in `v01-governance`; GitHub cannot reveal its saved value for copying. Prepare secure owner entry before running the existing protected backup workflow. No API suspension, original archive, hosted migration, disposable Auth identity, or application login/private-storage acceptance is claimed. Keep the user's Free-only and AI-off choices in force throughout the rollout.
 
+### Writing undo continuation — 26 December 2026 (Asia/Dhaka)
+
+The protected preview at source `0d9eda3c` was exercised in the signed-in hosting browser with an anonymous application session. The Bangla input `আমি  বাংলা লিখি ।` produced two local suggestions; applying both yielded `আমি বাংলা লিখি।`. Deep AI Review returned the disabled-provider warning, and deep health confirmed provider disabled, enabled/configured false, on-check never and no recorded model attempt. The frontend manifest matched `0d9eda3c`; the API still reported `0e0b662f`, and read-only Supabase verification remained at `0070`.
+
+The same hosted journey reproduced missing suggestion undo. Writing now maintains bounded in-memory text/selection history for typing, individual corrections, bulk corrections and rewrites. A bulk apply is one edit; subsequent typing is undone first. Undo/Redo controls, keyboard shortcuts and cancelable native history events share the same history. IME composition is grouped, a fresh edit clears redo, and account/document replacement clears history. Undo invalidates old analysis request IDs before restoring text, so a late response for identical text cannot revive stale suggestions.
+
+Four initial component regressions failed against the previous source. The completed focused App/undo/suggestion-transaction modules passed 32 tests without skips, including nine undo cases; TypeScript checking passed. Adjacent responsive/layout checks passed seven tests, and the standalone Writing suite passed 76 tests without skips. Independent review identified and then verified fixes for pre-edit cursor restoration and React 18 native beforeinput handling. These are source/fixture results; the final source-bound preview and hosted undo acceptance must be recorded on this PR after publication.
+
+The user has authorized two disposable staging identities with test-only Free/Paid entitlements. They remain uncreated while the original baseline is preserved. Live GitHub settings showed the database and paired S3 secret names in `pa10-staging`, with the matching App client ID variable, but no `PA10_STAGING_BACKUP_PASSPHRASE` or `V01_RULESET_APP_PRIVATE_KEY`. No writer freeze, hosted backup, schema migration, subscription change or real account-isolation acceptance was performed in this continuation. Render sign-in already works, and its existing Free service remains AI-disabled.
+
 ## Historical Sky Dive checkpoints
 
 ### Intake: Rukh frontend-to-backend integration

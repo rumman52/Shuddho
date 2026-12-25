@@ -52,6 +52,7 @@ const tests = [
   "src/lib/suggestionTransaction.test.ts",
   "src/lib/fetchWithTimeout.test.ts",
   "src/App.test.tsx",
+  "src/App.undo.test.tsx",
   "src/lib/preferences.test.ts",
   "src/lib/runtimeStatus.test.ts",
   "src/lib/textSurface.test.ts",
