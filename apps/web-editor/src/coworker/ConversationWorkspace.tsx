@@ -1280,7 +1280,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
               <p>Keep a private note without a reply or a task.</p>
             </div></details>
             <VoiceDictation key={selected} draft={draft} onDraftChange={setDraft} onListeningChange={setDictating} disabled={composerDisabled} compact />
-            {replyingId && <button type="button" className="rukh-stop-stream" onClick={() => { replyController.current?.abort(); setNotice("Stopped receiving the response. A saved reply may still finish; reopen this conversation to recover it."); }}>Stop response</button>}
+            {replyingId && <button type="button" className="rukh-stop-stream" onClick={() => { replyController.current?.abort(); setNotice("Stopped receiving the response. A saved reply may still finish; reopen this conversation to recover it."); }}>Stop receiving</button>}
             <button className="rukh-design-send" type="submit"
               aria-label={replyingId ? "Replying…" : working ? "Saving…" : intent === "chat" ? "Send message" : intent === "work" ? "Prepare work" : "Save message"}
               disabled={composerDisabled || dictating || Boolean(unavailable) || !draft.trim()}><NavigationIcon name="arrow" /></button>
