@@ -112,7 +112,7 @@ def test_dry_run_reports_existing_rule_and_does_not_create_or_modify(api):
     assert report["would_update_existing"] is True
     assert report["main_sha"] == SHA
     assert report["observed_sha256"] == reconcile.ruleset_fingerprint(api["current"])
-    assert report["required_checks"] == ["test-and-build", "coworker", "ci-merge-gate"]
+    assert report["required_checks"] == []
     assert report["qualified"] is False
     assert report["merge_enforcement_verified"] is False
     assert api["writes"] == []
@@ -141,12 +141,8 @@ def test_apply_updates_once_after_confirmations_and_verifies_same_id(api):
     assert review["require_last_push_approval"] is False
     assert review["required_review_thread_resolution"] is True
     assert review["allowed_merge_methods"] == ["merge", "squash", "rebase"]
-    checks = next(row["parameters"] for row in submitted["rules"] if row["type"] == "required_status_checks")
-    assert checks["strict_required_status_checks_policy"] is True
-    assert all(row["integration_id"] == 15368 for row in checks["required_status_checks"])
-    assert {row["context"] for row in checks["required_status_checks"]} == {
-        "test-and-build", "coworker", "ci-merge-gate",
-    }
+    assert all(row["type"] != "required_status_checks" for row in submitted["rules"])
+
 
 
 @pytest.mark.parametrize("kwargs", [
@@ -220,7 +216,7 @@ def test_unknown_stronger_or_other_resource_policy_never_overwritten(api, mutati
     assert api["writes"] == []
 
 
-def test_additional_existing_required_check_is_not_discarded(api):
+def test_additional_existing_required_check_is_included_in_optional_ci_removal(api):
     api["current"]["rules"].append({
         "type": "required_status_checks", "parameters": {
             "strict_required_status_checks_policy": True,
@@ -230,8 +226,9 @@ def test_additional_existing_required_check_is_not_discarded(api):
             ],
         },
     })
-    with pytest.raises(ApplyMainRulesetError, match="additional required status checks"):
-        call()
+    report = call()
+    assert report["status"] == "dry_run"
+    assert report["required_checks"] == []
     assert api["writes"] == []
 
 
@@ -246,7 +243,7 @@ def test_already_compliant_does_not_put_or_claim_enforcement(api):
     assert api["writes"] == []
 
 
-def test_optional_review_rollout_rejects_readback_that_keeps_mandatory_approval(api):
+def test_ci_policy_reconciliation_keeps_existing_mandatory_approval(api):
     api["current"] = {
         **policy(), "id": reconcile.RULESET_ID,
         "source": REPO, "source_type": "Repository",
@@ -256,15 +253,8 @@ def test_optional_review_rollout_rejects_readback_that_keeps_mandatory_approval(
         dismiss_stale_reviews_on_push=True,
         require_last_push_approval=True,
     )
-    dry_run = call()
-    assert dry_run["status"] == "dry_run"
-    api["commit_put"] = False
-    with pytest.raises(ApplyMainRulesetError, match="authoritative read-back failed"):
-        call(
-            apply=True, expected_current_ruleset_sha256=dry_run["observed_sha256"],
-            confirm_repository=REPO, confirm_ruleset_id=reconcile.RULESET_ID,
-        )
-    assert len(api["writes"]) == 1
+    assert call()["status"] == "already_configured"
+    assert api["writes"] == []
 
 
 def test_lost_put_response_with_verified_readback_is_not_retried(api):
@@ -330,7 +320,7 @@ def test_ambiguous_existing_status_checks_require_manual_reconciliation(api, exi
 
 
 def test_known_unscoped_existing_check_can_still_be_reconciled(api):
-    """An existing required context lacking a publisher can be tightened to the reviewed App ID."""
+    """An inspectable unscoped required context can be removed by the reviewed policy."""
     api["current"]["rules"].append({
         "type": "required_status_checks",
         "parameters": {
@@ -343,7 +333,7 @@ def test_known_unscoped_existing_check_can_still_be_reconciled(api):
     })
     report = call()
     assert report["status"] == "dry_run"
-    assert report["required_checks"] == ["test-and-build", "coworker", "ci-merge-gate"]
+    assert report["required_checks"] == []
     assert api["writes"] == []
 
 
@@ -352,17 +342,16 @@ def test_known_unscoped_existing_check_can_still_be_reconciled(api):
     {"context": "coworker", "integration_id": 15368},
     {"context": "coworker", "integration_id": 15368, "unreviewed_constraint": True},
 ])
-def test_already_compliant_ruleset_rejects_ambiguous_native_status_checks(api, ambiguous_row):
-    """The early 'already_configured' return must not mask native-rule ambiguity."""
+def test_optional_ci_ruleset_rejects_ambiguous_reintroduced_status_checks(api, ambiguous_row):
     api["current"] = {
         **policy(), "id": reconcile.RULESET_ID,
         "source": REPO, "source_type": "Repository",
     }
-    rows = api["current"]["rules"][-1]["parameters"]["required_status_checks"]
-    if "unreviewed_constraint" in ambiguous_row:
-        rows[1] = ambiguous_row
-    else:
-        rows.append(ambiguous_row)
+    api["current"]["rules"].append({"type": "required_status_checks", "parameters": {
+        "strict_required_status_checks_policy": True,
+        "do_not_enforce_on_create": False,
+        "required_status_checks": [{"context": "coworker", "integration_id": 15368}, ambiguous_row],
+    }})
     with pytest.raises(ApplyMainRulesetError, match="additional required status checks"):
         call()
     assert api["writes"] == []
@@ -370,7 +359,7 @@ def test_already_compliant_ruleset_rejects_ambiguous_native_status_checks(api, a
 
 
 @pytest.mark.parametrize("publisher", [
-    98765, 0, "15368", 15368.0, True,
+    0, "15368", 15368.0, True,
 ])
 def test_unreviewed_existing_check_publisher_requires_manual_reconciliation(api, publisher):
     """A native context's explicit third-party or malformed publisher cannot be overwritten."""
@@ -398,7 +387,7 @@ def test_unreviewed_existing_check_publisher_requires_manual_reconciliation(api,
     assert api["writes"] == []
 
 
-@pytest.mark.parametrize("publisher", [None, 15368])
+@pytest.mark.parametrize("publisher", [None, 15368, 98765])
 def test_known_null_or_reviewed_check_publisher_can_be_reconciled(api, publisher):
     """Unscoped/pinned entries may be reviewed, without any mutation during a dry-run."""
     api["current"]["rules"].append({
@@ -413,5 +402,30 @@ def test_known_null_or_reviewed_check_publisher_can_be_reconciled(api, publisher
     })
     report = call()
     assert report["status"] == "dry_run"
-    assert report["required_checks"] == ["test-and-build", "coworker", "ci-merge-gate"]
+    assert report["required_checks"] == []
     assert api["writes"] == []
+
+
+def test_removing_legacy_ci_rule_preserves_every_other_live_rule(api):
+    api["current"] = {
+        **policy(), "id": reconcile.RULESET_ID,
+        "source": REPO, "source_type": "Repository",
+    }
+    review = api["current"]["rules"][2]["parameters"]
+    review.update(required_approving_review_count=1, dismiss_stale_reviews_on_push=True,
+                  require_last_push_approval=True, allowed_merge_methods=["squash"])
+    retained = deepcopy(api["current"]["rules"])
+    api["current"]["rules"].append({"type": "required_status_checks", "parameters": {
+        "strict_required_status_checks_policy": True,
+        "do_not_enforce_on_create": False,
+        "required_status_checks": [{"context": context, "integration_id": 15368}
+                                   for context in ("test-and-build", "coworker", "ci-merge-gate")],
+    }})
+    preview = call()
+    assert preview["required_checks"] == []
+    report = call(apply=True, expected_current_ruleset_sha256=preview["observed_sha256"],
+                  confirm_repository=REPO, confirm_ruleset_id=reconcile.RULESET_ID)
+    assert report["status"] == "configuration_updated_readback_verified"
+    assert len(api["writes"]) == 1
+    assert api["writes"][0]["rules"] == retained
+    assert api["writes"][0]["bypass_actors"] == []

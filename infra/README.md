@@ -140,16 +140,17 @@ The composite audit action mints a temporary installation token scoped to the
 single `Shuddho` repository. It uses that token for the protected-branch
 revalidation and the sensitive ruleset detail (including bypass-actor) read,
 then revokes it after the job. The ordinary workflow token lists active
-rulesets and reads CI runs and jobs. The unprivileged source gate checks the
-exact `main` SHA and successful CI. The privileged audit verifies native
+rulesets. The unprivileged source guard checks the exact current `main` SHA;
+it does not query CI runs or require CI completion or success. The privileged audit verifies native
 protection. The post-approval audit rechecks that protection before the worker
 workflow uses staging credentials to access the database or mutate Render.
 
-Confirm `governance-audit` passes on the current `main` push using the
-`main-ci` policy. Only `test-and-build` needs to be a required native check
-for that audit. Before **PA-10 staging prerequisite preflight**, verify both
-environments and the [full V-01 release policy](../docs/V01_GOVERNANCE_RULESET_AUDIT.md#main-ci-and-release-qualification),
-which also requires native `coworker` and `ci-merge-gate` checks. Do not
+CI is advisory under the owner's 26 December 2026 policy. The checked-in
+ruleset has no required status checks, and both `main-ci` and `release`
+audit modes verify that policy alongside the existing PR, review-thread,
+deletion, force-push and bypass protections. Before **PA-10 staging prerequisite preflight**, verify both
+environments and the [current native protection policy](../docs/V01_GOVERNANCE_RULESET_AUDIT.md#main-ci-and-release-qualification).
+No successful CI run is a staging source prerequisite. Do not
 run the worker-provision workflow without separate explicit approval for its
 paid Render plan.
 

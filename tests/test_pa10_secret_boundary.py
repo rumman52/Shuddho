@@ -56,12 +56,12 @@ class PA10SecretBoundaryTests(unittest.TestCase):
 
                 # Least-privilege GitHub API access is confined to gate.
                 self.assertIn("      contents: read\n", guard)
-                self.assertIn("      actions: read\n", guard)
+                self.assertNotIn("actions:", guard)
                 self.assertIn("persist-credentials: false", guard)
                 self.assertIn("GITHUB_TOKEN: ${{ github.token }}", guard)
                 self.assertIn("python3 -m scripts.pa10_source_gate", guard)
                 self.assertIn('--sha "${GITHUB_SHA}"', guard)
-                self.assertIn("--ci-only", guard)
+                self.assertIn("--source-only", guard)
                 self.assertIn("github.ref == 'refs/heads/main'", guard)
                 self.assertIn("github.repository == 'rumman52/Shuddho'", guard)
                 self.assertNotIn("actions: read", target)
@@ -172,7 +172,7 @@ class PA10SecretBoundaryTests(unittest.TestCase):
                 permissions = gate.split("    permissions:\n", 1)[1].split("    steps:\n", 1)[0]
                 self.assertEqual(
                     {line.strip() for line in permissions.splitlines() if line.strip()},
-                    {"contents: read", "actions: read"},
+                    {"contents: read"},
                 )
 
 

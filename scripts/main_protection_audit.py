@@ -1,21 +1,18 @@
 """Read-only V-01 configuration audit for Shuddho's default branch.
 
-This is defense in depth, NOT a native merge-permission control and NOT
-proof that required reviewers / checks cannot be bypassed. A repository
-administrator must additionally perform negative and positive merge tests.
+CI is optional under the current operating policy. This read-only inspection
+checks retained PR, deletion, history and no-bypass safeguards; it does not prove
+effective native merge enforcement or establish release qualification.
 """
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
 import re
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
-
-
-MAIN_CI_CHECKS = frozenset({"test-and-build"})
-CHECKS = MAIN_CI_CHECKS | {"coworker", "ci-merge-gate"}
 
 
 class GovernanceAuditError(ValueError):
@@ -44,6 +41,37 @@ def _targets_main(rule: dict) -> bool:
     # empty exclusion list proves main is not exempt from this ruleset.
     return not excludes
 
+
+
+def _may_target_main(rule: object) -> bool:
+    """Conservatively detect overlapping policies that could reintroduce CI."""
+    if (
+        not isinstance(rule, dict)
+        or rule.get("target") != "branch"
+        or rule.get("enforcement") != "active"
+    ):
+        return False
+    conditions = rule.get("conditions")
+    refs = conditions.get("ref_name") if isinstance(conditions, dict) else None
+    if not isinstance(refs, dict):
+        return True
+    includes, excludes = refs.get("include"), refs.get("exclude")
+    if not isinstance(includes, list) or not includes or not isinstance(excludes, list):
+        return True
+
+    def matches(pattern: object) -> bool:
+        return (
+            not isinstance(pattern, str)
+            or pattern in {"~ALL", "~DEFAULT_BRANCH"}
+            or fnmatch.fnmatchcase("refs/heads/main", pattern)
+        )
+
+    if not any(matches(pattern) for pattern in includes):
+        return False
+    # Malformed exclusions cannot establish that main is exempt.
+    if any(not isinstance(pattern, str) for pattern in excludes):
+        return True
+    return not any(matches(pattern) for pattern in excludes)
 
 def _exact_main_scope(rule: dict) -> bool:
     """Require precisely one reviewed main selector for V-01 readback evidence.
@@ -94,7 +122,9 @@ def _review_settings_valid(parameters: dict, dismiss_key: str = "dismiss_stale_r
     return last_push is True and dismiss_stale is True
 
 
-def _has_required_rules(rule: dict, *, main_ci: bool = False) -> bool:
+def _has_required_rules(
+    rule: dict, *, main_ci: bool = False, legacy_receipt: bool = False,
+) -> bool:
     rules = rule.get("rules")
     if not isinstance(rules, list):
         return False
@@ -109,18 +139,20 @@ def _has_required_rules(rule: dict, *, main_ci: bool = False) -> bool:
         types.append(entry["type"])
     if len(set(types)) != len(types):
         return False
-    if not {"deletion", "non_fast_forward", "pull_request", "required_status_checks"}.issubset(types):
+    if not {"deletion", "non_fast_forward", "pull_request"}.issubset(types):
+        return False
+    # CI remains observable but optional. Reject even an empty status-check
+    # rule so later edits cannot silently restore merge or freshness gates.
+    if legacy_receipt:
+        if "required_status_checks" not in types:
+            return False
+    elif "required_status_checks" in types:
         return False
 
     reviews = [
         entry.get("parameters")
         for entry in rules
         if isinstance(entry, dict) and entry.get("type") == "pull_request"
-    ]
-    checks = [
-        entry.get("parameters")
-        for entry in rules
-        if isinstance(entry, dict) and entry.get("type") == "required_status_checks"
     ]
 
     def valid_reviews(p):
@@ -130,57 +162,76 @@ def _has_required_rules(rule: dict, *, main_ci: bool = False) -> bool:
             and p.get("required_review_thread_resolution") is True
         )
 
-    def valid_checks(p):
+    if legacy_receipt:
+        # Existing schema-v1 release receipts retain their original meaning.
+        # This path is never used for live merge/staging operating policy.
+        checks = next(
+            entry.get("parameters") for entry in rules
+            if entry["type"] == "required_status_checks"
+        )
         if (
-            not isinstance(p, dict)
-            or p.get("strict_required_status_checks_policy") is not True
-            or p.get("do_not_enforce_on_create") is not False
+            not isinstance(checks, dict)
+            or checks.get("strict_required_status_checks_policy") is not True
+            or checks.get("do_not_enforce_on_create") is not False
         ):
-            # A missing or truthy native exemption is not proof that required
-            # status checks also apply when a matching ref is first created.
             return False
-        required = p.get("required_status_checks")
-        if not isinstance(required, list):
+        rows = checks.get("required_status_checks")
+        if not isinstance(rows, list):
             return False
-        # Inspect every required row, not only those named in CHECKS:
-        # duplicate or untrusted extra checks make the native policy ambiguous.
-        # One additional uniquely named first-party check can strengthen the
-        # minimum policy without replacing any mandatory check.
-        observed: set[str] = set()
-        for row in required:
+        seen: set[str] = set()
+        for row in rows:
             if not isinstance(row, dict) or set(row) != {"context", "integration_id"}:
                 return False
             context = row.get("context")
             if (
-                not isinstance(context, str)
-                or not context.strip()
-                or context in observed
+                not isinstance(context, str) or not context.strip() or context in seen
                 or type(row.get("integration_id")) is not int
                 or row["integration_id"] != 15368
             ):
                 return False
-            observed.add(context)
-        minimum = MAIN_CI_CHECKS if main_ci is True else CHECKS
-        return minimum.issubset(observed)
+            seen.add(context)
+        if not {"test-and-build", "coworker", "ci-merge-gate"}.issubset(seen):
+            return False
+    return any(valid_reviews(p) for p in reviews)
 
-    return any(valid_reviews(p) for p in reviews) and any(valid_checks(p) for p in checks)
 
-
-def audit_governance(
+def _audit_governance(
     branch: dict, rulesets: list[dict], *, repository: str = "rumman52/Shuddho",
-    main_ci: bool = False,
+    main_ci: bool = False, legacy_receipt: bool = False,
 ) -> int:
-    """Return matching active ruleset ID; no implication of tested enforcement."""
+    """Inspect the selected policy without implying tested enforcement."""
     if not isinstance(branch, dict) or branch.get("name") != "main" or branch.get("protected") is not True:
         raise GovernanceAuditError("main branch protection is not confirmed")
     if not isinstance(rulesets, list):
         raise GovernanceAuditError("ruleset listing is not available")
+    summary = branch.get("protection")
+    classic = summary.get("required_status_checks") if isinstance(summary, dict) else None
+    if not legacy_receipt and classic is not None:
+        if not isinstance(classic, dict):
+            raise GovernanceAuditError("classic status-check summary is malformed")
+        if (
+            classic.get("contexts") or classic.get("checks")
+            or classic.get("enforcement_level") not in (None, "off")
+        ):
+            raise GovernanceAuditError(
+                "classic branch protection requires status checks; CI must remain optional"
+            )
+    for item in rulesets:
+        if (
+            not legacy_receipt and _may_target_main(item)
+            and isinstance(item.get("rules"), list)
+            and any(
+                isinstance(entry, dict) and entry.get("type") == "required_status_checks"
+                for entry in item["rules"]
+            )
+        ):
+            raise GovernanceAuditError("main ruleset requires status checks; CI must remain optional")
     for item in rulesets:
         if (
             not _repository_owned_ruleset(item, repository)
             or not _active_main_ruleset(item)
             or not _exact_main_scope(item)
-            or not _has_required_rules(item, main_ci=main_ci)
+            or not _has_required_rules(item, main_ci=main_ci, legacy_receipt=legacy_receipt)
         ):
             continue
         ruleset_id = item.get("id")
@@ -192,7 +243,7 @@ def audit_governance(
     if any(
         _repository_owned_ruleset(item, repository)
         and _exact_main_scope(item)
-        and _has_required_rules(item, main_ci=main_ci)
+        and _has_required_rules(item, main_ci=main_ci, legacy_receipt=legacy_receipt)
         and isinstance(item, dict)
         and item.get("bypass_actors") is None
         for item in rulesets
@@ -203,6 +254,25 @@ def audit_governance(
         )
     policy = "main CI" if main_ci is True else "V-01"
     raise GovernanceAuditError(f"no enforceable main ruleset matching the {policy} minimum policy")
+
+
+def audit_governance(
+    branch: dict, rulesets: list[dict], *, repository: str = "rumman52/Shuddho",
+    main_ci: bool = False,
+) -> int:
+    """Verify current optional-CI policy and the retained branch safeguards."""
+    return _audit_governance(branch, rulesets, repository=repository, main_ci=main_ci)
+
+
+def audit_legacy_receipt_governance(
+    branch: dict, rulesets: list[dict], *, repository: str = "rumman52/Shuddho",
+) -> int:
+    """Interpret existing release-receipt schema v1 without changing its claims.
+
+    This is historical receipt validation only, not current merge/staging policy.
+    Optional CI cannot be presented as the old required-CI enforcement proof.
+    """
+    return _audit_governance(branch, rulesets, repository=repository, legacy_receipt=True)
 
 
 class _NoCredentialRedirect(HTTPRedirectHandler):

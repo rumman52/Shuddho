@@ -46,21 +46,30 @@ def approved_ruleset() -> dict:
                     "required_review_thread_resolution": True,
                 },
             },
-            {
-                "type": "required_status_checks",
-                "parameters": {
-                    "strict_required_status_checks_policy": True,
-                    "do_not_enforce_on_create": False,
-                    "required_status_checks": [
-                        {"context": name, "integration_id": 15368} for name in sorted(CHECKS)
-                    ],
-                },
-            },
         ],
     }
 
 
-def test_exact_main_ruleset_with_independent_review_and_two_checks_is_candidate():
+def required_status_rule(rows=None):
+    return {
+        "type": "required_status_checks",
+        "parameters": {
+            "strict_required_status_checks_policy": True,
+            "do_not_enforce_on_create": False,
+            "required_status_checks": rows if rows is not None else [
+                {"context": name, "integration_id": 15368} for name in sorted(CHECKS)
+            ],
+        },
+    }
+
+
+def legacy_ruleset():
+    rule = approved_ruleset()
+    rule["rules"].append(required_status_rule())
+    return rule
+
+
+def test_exact_main_ruleset_with_retained_safeguards_and_optional_ci_is_candidate():
     assert audit_governance(protected_branch(), [approved_ruleset()]) == 123
 
 
@@ -70,9 +79,6 @@ def main_ci_ruleset():
         required_approving_review_count=0, dismiss_stale_reviews_on_push=False,
         require_last_push_approval=False,
     )
-    rule["rules"][3]["parameters"]["required_status_checks"] = [
-        {"context": "test-and-build", "integration_id": 15368}
-    ]
     return rule
 
 
@@ -80,20 +86,16 @@ def test_main_ci_accepts_operating_policy_without_granting_release_clearance():
     rule = main_ci_ruleset()
     assert audit_governance(protected_branch(), [rule], main_ci=True) == 123
     assert audit_governance(protected_branch(), [approved_ruleset()], main_ci=True) == 123
-    with pytest.raises(GovernanceAuditError, match="V-01"):
-        audit_governance(protected_branch(), [rule])
+    assert audit_governance(protected_branch(), [rule]) == 123
 
 
 @pytest.mark.parametrize("mutate,reason", [
     (lambda r: r.pop("bypass_actors"), "redacted"),
     (lambda r: r.update(bypass_actors=[{"actor_type": "Integration"}]), "ruleset"),
     (lambda r: r.update(source="other/Shuddho"), "ruleset"),
+    (lambda r: r["rules"].append(required_status_rule()), "optional"),
     (lambda r: r["rules"].pop(1), "ruleset"),
     (lambda r: r["rules"][2]["parameters"].update(required_review_thread_resolution=False), "ruleset"),
-    (lambda r: r["rules"][3]["parameters"].update(strict_required_status_checks_policy=False), "ruleset"),
-    (lambda r: r["rules"][3]["parameters"].update(required_status_checks=[]), "ruleset"),
-    (lambda r: r["rules"][3]["parameters"]["required_status_checks"][0].update(context="coworker"), "ruleset"),
-    (lambda r: r["rules"][3]["parameters"]["required_status_checks"][0].update(integration_id=1), "ruleset"),
 ])
 def test_main_ci_still_fails_closed(mutate, reason):
     rule = main_ci_ruleset()
@@ -167,6 +169,7 @@ def test_missing_branch_protection_and_missing_rules_are_rejected():
     [
         (lambda x: x.update(enforcement="disabled"), "ruleset"),
         (lambda x: x.update(target="tag"), "ruleset"),
+        (lambda x: x["rules"].append(required_status_rule()), "optional"),
         (lambda x: x["conditions"]["ref_name"].update(include=["refs/heads/dev"]), "ruleset"),
         (lambda x: x["conditions"]["ref_name"].update(exclude=["refs/heads/main"]), "ruleset"),
         (lambda x: x["conditions"]["ref_name"].update(exclude=["refs/heads/ma*"]), "ruleset"),
@@ -176,8 +179,6 @@ def test_missing_branch_protection_and_missing_rules_are_rejected():
         (lambda x: x["rules"][2]["parameters"].update(dismiss_stale_reviews_on_push=False), "ruleset"),
         (lambda x: x["rules"][2]["parameters"].update(require_last_push_approval=False), "ruleset"),
         (lambda x: x["rules"][2]["parameters"].update(required_review_thread_resolution=False), "ruleset"),
-        (lambda x: x["rules"][3]["parameters"].update(strict_required_status_checks_policy=False), "ruleset"),
-        (lambda x: x["rules"][3]["parameters"]["required_status_checks"].pop(), "ruleset"),
         (lambda x: x["rules"].pop(0), "ruleset"),
         (lambda x: x["rules"].pop(1), "ruleset"),
     ],
@@ -192,14 +193,14 @@ def test_incomplete_or_bypassable_ruleset_does_not_count(mutate, reason):
 
 @pytest.mark.parametrize("source", [None, -1, True, "15368", 15369])
 def test_required_checks_must_be_pinned_to_trusted_github_actions_source(source):
-    rule = approved_ruleset()
+    rule = legacy_ruleset()
     rule["rules"][3]["parameters"]["required_status_checks"][0]["integration_id"] = source
     with pytest.raises(GovernanceAuditError, match="ruleset"):
         audit_governance(protected_branch(), [rule])
 
 
 def test_duplicate_required_check_with_untrusted_source_must_fail():
-    rule = approved_ruleset()
+    rule = legacy_ruleset()
     checks = rule["rules"][3]["parameters"]["required_status_checks"]
     checks.append({"context": "test-and-build", "integration_id": 98765})
     with pytest.raises(GovernanceAuditError, match="ruleset"):
@@ -211,7 +212,7 @@ def test_duplicate_required_check_with_untrusted_source_must_fail():
     ["pull_request", "required_status_checks", "deletion", "non_fast_forward"],
 )
 def test_duplicate_ruleset_type_cannot_mask_a_weaker_policy(rule_type):
-    rule = approved_ruleset()
+    rule = legacy_ruleset() if rule_type == "required_status_checks" else approved_ruleset()
     duplicate = deepcopy(next(row for row in rule["rules"] if row["type"] == rule_type))
     if rule_type == "pull_request":
         duplicate["parameters"]["required_approving_review_count"] = 0
@@ -543,7 +544,7 @@ def test_operator_ruleset_template_satisfies_both_configuration_auditors():
     assert result["enforcement_verified"] is False
 
 def test_day1_coworker_is_required_by_native_ruleset_audit():
-    rule = approved_ruleset()
+    rule = legacy_ruleset()
     checks = rule["rules"][3]["parameters"]["required_status_checks"]
     rule["rules"][3]["parameters"]["required_status_checks"] = [
         entry for entry in checks if entry["context"] != "coworker"
@@ -555,7 +556,7 @@ def test_day1_coworker_is_required_by_native_ruleset_audit():
 @pytest.mark.parametrize("weakened", [True, None, 0, "false", "False"])
 def test_native_check_enforce_on_create_cannot_be_disabled_or_type_confused(weakened):
     """A strict check still needs to run for newly created refs."""
-    rule = approved_ruleset()
+    rule = legacy_ruleset()
     rule["rules"][3]["parameters"]["do_not_enforce_on_create"] = weakened
     with pytest.raises(GovernanceAuditError, match="ruleset"):
         audit_governance(protected_branch(), [rule])
@@ -563,7 +564,7 @@ def test_native_check_enforce_on_create_cannot_be_disabled_or_type_confused(weak
 
 def test_missing_native_enforce_on_create_flag_is_not_trusted():
     """Missing native enforcement metadata is not proof of active checks."""
-    rule = approved_ruleset()
+    rule = legacy_ruleset()
     del rule["rules"][3]["parameters"]["do_not_enforce_on_create"]
     with pytest.raises(GovernanceAuditError, match="ruleset"):
         audit_governance(protected_branch(), [rule])
@@ -594,19 +595,20 @@ def test_missing_native_enforce_on_create_flag_is_not_trusted():
 )
 def test_governance_audit_rejects_ambiguous_or_untrusted_status_rows(unreviewed_row):
     """Every native status row must be unambiguous, not only the mandatory three."""
-    rule = approved_ruleset()
+    rule = legacy_ruleset()
     rule["rules"][3]["parameters"]["required_status_checks"].append(unreviewed_row)
     with pytest.raises(GovernanceAuditError, match="ruleset"):
         audit_governance(protected_branch(), [rule])
 
 
-def test_governance_audit_allows_one_additional_unique_first_party_check():
-    """The candidate audit enforces minimum policy; approved extra checks strengthen it."""
-    rule = approved_ruleset()
+def test_governance_audit_rejects_additional_first_party_ci_requirements():
+    """Even first-party CI requirements contradict the optional-CI policy."""
+    rule = legacy_ruleset()
     rule["rules"][3]["parameters"]["required_status_checks"].append(
         {"context": "additional-first-party-check", "integration_id": 15368}
     )
-    assert audit_governance(protected_branch(), [rule]) == 123
+    with pytest.raises(GovernanceAuditError, match="optional"):
+        audit_governance(protected_branch(), [rule])
 
 
 @pytest.mark.parametrize(
@@ -806,3 +808,76 @@ def test_authoritative_policy_accepts_distinct_disabled_and_unrelated_rules(monk
 
     monkeypatch.setattr(mod, "_get_json", read)
     assert inspect_repository("owner/repo", "synthetic-token", main_ci=main_ci) == 123
+
+
+@pytest.mark.parametrize("main_ci", [False, True])
+@pytest.mark.parametrize("checks", [[], [{"context": "custom-job", "integration_id": 98765}]])
+def test_any_reintroduced_status_check_rule_is_policy_drift(main_ci, checks):
+    rule = approved_ruleset()
+    rule["rules"].append(required_status_rule(checks))
+    with pytest.raises(GovernanceAuditError, match="CI must remain optional"):
+        audit_governance(protected_branch(), [rule], main_ci=main_ci)
+
+
+def test_optional_ci_ruleset_cannot_hide_another_main_ci_requirement():
+    other = legacy_ruleset()
+    other["id"] = 456
+    with pytest.raises(GovernanceAuditError, match="CI must remain optional"):
+        audit_governance(protected_branch(), [approved_ruleset(), other])
+
+
+@pytest.mark.parametrize("include,exclude", [
+    (["~ALL"], []), (["refs/heads/*"], []), (["refs/heads/m*"], []),
+    (["refs/heads/main"], ["refs/heads/development"]),
+])
+def test_inherited_or_wildcard_main_ci_requirement_cannot_be_hidden(include, exclude):
+    other = legacy_ruleset()
+    other.update(id=456, source_type="Organization", source="rumman52")
+    other["conditions"]["ref_name"].update(include=include, exclude=exclude)
+    with pytest.raises(GovernanceAuditError, match="CI must remain optional"):
+        audit_governance(protected_branch(), [approved_ruleset(), other])
+
+
+@pytest.mark.parametrize("change", [
+    {"enforcement": "disabled"}, {"target": "tag"},
+    {"conditions": {"ref_name": {"include": ["refs/heads/dev"], "exclude": []}}},
+    {"conditions": {"ref_name": {"include": ["~ALL"], "exclude": ["refs/heads/main"]}}},
+])
+def test_ci_requirements_outside_main_do_not_change_main_policy(change):
+    other = legacy_ruleset()
+    other.update(change)
+    assert audit_governance(protected_branch(), [approved_ruleset(), other]) == 123
+
+
+@pytest.mark.parametrize("rules", [None, {}, "invalid"])
+def test_malformed_rules_are_reported_without_uncaught_type_error(rules):
+    malformed = approved_ruleset()
+    malformed["rules"] = rules
+    with pytest.raises(GovernanceAuditError):
+        audit_governance(protected_branch(), [malformed])
+
+
+@pytest.mark.parametrize("checks", [
+    {"enforcement_level": "everyone", "contexts": ["test-and-build"], "checks": []},
+    {"enforcement_level": "off", "contexts": [], "checks": [{"context": "coworker"}]},
+])
+def test_classic_main_requirements_cannot_hide_behind_optional_ruleset(checks):
+    branch = {**protected_branch(), "protection": {"required_status_checks": checks}}
+    with pytest.raises(GovernanceAuditError, match="classic.*CI must remain optional"):
+        audit_governance(branch, [approved_ruleset()])
+
+
+def test_disabled_empty_classic_status_summary_is_accepted():
+    branch = {**protected_branch(), "protection": {"required_status_checks": {
+        "enforcement_level": "off", "contexts": [], "checks": [],
+    }}}
+    assert audit_governance(branch, [approved_ruleset()]) == 123
+
+
+def test_legacy_release_receipt_policy_does_not_change_with_optional_ci():
+    from scripts.main_protection_audit import audit_legacy_receipt_governance
+    assert audit_legacy_receipt_governance(protected_branch(), [legacy_ruleset()]) == 123
+    with pytest.raises(GovernanceAuditError):
+        audit_legacy_receipt_governance(protected_branch(), [approved_ruleset()])
+    with pytest.raises(GovernanceAuditError, match="CI must remain optional"):
+        audit_governance(protected_branch(), [legacy_ruleset()])

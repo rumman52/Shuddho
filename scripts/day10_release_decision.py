@@ -1583,7 +1583,7 @@ def native_release_governance_ok(ci: object, revision: str) -> bool:
     claims must still be independently authenticated in GitHub; never perform
     a merge attempt to obtain evidence with this offline decision command.
     """
-    from scripts.main_protection_audit import GovernanceAuditError, audit_governance
+    from scripts.main_protection_audit import GovernanceAuditError, audit_legacy_receipt_governance
     from scripts.v01_native_protection_audit import REQUIRED_JOBS, _inventory_ids
 
     native = ci.get("native_governance") if isinstance(ci, dict) else None
@@ -1626,7 +1626,7 @@ def native_release_governance_ok(ci: object, revision: str) -> bool:
                     or any(key in item and item[key] != detail.get(key)
                            for key in ("target", "enforcement", "source", "source_type"))):
                 return False
-        if audit_governance(branch, details, repository=native["repository"]) != native["rule_id"]:
+        if audit_legacy_receipt_governance(branch, details, repository=native["repository"]) != native["rule_id"]:
             return False
     except (GovernanceAuditError, ValueError, TypeError, OverflowError):
         return False

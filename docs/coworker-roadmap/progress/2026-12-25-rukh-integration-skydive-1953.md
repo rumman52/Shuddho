@@ -1,5 +1,43 @@
 # Rukh frontend-to-backend integration | PR #1228
 
+## Current CI policy update — 26 December 2026 (Asia/Dhaka)
+
+The owner explicitly requested no CI requirements. This supersedes the
+CI-related prerequisites in the earlier checkpoints below.
+
+- Saved GitHub ruleset `27324410` with **zero required status checks**. The
+  administrator UI reported `Ruleset updated`; API readback confirmed that the
+  remaining rules are deletion protection, non-fast-forward protection and the
+  existing pull-request/review-thread rule. The active default-branch scope and
+  empty bypass list were retained.
+- Updated the checked-in policy and its audit/reconciliation tools to expect
+  no required CI checks, so a future reconciliation cannot restore the old
+  three-check requirement. `main-ci` and `release` callers use the same current
+  native policy; historical release receipt interpretation remains separate.
+- Removed successful-CI lookup from staging source validation. The current
+  `main` SHA is still checked; pending, failed, cancelled, missing or unavailable
+  CI does not block that validation. Source workflows no longer need Actions
+  read permission for this step.
+- CI still reports real test/build failures and skipped checks. Its legacy
+  `ci-merge-gate` aggregate is diagnostic. No CI result is a merge prerequisite
+  or permission to claim hosted acceptance, completed backup or production
+  qualification.
+- Staging workflow environment approval, current-source validation, writer
+  freeze, archive verification and runtime access controls remain enforced.
+  The Free hosting and AI-off scope continues.
+
+The source/secret-boundary/CLI/paid-authorization/provisioning/preflight focused
+checks passed **100 tests and 45 subtests**. The native policy, apply/reconcile,
+drift, diagnostic and credential-redirect modules passed **345 tests**; the
+CI workflow/review/compatibility helper modules passed **68 tests**, and the
+actual historical native-release receipt consumer passed **6 focused cases**.
+These checks had no skips. Independent review found no remaining blocking issue.
+The broader Day 10 capacity/receipt composition cases could not run in the
+minimal test environment because Alembic was unavailable; their application
+fixtures are outside this CI-policy change. These results validate the changed
+prerequisites, not the full application or a hosted rollout. The published
+commit is recorded on the PR.
+
 ## Current task and scope
 
 - Connect the existing web-editor shell, standalone Coworker and Writing entry points, auth, FastAPI, PostgreSQL, private files and Temporal. Preserve plan boundaries, free local Bangla checks and explicit release controls.
