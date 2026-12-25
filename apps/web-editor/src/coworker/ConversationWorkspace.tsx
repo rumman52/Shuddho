@@ -806,7 +806,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
         run.steering_revision, steeringDraft.trim(),
       );
       setSteeringMessageId(""); setSteeringDraft("");
-      await reloadConversation(selected);
+      await reloadConversation(selected).catch(cause => { setError(cause instanceof Error ? cause.message : "Conversation refresh failed."); });
       setNotice("Instruction added. Rukh will apply it at the next planning checkpoint.");
     } catch (cause) {
       await reloadConversation(selected).catch(() => undefined);
