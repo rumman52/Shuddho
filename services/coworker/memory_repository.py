@@ -14,9 +14,10 @@ from .context_policy import (
 )
 from .conversation_context import require_admitted_conversation_run_sources
 from .errors import CoworkerError
+from .access_policy import require_work_access
 from .agent_schemas import AgentMemoryProposal
 from .memory_schemas import MemoryFactCreate, MemoryFactUpdate
-from .models import Account, AgentRun, AuditEvent, Document, DocumentVersion, MemoryFact, MemoryProposal, Workspace, utcnow
+from .models import Account, AgentDecision, AgentRun, AuditEvent, Document, DocumentVersion, MemoryFact, MemoryProposal, Workspace, utcnow
 from .repository import aware, iso, lock_account_reference, not_found
 from .task_brief_schemas import MAX_TASK_MEMORY_PINS
 
@@ -132,6 +133,7 @@ class MemoryRepository:
             ))
             if old is not None:
                 raise CoworkerError("memory_conflict", "A memory fact with this namespace and key already exists.", 409)
+            require_work_access(db, self.settings, owner, operation="memory.create")
             if request.expires_at is not None and aware(request.expires_at) <= utcnow():
                 raise CoworkerError("memory_expiry", "Memory expiry must be in the future.", 422)
             row = MemoryFact(
@@ -176,6 +178,7 @@ class MemoryRepository:
                 )
             if request.expires_at is not None and aware(request.expires_at) <= utcnow():
                 raise CoworkerError("memory_expiry", "Memory expiry must be in the future.", 422)
+            require_work_access(db, self.settings, owner, operation="memory.update")
             row.value = request.value
             row.language = request.language
             row.expires_at = request.expires_at
@@ -228,7 +231,7 @@ class MemoryRepository:
         run_id: str,
         proposal: AgentMemoryProposal,
         source_map: dict[str, dict],
-        *, _db=None,
+        *, _db=None, admitted_planner_call: int | None = None,
     ) -> dict:
         self._enabled()
         if not self.settings.context_retrieval_enabled:
@@ -262,6 +265,20 @@ class MemoryRepository:
             ).order_by(MemoryProposal.created_at.desc()).limit(1))
             if existing is not None:
                 return self._proposal_dto(existing)
+            if getattr(self.settings, "access_policy_enabled", False) and admitted_planner_call is not None:
+                from .planner_settlement import require_planner_settlement
+                require_planner_settlement(db, run, admitted_planner_call, purpose="planner")
+                decision = db.scalar(select(AgentDecision).where(
+                    AgentDecision.run_id == run.id, AgentDecision.owner_id == owner,
+                    AgentDecision.planner_call == admitted_planner_call,
+                ))
+                if (decision is None or not isinstance(decision.payload, dict)
+                        or decision.payload.get("memory_proposal") != proposal.model_dump(mode="json")):
+                    raise CoworkerError(
+                        "planner_result_mismatch", "The memory suggestion does not match the admitted planner result.", 409,
+                    )
+            else:
+                require_work_access(db, self.settings, owner, operation="memory.propose")
             active = db.scalar(select(func.count()).select_from(MemoryProposal).where(
                 MemoryProposal.owner_id == owner,
                 MemoryProposal.state == "proposed",
@@ -353,6 +370,7 @@ class MemoryRepository:
                     row.state = "expired"
                     row.reviewed_at = utcnow()
                 raise CoworkerError("memory_proposal_unavailable", "This memory proposal can no longer be accepted.", 409)
+            require_work_access(db, self.settings, owner, operation="memory.accept")
             self._validate_proposal_sources(db, row)
             fact = db.scalar(select(MemoryFact).where(
                 MemoryFact.owner_id == owner,

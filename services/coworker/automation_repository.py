@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from .agent_schemas import AgentRunCreate
 from .automation_schemas import AutomationCreate, AutomationPatch, WeeklyBriefingCreate
 from .errors import CoworkerError
+from .access_policy import require_work_access
 from .goal_repository import GoalRepository
 from .goal_schemas import GoalCreate
 from .models import (
@@ -52,6 +53,56 @@ class AutomationRepository:
     @staticmethod
     def _audit(db, owner: str, resource: str, action: str) -> None:
         db.add(AuditEvent(id=str(uuid4()), owner_id=owner, resource_id=resource, action=action))
+
+    def _pause_unpaid_automation(self, db, row: Automation) -> None:
+        """A confirmed downgrade requires explicit resume after a later upgrade."""
+        if row.state != "active":
+            return
+        row.state = "paused"
+        row.revision += 1
+        row.updated_at = utcnow()
+        row.schedule_error_code = "paid_access_required"
+        db.add(AutomationRevision(
+            automation_id=row.id, revision=row.revision, owner_id=row.owner_id,
+            snapshot=self._snapshot(row),
+        ))
+        self._queue_reconcile(db, row)
+        self._audit(db, row.owner_id, row.id, "automation_paused_access")
+
+    def _occurrence_access(
+        self, db, automation: Automation, previous: AutomationOccurrence | None, *,
+        revision: int, key: str, due_at: datetime, trigger_event_id: str | None = None,
+        trigger_snapshot_id: str | None = None, trigger_start_at: datetime | None = None,
+    ) -> dict | None:
+        """Keep pre-dispatch UNKNOWN recoverable in the existing occurrence ledger."""
+        try:
+            require_work_access(db, self.settings, automation.owner_id, operation="automation.occurrence")
+            return None
+        except CoworkerError as error:
+            if error.code not in {"paid_access_required", "entitlement_unavailable"}:
+                raise
+            code = error.code
+        now = utcnow()
+        if code == "paid_access_required":
+            self._pause_unpaid_automation(db, automation)
+        if previous is None:
+            previous = AutomationOccurrence(
+                id=str(uuid4()), owner_id=automation.owner_id, automation_id=automation.id,
+                automation_revision=revision, occurrence_key=key, due_at=due_at,
+                trigger_event_id=trigger_event_id, trigger_snapshot_id=trigger_snapshot_id,
+                trigger_start_at=trigger_start_at, created_at=now, updated_at=now,
+            )
+            db.add(previous)
+        previous.state = "blocked" if code == "paid_access_required" else "accepting"
+        previous.reason = code
+        if code == "entitlement_unavailable" and now - aware(due_at) > timedelta(seconds=automation.catchup_window_seconds):
+            previous.state, previous.reason = "skipped", "catchup_window"
+        previous.updated_at = now
+        db.flush()
+        return {
+            "occurrence_id": previous.id, "run_id": None, "state": previous.state,
+            "reason": previous.reason, "replayed": False,
+        }
 
     def _validate_event_trigger(self, db, owner: str, schedule: dict) -> None:
         if schedule.get("kind") != "event":
@@ -771,6 +822,7 @@ class AutomationRepository:
                 if previous.fingerprint != fingerprint:
                     raise CoworkerError("idempotency_conflict", "This request key belongs to another automation.", 409)
                 return self._dto(previous), False
+            require_work_access(db, self.settings, owner, operation="automation.create")
             active_count = db.scalar(select(func.count()).select_from(Automation).where(
                 Automation.owner_id == owner, Automation.state != "cancelled",
             ))
@@ -912,6 +964,7 @@ class AutomationRepository:
             self._check_revision(row, request.expected_revision)
             if row.state == "cancelled":
                 raise CoworkerError("automation_not_editable", "Cancelled automations cannot be edited.", 409)
+            require_work_access(db, self.settings, owner, operation="automation.update")
             # A new revision after the single due instant could replay an
             # already admitted reminder. Require a new explicit automation instead.
             self._validate_one_time_schedule(dict(row.schedule), row.run_profile, row.expires_at)
@@ -999,6 +1052,7 @@ class AutomationRepository:
             if row.state not in allowed:
                 raise CoworkerError("invalid_automation_transition", f"Automation state {row.state!r} cannot transition to {target!r}.", 409)
             if target == "active":
+                require_work_access(db, self.settings, owner, operation="automation.resume")
                 self._validate_one_time_schedule(dict(row.schedule), row.run_profile, row.expires_at)
             row.state = target; row.revision += 1; row.updated_at = utcnow(); row.schedule_error_code = None
             db.add(AutomationRevision(automation_id=row.id, revision=row.revision, owner_id=owner, snapshot=self._snapshot(row)))
@@ -1032,6 +1086,10 @@ class AutomationRepository:
                     AutomationScheduleOutbox.delivered.is_(False),
                     Automation.schedule_applied_enabled.is_(True),
                 )
+            if getattr(self.settings, "access_policy_enabled", False):
+                # Revalidate active schedules by the current receipt's expiry.
+                # A downgrade pauses their desired state even before another firing.
+                drift = or_(drift, Automation.state == "active")
             rows = db.execute(select(AutomationScheduleOutbox, Automation).join(
                 Automation, Automation.id == AutomationScheduleOutbox.automation_id,
             ).where(
@@ -1042,8 +1100,24 @@ class AutomationRepository:
             for outbox, row in rows:
                 outbox.lease_until = now + timedelta(seconds=30)
                 outbox.attempts += 1
+                unavailable = False
+                if row.state == "active":
+                    try:
+                        decision = require_work_access(db, self.settings, row.owner_id, operation="automation.schedule")
+                        if getattr(self.settings, "access_policy_enabled", False) and decision.expires_at:
+                            outbox.lease_until = min(
+                                now + timedelta(seconds=self.settings.entitlement_max_age_seconds),
+                                aware(decision.expires_at),
+                            )
+                    except CoworkerError as error:
+                        if error.code == "paid_access_required":
+                            self._pause_unpaid_automation(db, row)
+                        elif error.code == "entitlement_unavailable":
+                            unavailable = True
+                        else:
+                            raise
                 desired = self._dto(row)
-                if not self.settings.automations_enabled and desired["state"] == "active":
+                if (not self.settings.automations_enabled or unavailable) and desired["state"] == "active":
                     desired["state"] = "paused"
                 result.append(desired | {"desired_revision": outbox.desired_revision})
             return result
@@ -1054,8 +1128,12 @@ class AutomationRepository:
             outbox = db.get(AutomationScheduleOutbox, automation_id)
             if row is None or outbox is None or outbox.desired_revision != revision:
                 return
-            row.schedule_applied_revision = revision; row.schedule_applied_enabled = enabled; row.schedule_error_code = None
-            outbox.delivered = True; outbox.lease_until = None
+            row.schedule_applied_revision = revision; row.schedule_applied_enabled = enabled
+            if row.schedule_error_code != "paid_access_required" or row.state != "paused":
+                row.schedule_error_code = None
+            outbox.delivered = True
+            if not getattr(self.settings, "access_policy_enabled", False) or row.state != "active":
+                outbox.lease_until = None
 
     def reconciliation_failed(self, automation_id: str, revision: int, code: str) -> None:
         with self.sessions.begin() as db:
@@ -1214,6 +1292,7 @@ class AutomationRepository:
         """Persist retryable capacity pressure without losing the occurrence."""
         retryable = (error.code, error.status_code) in {
             ("active_agent_limit", 429), ("automation_admission_busy", 503),
+            ("entitlement_unavailable", 503),
         }
         skipped_reasons = {
             "automation_admission_stale_revision": "stale_revision",
@@ -1223,6 +1302,15 @@ class AutomationRepository:
         }
         skipped_reason = skipped_reasons.get(error.code)
         with self.sessions.begin() as db:
+            automation = None
+            if error.code == "paid_access_required":
+                automation_id = db.scalar(select(AutomationOccurrence.automation_id).where(
+                    AutomationOccurrence.id == occurrence_id,
+                ))
+                if automation_id is not None:
+                    automation = db.scalar(select(Automation).where(
+                        Automation.id == automation_id,
+                    ).with_for_update())
             occurrence = db.scalar(
                 select(AutomationOccurrence)
                 .where(AutomationOccurrence.id == occurrence_id)
@@ -1262,6 +1350,9 @@ class AutomationRepository:
                     "reason": occurrence.reason or error.code,
                     "replayed": True,
                 }
+
+            if automation is not None:
+                self._pause_unpaid_automation(db, automation)
 
             state = "accepting" if retryable else "skipped" if skipped_reason else "blocked"
             reason = skipped_reason or error.code
@@ -1404,6 +1495,13 @@ class AutomationRepository:
                 if previous.state in {"skipped", "blocked", "buffered"}:
                     return {"occurrence_id": previous.id, "run_id": None, "state": previous.state, "reason": previous.reason, "replayed": True}
 
+            denied = self._occurrence_access(
+                db, automation, previous, revision=revision, key=key,
+                due_at=aware(event.received_at) if event is not None else utcnow(),
+                trigger_event_id=event_id,
+            )
+            if denied is not None:
+                return denied
             reason = None
             if not self.settings.automations_enabled:
                 reason = "kill_switch"
@@ -1616,6 +1714,7 @@ class AutomationRepository:
                 raise CoworkerError("automation_missing", "The Meeting Coworker automation no longer exists.", 404)
             if automation.revision != revision:
                 return {"state": "suppressed", "reason": "automation_inactive", "meetings": []}
+            require_work_access(db, self.settings, automation.owner_id, operation="automation.meeting_scan")
             if automation.run_profile != "meeting":
                 raise CoworkerError("meeting_profile_mismatch", "This automation is not a Meeting Coworker profile.", 409)
             try:
@@ -1721,6 +1820,13 @@ class AutomationRepository:
                 if previous.state in {"skipped", "blocked", "buffered"}:
                     return {"occurrence_id": previous.id, "run_id": None, "state": previous.state, "reason": previous.reason, "replayed": True}
 
+            denied = self._occurrence_access(
+                db, automation, previous, revision=revision, key=key,
+                due_at=expected_start_at - timedelta(minutes=int(automation.schedule.get("preparation_minutes", 30))),
+                trigger_snapshot_id=snapshot_id, trigger_start_at=expected_start_at,
+            )
+            if denied is not None:
+                return denied
             snapshot = db.scalar(select(ConnectorSnapshot).where(
                 ConnectorSnapshot.id == snapshot_id,
                 ConnectorSnapshot.owner_id == automation.owner_id,
@@ -2018,6 +2124,11 @@ class AutomationRepository:
                     "replayed": True,
                 }
 
+            denied = self._occurrence_access(
+                db, automation, occurrence, revision=revision, key=key, due_at=scan_at,
+            )
+            if denied is not None:
+                return denied
             if self._occurrence_overlap(db, automation.id, occurrence, recovering=True):
                 return {"state": "no_action", "reason": "overlap", "run_id": None}
 
@@ -2177,7 +2288,7 @@ class AutomationRepository:
                 AutomationOccurrence.automation_id == row.id,
                 AutomationOccurrence.occurrence_key == key,
             ))
-            if previous is not None:
+            if previous is not None and previous.state != "accepting":
                 notification_id = db.scalar(select(Notification.id).where(
                     Notification.occurrence_id == previous.id
                 ))
@@ -2190,7 +2301,12 @@ class AutomationRepository:
                     "replayed": True,
                 }
 
-            occurrence = AutomationOccurrence(
+            denied = self._occurrence_access(
+                db, row, previous, revision=revision, key=key, due_at=due_at,
+            )
+            if denied is not None:
+                return denied
+            occurrence = previous or AutomationOccurrence(
                 id=str(uuid4()),
                 owner_id=row.owner_id,
                 automation_id=row.id,
@@ -2309,6 +2425,11 @@ class AutomationRepository:
                         "occurrence_id": previous.id, "run_id": None, "state": previous.state,
                         "reason": previous.reason, "replayed": True,
                     }
+            denied = self._occurrence_access(
+                db, row, previous, revision=revision, key=key, due_at=due_at,
+            )
+            if denied is not None:
+                return denied
             recovering = previous is not None
             if previous is None:
                 previous = AutomationOccurrence(

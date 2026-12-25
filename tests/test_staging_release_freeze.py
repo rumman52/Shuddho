@@ -209,7 +209,7 @@ def test_verify_freezes_exact_runtime_identity(tmp_path):
 def test_prepare_binds_build_digest_schema_model_and_queue(tmp_path):
     state = prepared(tmp_path)
     assert state["expected_build_digest"] == "b" * 64
-    assert state["expected_schema_revision"] == "0073_worker_runtime_identity"
+    assert state["expected_schema_revision"] == "0074_chat_access_and_capacity"
     assert state["expected_model_provider"] == "deepseek"
     assert state["expected_model_id"] == "deepseek-flash"
     assert state["expected_task_queue"] == "shuddho-documents-v1"

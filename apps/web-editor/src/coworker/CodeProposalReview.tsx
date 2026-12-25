@@ -1,3 +1,4 @@
+import { useWorkspaceAccess } from "./workspaceAccess";
 import { useEffect, useRef, useState } from "react";
 import {
   CoworkerClient,
@@ -13,6 +14,7 @@ export default function CodeProposalReview({
 }: {
   client: CoworkerClient; runId: string;
 }) {
+  const { canStartWork } = useWorkspaceAccess();
   const [proposals, setProposals] = useState<CodeProposalSummary[]>([]);
   const [generationEnabled, setGenerationEnabled] = useState(false);
   const generationKey = useRef<string | null>(null);
@@ -46,6 +48,7 @@ export default function CodeProposalReview({
   }, [client, runId]);
 
   async function generateDraft() {
+    if (!canStartWork) return;
     if (!generationEnabled || busy) return;
     setBusy(true);
     setError("");
@@ -91,6 +94,7 @@ export default function CodeProposalReview({
   }
 
   async function review(decision: "approve" | "reject") {
+    if (!canStartWork && decision === "approve") return;
     if (!detail || !inspected || busy) return;
     const now = Date.now();
     const deadline = Math.min(Date.parse(detail.expires_at), now + 2 * 60_000);
@@ -147,7 +151,7 @@ export default function CodeProposalReview({
       <h3>Inspect before deciding</h3>
       <p>Stored proposals are untrusted Python. Read the complete source and limits before approving. A review decision is not permission to execute: generated-code dispatch remains unavailable.</p>
     </div>
-    {generationEnabled && <div className="cw-proposal-controls"><button className="cw-secondary" type="button" disabled={busy || loading} onClick={() => void generateDraft()}>Generate Python draft for review</button><span className="cw-fineprint">Model proposal only. No execution or approval.</span></div>}
+    {generationEnabled && <div className="cw-proposal-controls"><button className="cw-secondary" type="button" disabled={!canStartWork || busy || loading} onClick={() => void generateDraft()}>Generate Python draft for review</button><span className="cw-fineprint">Model proposal only. No execution or approval.</span></div>}
     {loading && <p role="status">Loading owned proposals…</p>}
     {error && <p role="alert" className="cw-error">{error}</p>}
     {message && <p role="status" className="cw-notice">{message}</p>}
@@ -181,7 +185,7 @@ export default function CodeProposalReview({
       </label>}
       <div className="cw-proposal-controls">
         {!detail.human_review && remaining && <div>
-          <button type="button" className="cw-primary" disabled={!inspected || busy} onClick={() => void review("approve")}>Record human approval only</button>
+          <button type="button" className="cw-primary" disabled={!canStartWork || !inspected || busy} onClick={() => void review("approve")}>Record human approval only</button>
           <button type="button" className="cw-secondary" disabled={!inspected || busy} onClick={() => void review("reject")}>Reject and erase</button>
         </div>}
         <button className="cw-text-button" type="button" disabled={busy} onClick={() => void revoke()}>Revoke and erase source</button>

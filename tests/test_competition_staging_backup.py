@@ -2,15 +2,36 @@
 import unittest
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts.competition_staging_migration import validate_urls, validate_dispatch, verify_owner, GuardError
 from scripts.competition_backup_encryption import encrypt, decrypt, ArchiveError
+from scripts import competition_staging_migration as migration
+from scripts.staging_migration_alignment import migration_graph
 
 RUNTIME = ("postgresql://shuddho_staging_runtime.bsmbvjenpvcyfjzwtuax:fixture-password"
            "@aws-0-us-west-1.pooler.supabase.com:5432/postgres?sslmode=verify-full&sslrootcert=infra/supabase-root-2021.pem")
 OWNER = RUNTIME.replace("shuddho_staging_runtime.", "postgres.")
 
 class BackupTests(unittest.TestCase):
+    def test_migration_target_matches_current_checked_in_head(self):
+        _, head = migration_graph()
+        self.assertEqual(migration.TARGET, head)
+        self.assertEqual(migration.SOURCE, "0070")
+
+    def test_unreviewed_head_stops_before_archive_or_database_access(self):
+        env = {"GITHUB_REPOSITORY":"rumman52/Shuddho","GITHUB_REF":"refs/heads/main","GITHUB_SHA":"a"*40,
+               "SHUDDHO_COWORKER_ENV":"staging","COMPETITION_CONFIRM":"BACKUP_AND_MIGRATE",
+               "COMPETITION_WRITERS_QUIESCED":"true","COMPETITION_BACKUP_ARTIFACT_ID":"123",
+               "SHUDDHO_COWORKER_DATABASE_URL":RUNTIME,"PA10_STAGING_MIGRATION_DATABASE_URL":OWNER}
+        with patch("scripts.staging_migration_alignment.migration_graph", return_value=({}, "unreviewed_head")), \
+             patch("scripts.staging_preseed_baseline.attest_preseed_baseline") as archives, \
+             patch("services.coworker.database.session_factory") as database:
+            with self.assertRaisesRegex(GuardError, "not the reviewed"):
+                migration.apply(Path("unused-private-backup"), env)
+            archives.assert_not_called()
+            database.assert_not_called()
+
     def test_owner_url(self):
         validate_urls(RUNTIME, OWNER)
         for bad in (RUNTIME, OWNER.replace("5432", "6543"), OWNER.replace("verify-full","require"),

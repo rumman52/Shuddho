@@ -10,6 +10,7 @@ from uuid import uuid4
 from sqlalchemy import func, select
 
 from .action_registry import transaction_binding_manifest, transaction_operation_key, validate_approval_scope
+from .access_policy import require_work_access
 from .config import Settings
 from .errors import CoworkerError
 from .models import (
@@ -363,6 +364,7 @@ class TransactionRepository:
                     )
                 return self._dto(previous), False
 
+            require_work_access(db, self.settings, owner, operation="transaction.create")
             connection_id, provider_account_ref = self._connection_identity(
                 db,
                 owner,
@@ -564,6 +566,7 @@ class TransactionRepository:
                     409,
                 )
 
+            require_work_access(db, self.settings, owner, operation="transaction.set_terms")
             terms_sha256 = self._terms_sha256(request)
             row.revision += 1
             row.current_terms_revision = row.revision
@@ -774,6 +777,7 @@ class TransactionRepository:
                 row,
                 expected_terms_sha256=terms_sha256,
             )
+            require_work_access(db, self.settings, owner, operation="transaction.confirm_review")
             row.state = "awaiting_approval"
             row.revision += 1
             row.updated_at = utcnow()
@@ -1028,6 +1032,7 @@ class TransactionRepository:
                     )
                 return self._link_dto(existing)
 
+            require_work_access(db, self.settings, owner, operation="transaction.bind_action")
             if action.state != "awaiting_approval" or action.approved_at is not None:
                 raise CoworkerError(
                     "transaction_action_already_started",
@@ -1534,6 +1539,8 @@ class TransactionRepository:
                     f"Transaction state {row.state!r} cannot transition to {target!r}.",
                     409,
                 )
+            if target not in {"cancelled", "expired", "failed"}:
+                require_work_access(db, self.settings, owner, operation="transaction.transition")
             if target in {"awaiting_review", "awaiting_approval"}:
                 self._require_current_fresh_terms(db, row)
             row.state = target

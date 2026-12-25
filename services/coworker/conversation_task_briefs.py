@@ -18,6 +18,7 @@ from .agent_planning_model import (
 from .context_policy import filter_sensitive
 from .conversation_context import revalidate_selected_sources, require_current_selected_sources
 from .errors import CoworkerError
+from .access_policy import require_work_access
 from .memory_repository import require_current_memory_pins
 from .models import Conversation, ConversationMessage, Project, ProjectResource, Workspace
 from .provider_capacity import acquire_provider_lease, settle_provider_lease
@@ -251,6 +252,7 @@ class ConversationTaskBriefService:
             raise CoworkerError("conversation_dispatch_unavailable", "Task preview is disabled.", 409)
         with self.sessions() as db:
             self._checked(db, owner, conversation_id, message_id, expected_sequence)
+            require_work_access(db, self.settings, owner, operation="task_brief.propose")
             history, known = self._history(db, owner, conversation_id, expected_sequence)
             self._project(db, self.settings, owner, conversation_id, project_id)
             if reference_message_id is not None:
@@ -288,6 +290,7 @@ class ConversationTaskBriefService:
                     + min(TASK_BRIEF_MAX_OUTPUT_TOKENS, self.settings.agent_planner_max_output_tokens)
                     + 512)
         with self.sessions.begin() as db:
+            require_work_access(db, self.settings, owner, operation="task_brief.model_dispatch")
             acquire_provider_lease(db, self.settings, owner_id=owner, kind="planner",
                                    resource_id=lease_id, sequence=1, reserved_tokens=reserved)
         tokens = None

@@ -7,6 +7,7 @@ from sqlalchemy import select
 from .action_repository import ActionRepository
 from .action_schemas import ActionPrepare
 from .errors import CoworkerError
+from .access_policy import require_work_access
 from .models import Account, DailyUsage, utcnow
 from .negotiation_model import NegotiationProposalModel
 from .negotiation_repository import NegotiationRepository
@@ -54,6 +55,7 @@ class NegotiationProposalService:
                 select(Account.id).where(Account.id == owner).with_for_update()
             ) is None:
                 raise not_found()
+            require_work_access(db, self.settings, owner, operation="negotiation.model_dispatch")
             day = utcnow().date().isoformat()
             daily = db.get(DailyUsage, (owner, day))
             if daily is None:

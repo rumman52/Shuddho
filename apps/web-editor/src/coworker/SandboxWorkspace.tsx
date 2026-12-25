@@ -1,3 +1,4 @@
+import { useWorkspaceAccess } from "./workspaceAccess";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { WorkspaceError, type CoworkerClient, type SandboxExecution, type SandboxPurpose, type SandboxSession } from "./client";
 
@@ -29,6 +30,7 @@ print("preview ready")
 `;
 
 export default function SandboxWorkspace({ client }: { client: CoworkerClient }) {
+  const { canStartWork } = useWorkspaceAccess();
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [sessions, setSessions] = useState<SandboxSession[]>([]);
   const [selectedId, setSelectedId] = useState("");
@@ -90,6 +92,7 @@ export default function SandboxWorkspace({ client }: { client: CoworkerClient })
 
   async function createSession(event: FormEvent) {
     event.preventDefault();
+    if (!canStartWork) return;
     if (busy) return;
     setBusy("create"); setError(""); setNotice("");
     if (!createKey.current) createKey.current = crypto.randomUUID();
@@ -110,6 +113,7 @@ export default function SandboxWorkspace({ client }: { client: CoworkerClient })
 
   async function run(event: FormEvent) {
     event.preventDefault();
+    if (!canStartWork) return;
     if (!selected || busy || !source.trim()) return;
     setBusy("run"); setError(""); setNotice("");
     try {
@@ -194,7 +198,7 @@ export default function SandboxWorkspace({ client }: { client: CoworkerClient })
               <option value="code_task">Code task</option>
             </select>
           </label>
-          <button className="cw-primary" type="submit" disabled={Boolean(busy)}>
+          <button className="cw-primary" type="submit" disabled={!canStartWork || Boolean(busy)}>
             {busy === "create" ? "Preparing…" : "Prepare disposable sandbox"}<span aria-hidden="true">↗</span>
           </button>
           <p className="cw-fineprint">No network, host filesystem, connector credentials, production secrets, arbitrary packages, Docker socket, or privileged Shuddho API bridge are available to generated code.</p>
@@ -214,7 +218,7 @@ export default function SandboxWorkspace({ client }: { client: CoworkerClient })
           {selected.purpose === "interactive_artifact" && <p className="cw-fineprint">
             Write one UTF-8 file to <code>/tmp/shuddho-preview.html</code>. Only validated static HTML/CSS, fragment links, local controls, and data images are accepted. Scripts, forms, iframes and external resources are rejected.
           </p>}
-          <button className="cw-primary" type="submit" disabled={Boolean(busy) || selected.cancel_requested}>
+          <button className="cw-primary" type="submit" disabled={!canStartWork || Boolean(busy) || selected.cancel_requested}>
             {busy === "run" ? "Queuing…" : "Run in isolated worker"}<span aria-hidden="true">→</span>
           </button>
         </form>}

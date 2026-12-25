@@ -1,3 +1,4 @@
+import { useWorkspaceAccess } from "./workspaceAccess";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   CoworkerClient,
@@ -47,6 +48,7 @@ export default function FlyRepositoryPanel({
   onBindingChange,
   onImportFiles,
 }: Props) {
+  const { canStartWork } = useWorkspaceAccess();
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [binding, setBinding] = useState<GitHubRepositoryBinding | null>(null);
   const [installation, setInstallation] = useState<GitHubInstallation | null>(null);
@@ -94,7 +96,7 @@ export default function FlyRepositoryPanel({
   }, [client, enabled]);
 
   useEffect(() => {
-    if (callbackHandled.current || typeof window === "undefined") return;
+    if (!canStartWork || callbackHandled.current || typeof window === "undefined") return;
     const params = new URLSearchParams(window.location.search);
     const code = params.get("code");
     const state = params.get("state");
@@ -141,7 +143,7 @@ export default function FlyRepositoryPanel({
     }).catch(failure => {
       setError(errorMessage(failure));
     }).finally(() => setBusy(""));
-  }, [client, onProjectChange]);
+  }, [client, onProjectChange, canStartWork]);
 
   useEffect(() => {
     if (!enabled || !projectId) {
@@ -162,7 +164,7 @@ export default function FlyRepositoryPanel({
       if (!alive) return;
       setBinding(value.repository);
       onBindingChange(value.repository);
-      if (value.repository) {
+      if (value.repository && canStartWork) {
         setInstallationRecordId(value.repository.installation_record_id);
         const result = await client.githubRepositoryTree(projectId);
         if (alive) setTree(result);
@@ -171,7 +173,7 @@ export default function FlyRepositoryPanel({
       if (alive) setError(errorMessage(failure));
     });
     return () => { alive = false; };
-  }, [client, enabled, projectId, onBindingChange]);
+  }, [client, enabled, projectId, onBindingChange, canStartWork]);
 
   const eligibleRepositories = useMemo(
     () => repositories.filter(repo => repo.permissions?.pull === true),
@@ -184,6 +186,7 @@ export default function FlyRepositoryPanel({
   }, [tree, search]);
 
   async function connectGitHub() {
+    if (!canStartWork) return;
     if (!projectId || busy) return;
     setBusy("connect");
     setError("");
@@ -198,6 +201,7 @@ export default function FlyRepositoryPanel({
   }
 
   async function openRepositoryPicker() {
+    if (!canStartWork) return;
     if (!installationRecordId || busy) return;
     setBusy("repositories");
     setError("");
@@ -214,6 +218,7 @@ export default function FlyRepositoryPanel({
   }
 
   async function bindRepository() {
+    if (!canStartWork) return;
     if (!projectId || !installationRecordId || !repositoryId || busy) return;
     setBusy("bind");
     setError("");
@@ -240,6 +245,7 @@ export default function FlyRepositoryPanel({
   }
 
   async function refreshTree() {
+    if (!canStartWork) return;
     if (!projectId || busy) return;
     setBusy("refresh");
     setError("");
@@ -263,6 +269,7 @@ export default function FlyRepositoryPanel({
   }
 
   async function importSelectedFiles() {
+    if (!canStartWork) return;
     if (!projectId || !selectedPaths.length || busy) return;
     setBusy("import");
     setError("");
@@ -338,7 +345,7 @@ export default function FlyRepositoryPanel({
     {enabled === true && !projectId && <p className="rukh-fly-github-muted">Select or create a Fly project before connecting a repository.</p>}
     {enabled === true && projectId && !binding && !pickerOpen && installations.length === 0 && <>
       <p className="rukh-fly-github-muted">Connect a GitHub App installation to browse files from a repository you can access.</p>
-      <button type="button" className="rukh-fly-github-primary" onClick={() => void connectGitHub()} disabled={Boolean(busy)}>
+      <button type="button" className="rukh-fly-github-primary" onClick={() => void connectGitHub()} disabled={!canStartWork || Boolean(busy)}>
         {busy === "connect" || busy === "oauth" ? "Connecting…" : "Connect GitHub"}
       </button>
     </>}
@@ -351,7 +358,7 @@ export default function FlyRepositoryPanel({
         </select>
       </label>
       {projectId
-        ? <button type="button" className="rukh-fly-github-primary" onClick={() => void openRepositoryPicker()} disabled={Boolean(busy) || !installationRecordId}>
+        ? <button type="button" className="rukh-fly-github-primary" onClick={() => void openRepositoryPicker()} disabled={!canStartWork || Boolean(busy) || !installationRecordId}>
             {busy === "repositories" ? "Loading…" : "Choose repository"}
           </button>
         : <p className="rukh-fly-github-muted">Select or create a Fly project to browse repositories. You can revoke this GitHub authorization without selecting a project.</p>}
@@ -367,18 +374,18 @@ export default function FlyRepositoryPanel({
       </label>
       {eligibleRepositories.length === 0 && <p className="rukh-fly-github-warning">No repository in this installation currently grants this GitHub user read access.</p>}
       <div className="rukh-fly-github-actions">
-        <button type="button" className="rukh-fly-github-primary" onClick={() => void bindRepository()} disabled={Boolean(busy) || !repositoryId}>
+        <button type="button" className="rukh-fly-github-primary" onClick={() => void bindRepository()} disabled={!canStartWork || Boolean(busy) || !repositoryId}>
           {busy === "bind" ? "Connecting…" : "Connect repository"}
         </button>
         <button type="button" onClick={() => setPickerOpen(false)} disabled={Boolean(busy)}>Cancel</button>
-        <button type="button" onClick={() => void openRepositoryPicker()} disabled={Boolean(busy) || !installationRecordId}>Refresh list</button>
+        <button type="button" onClick={() => void openRepositoryPicker()} disabled={!canStartWork || Boolean(busy) || !installationRecordId}>Refresh list</button>
       </div>
     </>}
     {enabled === true && projectId && binding && !pickerOpen && <>
       <div className="rukh-fly-github-repo-name"><strong>{binding.full_name}</strong><small>{binding.default_branch} · {binding.can_write_contents ? "GitHub write permission granted; Fly patch application is not enabled" : "Read-only access"}</small></div>
       <div className="rukh-fly-github-actions">
-        <button type="button" onClick={() => void openRepositoryPicker()} disabled={Boolean(busy)}>Change repository</button>
-        <button type="button" onClick={() => void refreshTree()} disabled={Boolean(busy)}>{busy === "refresh" ? "Refreshing…" : "Refresh files"}</button>
+        <button type="button" onClick={() => void openRepositoryPicker()} disabled={!canStartWork || Boolean(busy)}>Change repository</button>
+        <button type="button" onClick={() => void refreshTree()} disabled={!canStartWork || Boolean(busy)}>{busy === "refresh" ? "Refreshing…" : "Refresh files"}</button>
         <button type="button" onClick={() => void disconnectRepository()} disabled={Boolean(busy)}>Disconnect project</button>
       </div>
       {!binding.can_read_contents && <p className="rukh-fly-github-warning">The App and GitHub user must both have repository read permission.</p>}
@@ -394,7 +401,7 @@ export default function FlyRepositoryPanel({
             </label>
           </li>)}
         </ul>
-        <button type="button" className="rukh-fly-github-primary" onClick={() => void importSelectedFiles()} disabled={Boolean(busy) || !selectedPaths.length}>
+        <button type="button" className="rukh-fly-github-primary" onClick={() => void importSelectedFiles()} disabled={!canStartWork || Boolean(busy) || !selectedPaths.length}>
           {busy === "import" ? "Importing…" : "Add " + selectedPaths.length + " file(s) to Fly"}
         </button>
         <p className="rukh-fly-github-muted">Up to {MAX_IMPORT_FILES} selected text files are added to the Fly workspace. Rukh Files creates owner-private snapshots before the Agent receives them.</p>

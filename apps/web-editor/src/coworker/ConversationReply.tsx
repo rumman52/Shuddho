@@ -12,7 +12,9 @@ export default function ConversationReply({ reply, pending, error, retry, disabl
   const generating = reply?.state === "generating";
   const hasPartialText = !grounded && generating && Boolean(reply.text.trim());
   return <section className="rukh-chat-answer" aria-label="Rukh AI reply" aria-busy={(pending || generating) && !error}>
-    <div className="rukh-answer-heading"><span className="rukh-chat-mark" aria-hidden="true">R</span><strong>Rukh AI</strong></div>
+    <div className="rukh-answer-heading"><span className="rukh-chat-mark" aria-hidden="true">R</span><strong>Rukh AI</strong>
+      {reply?.reply_mode && <small aria-label="Answer mode">{reply.reply_mode === "free" ? "Free Chat" : "Premium Chat"}</small>}
+    </div>
     {complete ? <>
       <div className="rukh-answer-text"><MarkdownMessage content={reply.text} /></div>
       {reply.context_truncated && <p className="rukh-muted">This answer used the most recent messages that fit in the conversation context.</p>}

@@ -16,6 +16,7 @@ const tests = [
   "test/rukh-responsive-css.test.mjs",
   "test/dependency-security.test.mjs",
   "src/coworker/client.test.ts",
+  "src/coworker/workspaceAccess.test.tsx",
   "src/coworker/FlyCodePanel.test.tsx",
   "src/coworker/CoworkerGate.test.tsx",
   "src/coworker/CoworkerWorkspace.test.tsx",
@@ -42,6 +43,7 @@ const tests = [
   "src/coworker/pushNavigation.test.ts",
   "src/coworker/actions.test.ts",
   "src/lib/api.test.ts",
+  "src/lib/writingAuthHeaders.test.ts",
   "src/lib/analysis.test.ts",
   "src/lib/llmStatus.test.ts",
   "src/lib/suggestionAdapter.test.ts",
@@ -59,6 +61,7 @@ await mkdir(outdir, { recursive: true });
 await copyFile(join(root, "src/App.tsx"), join(outdir, "App.tsx"));
 
 for (const testFile of tests) {
+  if (process.argv.length > 2 && !process.argv.slice(2).some(filter => testFile.includes(filter))) continue;
   const outfile = join(outdir, testFile.replace(/\W+/g, "_") + ".mjs");
   await build({
     entryPoints: [join(root, testFile)],

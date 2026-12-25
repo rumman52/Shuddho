@@ -5,6 +5,7 @@ from uuid import uuid4
 from sqlalchemy import select
 
 from .errors import CoworkerError
+from .access_policy import require_work_access
 from .models import Account, DailyUsage, utcnow
 from .provider_capacity import acquire_provider_lease, settle_provider_lease
 from .repository import not_found
@@ -38,6 +39,7 @@ class SuggestionRelevanceService:
                 select(Account.id).where(Account.id == owner).with_for_update()
             ) is None:
                 raise not_found()
+            require_work_access(db, self.settings, owner, operation="suggestion.model_dispatch")
             day = utcnow().date().isoformat()
             daily = db.get(DailyUsage, (owner, day))
             if daily is None:

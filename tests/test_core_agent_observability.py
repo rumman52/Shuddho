@@ -1095,6 +1095,37 @@ def test_day8_accepted_rerun_rejects_zero_model_usage(profile, field):
         compare_day8_development(baseline, candidate, suite)
 
 
+
+@pytest.mark.parametrize("profile,kind", [
+    ("baseline", "first"), ("candidate", "first"),
+    ("baseline", "rerun"), ("candidate", "rerun"),
+])
+def test_day8_rejects_latency_shorter_than_original_execution_interval(profile, kind):
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    arm = baseline if profile == "baseline" else candidate
+    if kind == "first":
+        row = arm["results"][0]
+        row["attempt_finished_at"] = "2026-01-01T00:00:02Z"
+    else:
+        row = _day8_synthetic_rerun(arm, cost=1)
+        row["attempt_finished_at"] = "2026-01-01T00:00:03Z"
+        arm["reruns"] = [row]
+    assert row["end_to_end_latency_ms"] == 300
+    with pytest.raises(ValueError, match="latency.*execution interval"):
+        compare_day8_development(baseline, candidate, suite)
+
+
+@pytest.mark.parametrize("finish,latency", [
+    ("2026-01-01T00:00:00.300999Z", 300),
+    ("2026-01-01T06:00:00.300+06:00", 300),
+    ("2026-01-01T00:00:00.300Z", 400),
+])
+def test_day8_latency_interval_preserves_millisecond_precision_and_outer_overhead(finish, latency):
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    candidate["results"][0].update(attempt_finished_at=finish, end_to_end_latency_ms=latency)
+    assert compare_day8_development(baseline, candidate, suite)["status"] == "FROZEN_FOR_DAY9"
+
+
 def test_day8_accepted_rerun_with_positive_model_usage_keeps_first_run_denominator():
     suite, baseline, candidate = _day8_complete_measurement_fixture()
     rerun = _day8_synthetic_rerun(candidate, cost=1)
@@ -2644,6 +2675,9 @@ def test_day8_rejects_rerun_started_before_original_finished():
     suite, baseline, candidate = _day8_complete_measurement_fixture()
     row = _day8_synthetic_rerun(candidate)
     row["attempt_started_at"] = "2026-01-01T00:00:00.100+00:00"
+    # Keep the latency claim consistent so the original overlap check,
+    # rather than the new duration check, is the reason for rejection.
+    row["attempt_finished_at"] = "2026-01-01T00:00:00.400+00:00"
     candidate["reruns"] = [row]
     with pytest.raises(ValueError, match="attempt chronology"):
         compare_day8_development(baseline, candidate, suite)

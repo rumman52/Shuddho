@@ -186,6 +186,7 @@ export async function handoffEditorCopy(
     "I am handing off this editor draft for help. Please review the attached source, ask for missing context, and suggest the next useful step. Do not perform external actions without my explicit approval.",
     attempt.messageKey,
     [saved.versionId],
+    "work",
   );
   // Navigation follows a fresh owned link check, including accepted-then-lost retries.
   await verifyDestination();
