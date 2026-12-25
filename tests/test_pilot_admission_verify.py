@@ -63,6 +63,7 @@ def ready_files(tmp_path: Path, monkeypatch):
             "sli_request_observations_sha256": "6" * 64,
             "sli_admitted_observations_sha256": "7" * 64,
             "sli_admitted_policy_sha256": "8" * 64,
+            "sli_scheduled_observations_sha256": "9" * 64,
             "pilot_capacity_artifact_sha256": "6" * 64,
             "capacity_simulated_measurements_sha256": "7" * 64,
             "capacity_live_measurements_sha256": "8" * 64,
@@ -728,6 +729,7 @@ def test_pilot_live_evidence_is_strict_bounded_and_streamed(target, variant):
     ("sli_request_observations_sha256", "invalid"),
     ("sli_admitted_observations_sha256", None),
     ("sli_admitted_policy_sha256", "invalid"),
+    ("sli_scheduled_observations_sha256", "invalid"),
     ("pilot_capacity_artifact_sha256", None),
     ("capacity_simulated_measurements_sha256", None),
     ("capacity_live_measurements_sha256", "invalid"),
@@ -810,6 +812,14 @@ def test_admission_cli_binds_live_registry_to_day10(tmp_path, monkeypatch, varia
 def test_pilot_rejects_legacy_or_invalid_reviewed_sli_digest(tmp_path, monkeypatch, value):
     rollout, decision_path, decision = ready_files(tmp_path, monkeypatch)
     decision["scorecard"]["sli_report_artifact_sha256"] = value
+    decision_path.write_text(json.dumps(decision), encoding="utf-8")
+    with pytest.raises(pilot.PilotVerificationFailure, match="scorecard"):
+        pilot.require_release_decision(rollout, decision_path, REV)
+
+
+def test_pilot_rejects_missing_original_scheduled_snapshot_digest(tmp_path, monkeypatch):
+    rollout, decision_path, decision = ready_files(tmp_path, monkeypatch)
+    decision["scorecard"].pop("sli_scheduled_observations_sha256", None)
     decision_path.write_text(json.dumps(decision), encoding="utf-8")
     with pytest.raises(pilot.PilotVerificationFailure, match="scorecard"):
         pilot.require_release_decision(rollout, decision_path, REV)

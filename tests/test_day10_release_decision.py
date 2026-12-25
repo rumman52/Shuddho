@@ -2658,6 +2658,60 @@ def test_internally_valid_reduced_suite_cannot_stand_in_for_the_canonical_suite(
     assert day10.canonical_live_suite_complete(report, kind) is False
 
 
+@pytest.mark.parametrize("arm,kind", [
+    ("baseline", "first_run"),
+    ("candidate", "first_run"),
+    ("baseline", "rerun"),
+    ("candidate", "rerun"),
+])
+def test_day10_rejects_day8_attempt_finishing_after_freeze_review(monkeypatch, arm, kind):
+    from scripts.core_agent_observability import compare_day8_development
+    from scripts.pilot_workflow_eval import load_suite
+    from test_core_agent_observability import _day8_synthetic_rerun
+
+    rollout, artifacts = evidence()
+    measurement = artifacts["day8_development"]
+    report = measurement[arm]
+    if kind == "first_run":
+        row = report["results"][0]
+    else:
+        row = _day8_synthetic_rerun(report, cost=1)
+        report["reruns"] = [row]
+    # The original attempt is perfectly valid, but finishes *after* the
+    # claimed review. Recompute the comparator digest so the failure must
+    # be caused by chronology rather than a stale hash.
+    row.update(attempt_started_at="2026-11-11T23:59:58.900Z",
+               attempt_finished_at="2026-11-11T23:59:59.200Z")
+    result = compare_day8_development(measurement["baseline"], measurement["candidate"],
+                                      load_suite(development_only=True))
+    assert result["status"] == "FROZEN_FOR_DAY9"
+    measurement["freeze_sha256"] = result["freeze"]["freeze_sha256"]
+    assert not day10.day8_measured_freeze_ok(measurement, artifacts["day9_first_run"], RELEASE, REV, HASH)
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day8_measured_profile_frozen_for_candidate" in result["blockers"]
+    assert result["pilot_activated"] is False
+
+
+def test_day10_accepts_day8_attempt_completed_at_review_in_equivalent_timezone(monkeypatch):
+    from scripts.core_agent_observability import compare_day8_development
+    from scripts.pilot_workflow_eval import load_suite
+    from test_core_agent_observability import _day8_synthetic_rerun
+
+    rollout, artifacts = evidence()
+    measurement = artifacts["day8_development"]
+    row = _day8_synthetic_rerun(measurement["candidate"], cost=1)
+    row.update(attempt_started_at="2026-11-12T05:59:58.700+06:00",
+               attempt_finished_at="2026-11-12T05:59:59+06:00")
+    measurement["candidate"]["reruns"] = [row]
+    result = compare_day8_development(measurement["baseline"], measurement["candidate"],
+                                      load_suite(development_only=True))
+    assert result["status"] == "FROZEN_FOR_DAY9"
+    measurement["freeze_sha256"] = result["freeze"]["freeze_sha256"]
+    assert day10.day8_measured_freeze_ok(measurement, artifacts["day9_first_run"], RELEASE, REV, HASH)
+    assert decision(monkeypatch, rollout, artifacts)["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+
+
 def test_day10_requires_measured_day8_profile_selection(monkeypatch):
     rollout, artifacts = evidence()
     artifacts.pop("day8_development", None)
@@ -2682,6 +2736,60 @@ def test_day10_requires_original_consistent_day8_freeze(monkeypatch, change):
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "SOURCE_ONLY"
     assert "day8_measured_profile_frozen_for_candidate" in result["blockers"]
+
+
+
+@pytest.mark.parametrize("changed", ["development", "holdout"])
+def test_day10_rejects_changed_frozen_execution_time_budget(monkeypatch, changed):
+    from scripts.core_agent_observability import compare_day8_development
+    from scripts.pilot_workflow_eval import load_suite
+
+    rollout, artifacts = evidence()
+    measurement = artifacts["day8_development"]
+    first = artifacts["day9_first_run"]
+    assert day10.day8_measured_freeze_ok(measurement, first, RELEASE, REV, HASH)
+    if changed == "development":
+        # Recompute the valid selected profile and freeze digest under a
+        # different matched ceiling. Neither arm breaks its own budget.
+        for report in (measurement["baseline"], measurement["candidate"]):
+            report["configuration"]["time_limit_seconds"] = 120
+        comparison = compare_day8_development(measurement["baseline"], measurement["candidate"],
+                                             load_suite(development_only=True))
+        assert comparison["status"] == "FROZEN_FOR_DAY9"
+        measurement["freeze_sha256"] = comparison["freeze"]["freeze_sha256"]
+    else:
+        # The original holdout and all case receipts independently agree,
+        # but the evaluated execution budget differs from the measured one.
+        first["time_limit_seconds"] = 120
+        for receipt in first["case_run_receipts"]:
+            receipt["time_limit_seconds"] = 120
+    assert day10.first_run_matches_holdout(first, artifacts["holdout"], RELEASE, REV, HASH)
+    assert not day10.day8_measured_freeze_ok(measurement, first, RELEASE, REV, HASH)
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day8_measured_profile_frozen_for_candidate" in result["blockers"]
+    assert result["pilot_activated"] is False
+
+
+
+def test_day10_accepts_remeasured_matching_nondefault_time_budget(monkeypatch):
+    from scripts.core_agent_observability import compare_day8_development
+    from scripts.pilot_workflow_eval import load_suite
+
+    rollout, artifacts = evidence()
+    measurement = artifacts["day8_development"]
+    first = artifacts["day9_first_run"]
+    for report in (measurement["baseline"], measurement["candidate"]):
+        report["configuration"]["time_limit_seconds"] = 120
+    comparison = compare_day8_development(measurement["baseline"], measurement["candidate"],
+                                         load_suite(development_only=True))
+    assert comparison["status"] == "FROZEN_FOR_DAY9"
+    measurement["freeze_sha256"] = comparison["freeze"]["freeze_sha256"]
+    first["time_limit_seconds"] = 120
+    for receipt in first["case_run_receipts"]:
+        receipt["time_limit_seconds"] = 120
+    assert day10.day8_measured_freeze_ok(measurement, first, RELEASE, REV, HASH)
+    assert decision(monkeypatch, rollout, artifacts)["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
 
 
 def test_day10_cli_records_raw_day8_artifact_digest(tmp_path, monkeypatch, capsys):
@@ -2962,6 +3070,7 @@ def _synthetic_sli(first):
         "request_observations_sha256": "6" * 64,
         "admitted_observations_sha256": "7" * 64,
         "admitted_policy_sha256": "8" * 64,
+        "scheduled_observations_sha256": "9" * 64,
     }
     report["input_sha256"] = "1" * 64
     return {"report": report, "verified_at": "2026-09-02T00:01:00Z"}
@@ -3023,21 +3132,25 @@ def test_day10_sli_keeps_short_window_target_unmeasured(monkeypatch):
     assert result["scorecard"]["sli_request_observations_sha256"] == sli["provenance"]["request_observations_sha256"]
     assert result["scorecard"]["sli_admitted_observations_sha256"] == sli["provenance"]["admitted_observations_sha256"]
     assert result["scorecard"]["sli_admitted_policy_sha256"] == sli["provenance"]["admitted_policy_sha256"]
+    assert result["scorecard"]["sli_scheduled_observations_sha256"] == sli["provenance"]["scheduled_observations_sha256"]
     assert sli["full_request_window"] is False
     assert sli["request_availability"]["pooled"]["target_met"] is None
     assert sli["admitted_run_completion"]["eligible"] == 5
     assert sli["scheduled_timeliness"]["eligible"] == 2
 
 
-@pytest.mark.parametrize("variant", ["valid", "report-tampered", "raw-tampered", "missing-receipt", "missing-ingress", "rewritten-ingress", "changed-ingress", "missing-admitted", "missing-policy", "rewritten-admitted", "rewritten-policy"])
+@pytest.mark.parametrize("variant", ["valid", "report-tampered", "raw-tampered", "missing-receipt", "missing-ingress", "rewritten-ingress", "changed-ingress", "missing-admitted", "missing-policy", "rewritten-admitted", "rewritten-policy", "missing-scheduled", "rewritten-scheduled"])
 def test_day10_cli_reads_original_sli_files(tmp_path, monkeypatch, capsys, variant):
     from test_core_agent_observability import _bound_sli_inputs
     from scripts.core_agent_observability import main as export_sli
-    paths = _bound_sli_inputs(tmp_path, monkeypatch, with_candidate=True, with_ingress=True, with_admitted=True)
+    paths = _bound_sli_inputs(tmp_path, monkeypatch, with_candidate=True, with_ingress=True, with_admitted=True, with_scheduled=True)
     assert export_sli() == 0
     capsys.readouterr()
     if variant in ("rewritten-admitted", "rewritten-policy"):
         source = paths["admitted-source" if variant == "rewritten-admitted" else "admitted-policy"]
+        source.write_text(json.dumps(json.loads(source.read_text()), indent=2))
+    elif variant == "rewritten-scheduled":
+        source = paths["scheduled-source"]
         source.write_text(json.dumps(json.loads(source.read_text()), indent=2))
     elif variant == "rewritten-ingress":
         source = paths["ingress-source"]
@@ -3061,11 +3174,12 @@ def test_day10_cli_reads_original_sli_files(tmp_path, monkeypatch, capsys, varia
     monkeypatch.setattr(day10, "decide", captured)
     args = ["--rollout", str(paths["rollout"]), "--source-revision", REV]
     for key in ("input", "report", "definition", "source-receipt", "candidate-manifest", "ingress-source",
-                "admitted-source", "admitted-policy"):
+                "admitted-source", "admitted-policy", "scheduled-source"):
         if (variant == "missing-receipt" and key == "source-receipt"
                 or variant == "missing-ingress" and key == "ingress-source"
                 or variant == "missing-admitted" and key == "admitted-source"
-                or variant == "missing-policy" and key == "admitted-policy"):
+                or variant == "missing-policy" and key == "admitted-policy"
+                or variant == "missing-scheduled" and key == "scheduled-source"):
             continue
         args.extend(["--sli-" + key, str(paths[key])])
     assert day10.main(args) == 1
@@ -3242,4 +3356,12 @@ def test_final_observed_queue_drift_is_not_qualifying(monkeypatch, role):
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "SOURCE_ONLY"
     assert "final_runtime_matches_frozen_day9_identity" in result["blockers"]
+    assert result["pilot_activated"] is False
+
+
+def test_day10_rejects_sli_without_original_scheduled_snapshot(monkeypatch):
+    rollout, artifacts = evidence()
+    artifacts["sli_evidence"]["report"]["provenance"].pop("scheduled_observations_sha256", None)
+    result = decision(monkeypatch, rollout, artifacts)
+    assert "reviewed_candidate_sli_evidence" in result["blockers"]
     assert result["pilot_activated"] is False

@@ -2347,7 +2347,7 @@ def test_day8_private_report_retains_unknown_rerun_measurements_without_raw_valu
     assert row["cost_microusd"] == rerun["cost_microusd"]
 
 
-def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None, with_candidate=False, with_ingress=False, with_admitted=False):
+def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None, with_candidate=False, with_ingress=False, with_admitted=False, with_scheduled=False):
     """Synthetic sanitized aggregates and reviewer receipts only."""
     value = _scheduled_inventory_fixture() if with_candidate else _sli_fixture()
     if change == "legacy-schedule":
@@ -2472,6 +2472,17 @@ def _bound_sli_inputs(tmp_path, monkeypatch, *, change=None, with_candidate=Fals
         receipt["request_observations_sha256"] = ingress_hash
     if with_admitted:
         receipt.update(admitted_observations_sha256=admitted_hash, admitted_policy_sha256=policy_hash)
+    if with_scheduled:
+        snapshot = {
+            "schema_version": 1,
+            **{key: receipt[key] for key in ("release_id", "revision", "rollout_manifest_sha256",
+                                            "definition_sha256", "window_start", "window_end")},
+            "inventory": value["scheduled_inventory"],
+            "coverage": {key: value["scheduled_timeliness"][key]
+                         for key in ("missing_collection_intervals", "incidents")},
+        }
+        paths["scheduled-source"] = tmp_path / "scheduled-source.json"
+        receipt["scheduled_observations_sha256"] = write("scheduled-source", snapshot)
     if with_candidate:
         receipt.update(schema_version=2, candidate_manifest_sha256=candidate_hash)
         if change == "candidate-receipt":
@@ -2693,3 +2704,49 @@ def test_day8_reports_original_and_rerun_intervals():
     for field in ("attempt_started_at", "attempt_finished_at"):
         assert measurement[field] == candidate["results"][0][field]
         assert measurement["rerun_evidence"][0][field] == row[field]
+
+@pytest.mark.parametrize("variant", ["valid", "raw-bytes", "missing-input", "coverage", "identity", "inventory"])
+def test_sli_export_binds_original_schedule_snapshot(tmp_path, monkeypatch, variant, capsys):
+    paths = _bound_sli_inputs(tmp_path, monkeypatch, with_candidate=True, with_ingress=True, with_admitted=True)
+    counts = json.loads(paths["input"].read_text())
+    receipt = json.loads(paths["source-receipt"].read_text())
+    snapshot = {
+        "schema_version": 1,
+        **{key: receipt[key] for key in ("release_id", "revision", "rollout_manifest_sha256",
+                                        "definition_sha256", "window_start", "window_end")},
+        "inventory": json.loads(json.dumps(counts["scheduled_inventory"])),
+        "coverage": {key: counts["scheduled_timeliness"][key]
+                     for key in ("missing_collection_intervals", "incidents")},
+    }
+    if variant == "coverage":
+        snapshot["coverage"]["missing_collection_intervals"] = 1
+    elif variant == "identity":
+        snapshot["release_id"] += "-foreign"
+    elif variant == "inventory":
+        snapshot["inventory"]["expected"] = snapshot["inventory"]["expected"][:1]
+    paths["scheduled-source"] = tmp_path / "scheduled-source.json"
+    raw = json.dumps(snapshot).encode()
+    paths["scheduled-source"].write_bytes(raw)
+    receipt["scheduled_observations_sha256"] = hashlib.sha256(raw).hexdigest()
+    receipt_raw = json.dumps(receipt).encode()
+    paths["source-receipt"].write_bytes(receipt_raw)
+    counts["source_evidence_sha256"] = hashlib.sha256(receipt_raw).hexdigest()
+    paths["input"].write_text(json.dumps(counts))
+    if variant == "raw-bytes":
+        paths["scheduled-source"].write_text(json.dumps(snapshot, indent=2))
+    args = ["core_agent_observability"]
+    for key, path in paths.items():
+        if variant == "missing-input" and key == "scheduled-source":
+            continue
+        args.extend(["--sli-" + key, str(path)])
+    monkeypatch.setattr("sys.argv", args)
+    if variant == "valid":
+        assert main() == 0
+        report = json.loads(paths["report"].read_text())
+        assert report["provenance"]["scheduled_observations_sha256"] == receipt["scheduled_observations_sha256"]
+        assert "inventory" not in report["provenance"]
+    else:
+        with pytest.raises(SystemExit) as err:
+            main()
+        assert err.value.code == 2
+        assert not paths["report"].exists()
