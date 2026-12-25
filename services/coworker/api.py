@@ -2949,6 +2949,11 @@ def content(artifact_id: UUID, identity: Identity, services: Services):
     body = services.storage.get(artifact["object_key"], min(artifact["byte_size"], 16 * 1024 * 1024))
     if hashlib.sha256(body).hexdigest() != artifact["sha256"]:
         raise CoworkerError("artifact_invalid", "This download could not be verified. Please retry.", 503)
+    # A successful object read cannot authorize bytes after concurrent erasure
+    # or expiry. Recheck the owner and immutable binding without a second audit.
+    current = services.repository.artifact(identity.account_id, str(artifact_id), record_access=False)
+    if current != artifact:
+        raise CoworkerError("artifact_invalid", "This download changed during verification. Please retry.", 503)
     return Response(body, media_type=artifact["content_type"], headers={
         "Content-Disposition": f'attachment; filename="{artifact["filename"]}"',
         "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",

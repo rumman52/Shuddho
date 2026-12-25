@@ -83,6 +83,8 @@ class GroqReplyModel:
         return type(self)(self.settings, self.transport)
 
     def _payload(self, messages, *, stream: bool) -> dict:
+        if getattr(self.settings, "chat_provider", None) == "disabled":
+            raise GroqReplyError()
         if (self.settings.groq_model not in GROQ_MODELS or not self.settings.groq_api_key
                 or not 0 < self.settings.free_chat_timeout_seconds <= 60
                 or not 1 <= self.settings.free_chat_max_output_tokens <= 1024):

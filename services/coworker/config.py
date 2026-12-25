@@ -504,7 +504,8 @@ class Settings:
         # Invalid optional-route configuration closes only this route. It must
         # never crash the paid API or make unrelated requests contact Groq.
         return bool(
-            self.access_policy_enabled and self.chat_tier_routing_enabled
+            self.chat_provider != "disabled"
+            and self.access_policy_enabled and self.chat_tier_routing_enabled
             and self.entitlement_configured() and self.free_chat_admission_enabled
             and self.groq_free_account_verified and self.groq_api_key.strip()
             and self.groq_model == "openai/gpt-oss-20b"

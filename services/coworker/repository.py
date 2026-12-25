@@ -1808,12 +1808,13 @@ class Repository(DocumentLifecycleRepository):
                 "created_at": iso(item.created_at),
             } for item in rows]
 
-    def artifact(self, owner, artifact_id):
+    def artifact(self, owner, artifact_id, *, record_access=True):
         with self.sessions.begin() as db:
             item = db.scalar(select(Artifact).where(Artifact.id == artifact_id, Artifact.owner_id == owner))
             if item is None or item.expires_at is not None and aware(item.expires_at) <= utcnow():
                 raise not_found()
-            self._audit(db, owner, artifact_id, "artifact_downloaded")
+            if record_access:
+                self._audit(db, owner, artifact_id, "artifact_downloaded")
             return {"filename": item.filename, "content_type": item.content_type, "object_key": item.object_key,
                     "byte_size": item.byte_size, "sha256": item.sha256, "artifact_class": item.artifact_class}
 

@@ -4109,3 +4109,75 @@ def test_completion_revalidates_pinned_source_after_worker_snapshot(
     with container.repository.sessions() as db:
         assert db.get(Task, task["id"]).state == "running"
         assert db.scalars(select(Artifact).where(Artifact.task_id == task["id"])).all() == []
+
+
+@pytest.fixture
+def retained_artifact(container):
+    from uuid import uuid4
+
+    owner = account(container)
+    task = new_task(container, owner)
+    artifact_id = str(uuid4())
+    body = "Private synthetic report. বাংলা লেখা।".encode("utf-8")
+    key = f"{owner}/artifacts/{artifact_id}/report.txt"
+    container.storage.put(key, body, "text/plain")
+    with container.repository.sessions.begin() as db:
+        db.get(Task, task["id"]).state = "completed"
+        db.add(Artifact(
+            id=artifact_id, owner_id=owner, task_id=task["id"],
+            artifact_class="task_output", filename="report.txt", content_type="text/plain",
+            object_key=key, sha256=hashlib.sha256(body).hexdigest(), byte_size=len(body),
+            expires_at=utcnow() + timedelta(hours=1),
+        ))
+    return owner, task["id"], artifact_id, body
+
+
+@pytest.mark.parametrize("invalidation", ["erased", "expired"])
+def test_artifact_content_revalidates_authorization_after_storage_read(
+    container, signed_client, retained_artifact, monkeypatch, invalidation,
+):
+    owner, task_id, artifact_id, body = retained_artifact
+    original_get = container.storage.get
+
+    def read_then_invalidate(key, limit):
+        result = original_get(key, limit)
+        if invalidation == "erased":
+            assert container.retention.erase_task(owner, task_id)["database_erased"]
+        else:
+            with container.repository.sessions.begin() as db:
+                db.get(Artifact, artifact_id).expires_at = utcnow() - timedelta(seconds=1)
+        return result
+
+    monkeypatch.setattr(container.storage, "get", read_then_invalidate)
+    client, headers = signed_client
+    response = client.get(f"/api/v1/artifacts/{artifact_id}/content", headers=headers())
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
+    assert body not in response.content
+
+
+def test_retained_artifact_content_keeps_owner_integrity_and_single_audit(
+    container, signed_client, retained_artifact, monkeypatch,
+):
+    from services.coworker.models import AuditEvent
+
+    owner, _task_id, artifact_id, body = retained_artifact
+    client, headers = signed_client
+    path = f"/api/v1/artifacts/{artifact_id}/content"
+    response = client.get(path, headers=headers())
+    assert response.status_code == 200
+    assert response.content == body
+    assert response.headers["cache-control"] == "no-store"
+    assert client.get(path, headers=headers("other")).status_code == 404
+    with container.repository.sessions() as db:
+        audits = db.scalars(select(AuditEvent).where(
+            AuditEvent.owner_id == owner, AuditEvent.resource_id == artifact_id,
+            AuditEvent.action == "artifact_downloaded",
+        )).all()
+        assert len(audits) == 1
+    monkeypatch.setattr(container.storage, "get", lambda *_args: b"Corrupted fixture bytes")
+    response = client.get(path, headers=headers())
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "artifact_invalid"
+    assert body not in response.content

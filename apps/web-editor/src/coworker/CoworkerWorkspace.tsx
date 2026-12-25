@@ -86,7 +86,7 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
   initialDraft?: string;
   onInitialDraftChange?: (draft: string) => void;
 }) {
-  const [newChatRevision, setNewChatRevision] = useState(0);
+  const [chatEntry, setChatEntry] = useState({ revision: 0, startEmpty: false });
   const [projectEntryRevision, setProjectEntryRevision] = useState(0);
   const [projectCreateMode, setProjectCreateMode] = useState(false);
   const [view, setView] = useState<CoworkerView>(() => {
@@ -211,6 +211,9 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
     }
     setRecentSearch("");
     setRecentSearchOpen(false);
+    // A new-chat request applies only to that entry. Opening saved history
+    // must load its URL even after an earlier empty chat was requested.
+    setChatEntry(current => ({ revision: current.revision + 1, startEmpty: false }));
     setView("conversations");
     setNavigationOpen(false);
   }
@@ -380,6 +383,7 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
       const isProjects = new URLSearchParams(window.location.search).get("view") === "projects";
       const nextView = path === "/fly" ? "sandbox" : getInitialCoworkerViewFromLocation(path, window.location.search);
       if (isProjects) setProjectEntryRevision(value => value + 1);
+      if (nextView === "conversations") setChatEntry(current => ({ revision: current.revision + 1, startEmpty: false }));
       setProjectCreateMode(false);
       setView(nextView);
     };
@@ -410,7 +414,7 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
         <aside ref={navigationRef} id="rukh-cw-sidebar" className={"rukh-cw-sidebar rukh-design-sidebar" + (navigationOpen ? " rukh-cw-sidebar-open is-open" : "")}
           aria-label="Coworker navigation" role={navigationOpen ? "dialog" : undefined} aria-modal={navigationOpen ? true : undefined}>
           <a href="/coworker" className="rukh-design-brand"><RukhCompanionMark /><strong>rukh<sup>AI</sup></strong></a>
-          <button type="button" className="rukh-design-new" onClick={() => { onInitialDraftChange?.(""); setNewChatRevision(value => value + 1); navigateView("conversations"); }}>+ New chat</button>
+          <button type="button" className="rukh-design-new" onClick={() => { onInitialDraftChange?.(""); setChatEntry(current => ({ revision: current.revision + 1, startEmpty: true })); navigateView("conversations"); }}>+ New chat</button>
           <WorkspaceNavigation active={view} settingsInFooter onNavigate={nextView => { if (nextView === "agent") setFocusAgentRunId(null); navigateView(nextView); }} />
           <section className="rukh-design-history" aria-label="Recent chats">
             <div className="rukh-design-history-heading"><span className="rukh-design-section-label">RECENT CHATS</span>
@@ -441,7 +445,7 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
     {view === "transactions" && workspace && <TransactionWorkspace client={client} reviewAction={action => { setFocusActionId(action.id); setView("actions"); }} />}
     {view === "negotiations" && workspace && <NegotiationWorkspace client={client} reviewAction={action => { setFocusActionId(action.id); setView("actions"); }} />}
     {view === "actions" && workspace && <PluginsWorkspace client={client} openForReview={Boolean(focusActionId || actionDraft || socialActionDraft)}>{(onConnectionsChanged, connectionFocus) => <ActionWorkspace onConnectionsChanged={onConnectionsChanged} connectionFocus={connectionFocus} client={client} account={workspace.account_id} emailDraft={actionDraft} socialDraft={socialActionDraft} focusActionId={focusActionId} onFocused={() => setFocusActionId(null)} />}</PluginsWorkspace>}
-    {view === "conversations" && <ConversationWorkspace key={`${email}:${newChatRevision}`} startEmpty={newChatRevision > 0} client={client} email={email} signOut={async () => { try { await signOut(); } catch (error) { setError(message(error)); } }} initialDraft={initialDraft} onInitialDraftChange={onInitialDraftChange} onNavigate={navigateView} openAgent={runId => { setFocusAgentRunId(runId); navigateView("agent"); }} />}
+    {view === "conversations" && <ConversationWorkspace key={`${email}:${chatEntry.revision}`} startEmpty={chatEntry.startEmpty} client={client} email={email} signOut={async () => { try { await signOut(); } catch (error) { setError(message(error)); } }} initialDraft={initialDraft} onInitialDraftChange={onInitialDraftChange} onNavigate={navigateView} openAgent={runId => { setFocusAgentRunId(runId); navigateView("agent"); }} />}
     {view === "agent" && workspace && <AgentWorkspace key={focusAgentRunId ?? "recent"} client={client} focusRunId={focusAgentRunId} documents={documents} openActions={() => setView("actions")} reviewAction={action => { setFocusActionId(action.id); setView("actions"); }} />}
     <div className="cw-layout" hidden={view !== "drafts"}><section className="cw-compose" aria-label="Create a coworker task">
       <div className="cw-card-title"><span className="cw-step-number">01</span><div><h2>Give your coworker a brief</h2><p>Bring the facts. Describe the outcome.</p></div></div>

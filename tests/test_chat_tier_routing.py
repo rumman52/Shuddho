@@ -275,6 +275,60 @@ def test_disabled_free_route_does_not_resolve_or_fall_through_to_paid(container)
     assert not calls["free"] and not calls["premium"]
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("tier", ["FREE", "PAID"])
+def test_disabled_provider_closes_free_chat_at_the_http_boundary(container, signed_client, tier, streaming):
+    service, owner, conversation, calls = configured(container, tier, settings_changes={"chat_provider": "disabled"})
+    message = append(container, owner, conversation)
+    client, headers = signed_client
+    path = f'/api/v1/conversations/{conversation["id"]}/messages/{message["id"]}/reply'
+    if streaming:
+        path += "/stream"
+
+    response = client.post(path, headers=headers(), json={"expected_sequence": 1, "reply_mode": "free"})
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "free_chat_unavailable"
+    assert not calls["free"] and not calls["premium"]
+    with service.sessions() as db:
+        assert db.get(ConversationMessage, message["id"]).assistant_reply is None
+        assert db.scalar(select(ProviderLease)) is None
+        assert db.scalar(select(ProviderQuotaWindow)) is None
+    profile = client.get("/api/v1/me", headers=headers())
+    assert profile.status_code == 200
+    assert profile.json()["access"]["allowed_reply_modes"] == []
+    assert profile.json()["access"]["default_reply_mode"] is None
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_disabled_provider_blocks_direct_free_transport(container, streaming):
+    from services.coworker.conversation_groq import GroqReplyError
+
+    service, _owner, _conversation, calls = configured(container, settings_changes={"chat_provider": "disabled"})
+    messages = [{"role": "system", "content": "Fixture policy."}, {"role": "user", "content": "Hello."}]
+
+    async def attempt():
+        if streaming:
+            return [part async for part in service.groq_model.stream(messages)]
+        return await service.groq_model.generate(messages)
+
+    with pytest.raises(GroqReplyError):
+        asyncio.run(attempt())
+    assert not calls["free"] and not calls["premium"]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_disabled_provider_preserves_completed_free_reply_without_redispatch(container, streaming):
+    service, owner, conversation, calls = configured(container)
+    message = append(container, owner, conversation)
+    first = asyncio.run(invoke(service, owner, conversation, message, "free"))
+    service.settings = replace(service.settings, chat_provider="disabled")
+    service.entitlement_resolver = lambda *_args: pytest.fail("Stored reply requested new access")
+
+    assert asyncio.run(invoke(service, owner, conversation, message, "free", streaming)) == first
+    assert len(calls["free"]) == 1 and not calls["premium"]
+
+
 def test_project_reply_replays_after_project_and_reply_flags_close(container):
     service, owner, conversation, calls = configured(container)
     service.settings = replace(service.settings, projects_enabled=True)
