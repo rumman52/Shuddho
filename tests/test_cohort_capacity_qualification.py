@@ -639,7 +639,7 @@ def test_capacity_allows_equal_percentiles_and_concurrency_equal_to_submitted():
     assert result["decision"] == "ELIGIBLE_FOR_CAPACITY_REVIEW"
 
 
-def _pilot_cli_inputs(tmp_path, monkeypatch):
+def _pilot_cli_inputs(tmp_path, monkeypatch, *, raw=False):
     import hashlib
     import json
     import sys
@@ -668,6 +668,30 @@ def _pilot_cli_inputs(tmp_path, monkeypatch):
     approved = plan()
     approved["final_stage"] = "pilot-preflight"
     write("plan", approved)
+    if raw:
+        for kind, prefix in (("simulated", "simulated"), ("live_provider", "live")):
+            original = read(prefix + "-report")
+            end = datetime.fromisoformat(original["generated_at"])
+            start = end - timedelta(seconds=600)
+            def stamp(seconds):
+                return (start + timedelta(seconds=seconds)).isoformat()
+            rows = []
+            for i in range(original["submitted"]):
+                opened = (i // 15) * 10
+                rows.append({
+                    "task_sha256": hashlib.sha256(f"{prefix}-task-{i}".encode()).hexdigest(),
+                    "account_sha256": hashlib.sha256(f"{prefix}-account-{i % original['accounts']}".encode()).hexdigest(),
+                    "offered_at": stamp(opened), "submit_finished_at": stamp(opened + 0.1),
+                    "terminal_at": stamp(opened + 5), "outcome": "completed", "max_queue_age_ms": 100,
+                    "provider_attempts": [] if kind == "simulated" else [{
+                        "attempt_sha256": hashlib.sha256(f"provider-{i}".encode()).hexdigest(),
+                        "state": "completed", "latency_ms": 1000, "charged_tokens": 100,
+                    }],
+                })
+            source = {"schema_version": 1, "release_id": original["release_id"], "kind": kind,
+                      "window_start": start.isoformat(), "window_end": end.isoformat(), "tasks": rows}
+            write(prefix + "-measurements", source)
+            write(prefix + "-report", capacity.derive_report(source))
     operator = read("operator-status")
     operator.update(decision="STAGING_HEALTHY", environment="staging")
     write("operator-status", reviewed_pilot_health(operator, candidate, sha("rollout")))
@@ -693,6 +717,10 @@ def _pilot_cli_inputs(tmp_path, monkeypatch):
             "operator_status": sha("operator-status"),
         },
     }
+    if raw:
+        binding["artifact_sha256"].update(
+            simulated_measurements=sha("simulated-measurements"), live_measurements=sha("live-measurements"),
+        )
     write("pilot-binding", binding)
     args = ["capacity"]
     for key, path in paths.items():
@@ -712,6 +740,33 @@ def test_pre_pilot_capacity_qualifies_without_completed_canary(tmp_path, monkeyp
     assert value["final_stage"] == "pilot-preflight"
     assert value["failures"] == []
     assert value["artifact_sha256"]["candidate_manifest"]
+
+
+@pytest.mark.parametrize("tamper", ["original-missing", "original-rewritten", "aggregate-mismatch"])
+def test_pilot_capacity_reconciles_sources_before_review(tmp_path, monkeypatch, tamper):
+    import hashlib
+    import json
+
+    capacity, paths, output = _pilot_cli_inputs(tmp_path, monkeypatch, raw=True)
+    source = paths["live-measurements"]
+    if tamper == "original-missing":
+        source.unlink()
+    elif tamper == "original-rewritten":
+        # Identical parsed measurements but different bytes are not the reviewed snapshot.
+        source.write_text(json.dumps(json.loads(source.read_text()), indent=2))
+    else:
+        # Even a reviewed digest for a changed source cannot stand in for the
+        # original aggregate if its measured token count now differs.
+        value = json.loads(source.read_text())
+        value["tasks"][0]["provider_attempts"][0]["charged_tokens"] += 100
+        source.write_text(json.dumps(value))
+        binding = json.loads(paths["pilot-binding"].read_text())
+        binding["artifact_sha256"]["live_measurements"] = hashlib.sha256(source.read_bytes()).hexdigest()
+        paths["pilot-binding"].write_text(json.dumps(binding))
+    with pytest.raises(SystemExit) as exc:
+        capacity.main()
+    assert exc.value.code == 1
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("mutation", [

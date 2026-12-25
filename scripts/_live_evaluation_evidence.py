@@ -6,7 +6,25 @@ or select a fixture, threshold, provider, budget or release policy.
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime, timezone
 import math
+
+
+def generation_timestamp(value: str, label: str) -> datetime:
+    """Require a representable, already-observed UTC generation instant."""
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, OverflowError):
+        raise ValueError(f"{label} must be an ISO-8601 timestamp.") from None
+    if parsed.tzinfo is None:
+        raise ValueError(f"{label} must include a timezone.")
+    try:
+        observed = parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise ValueError(f"{label} must be representable in UTC.") from None
+    if observed > datetime.now(timezone.utc):
+        raise ValueError(f"{label} is from the future.")
+    return observed
 
 
 def require(condition: bool, message: str) -> None:

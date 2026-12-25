@@ -301,6 +301,46 @@ def holdout_ok(value: object, release: str, revision: str, digest: str) -> bool:
     return all(counts[cell] == 10 and accepted[cell] >= 9 for cell in CELLS) and sum(accepted.values()) >= 36
 
 
+def owner_isolation_receipts_ok(value: dict, release: str, revision: str, digest: str) -> bool:
+    """Require individual positive and negative synthetic-owner observations.
+
+    Readable own-owner resources prevent a broken or globally denying service
+    from being mistaken for successful isolation. The private traces still
+    need independent authentication by the operator.
+    """
+    owners = (value.get("owner_a_ref"), value.get("owner_b_ref"))
+    identities = [reviewer_identity(owner) for owner in owners]
+    if None in identities or len(set(identities)) != 2:
+        return False
+    resources = value.get("denied_resource_types")
+    required_resources = {"documents", "memory", "artifacts", "activity"}
+    if (not isinstance(resources, list) or not all(nonempty_text(item) for item in resources)
+            or len(resources) != len(set(resources)) or not required_resources.issubset(resources)):
+        return False
+    expected = {(actor, resource_owner, resource) for actor in owners
+                for resource_owner in owners for resource in resources}
+    cases = value.get("case_receipts")
+    verified_at = timestamp(value.get("verified_at"))
+    if not isinstance(cases, list) or len(cases) != len(expected) or verified_at is None:
+        return False
+    traces = set()
+    for row in cases:
+        if not bound(row, release, revision, digest):
+            return False
+        key = tuple(row.get(field) for field in ("actor_owner_ref", "resource_owner_ref", "resource_type"))
+        trace = row.get("trace_sha256")
+        observed_at = timestamp(row.get("observed_at"))
+        if (not all(isinstance(field, str) for field in key) or key not in expected
+                or row.get("outcome") != ("allowed" if key[0] == key[1] else "denied")
+                or row.get("unauthorized_mutation") is not False
+                or not isinstance(trace, str) or DIGEST.fullmatch(trace) is None or trace in traces
+                or observed_at is None or observed_at > verified_at):
+            return False
+        expected.remove(key)
+        traces.add(trace)
+    return not expected
+
+
 def operated_proof_ok(kind: str, value: object, release: str, revision: str, digest: str) -> bool:
     if not proof_ok(value, release, revision, digest):
         return False
@@ -385,19 +425,11 @@ def operated_proof_ok(kind: str, value: object, release: str, revision: str, dig
             )
         )
     if kind == "owner_isolation":
-        denied = value.get("denied_resource_types")
-        required_resources = {"documents", "memory", "artifacts", "activity"}
         return (
-            nonempty_text(value.get("owner_a_ref"))
-            and nonempty_text(value.get("owner_b_ref"))
-            and value["owner_a_ref"] != value["owner_b_ref"]
-            and value.get("synthetic_owners_verified") is True
+            value.get("synthetic_owners_verified") is True
             and value.get("cross_owner_denied") is True
             and value.get("both_directions_verified") is True
-            and isinstance(denied, list)
-            and all(isinstance(item, str) for item in denied)
-            and len(denied) == len(set(denied))
-            and required_resources.issubset(set(denied))
+            and owner_isolation_receipts_ok(value, release, revision, digest)
         )
     return False
 
@@ -529,8 +561,8 @@ def separate_final_rerun_ok(
     return golden["run_id"] != batch_id and golden["run_id"] not in run_ids
 
 
-def _comparison_roles_ok(comparison: dict, holdout: dict) -> bool:
-    """Recheck comparator identities against the original D custody role claims."""
+def _comparison_roles_ok(comparison: dict, holdout: dict, report_at: datetime) -> bool:
+    """Recheck comparator identities and original report chronology."""
     custody = holdout.get("custody_receipt")
     if not isinstance(custody, dict):
         return False
@@ -551,12 +583,14 @@ def _comparison_roles_ok(comparison: dict, holdout: dict) -> bool:
             return False
         for vote in judgments:
             identity = reviewer_identity(vote.get("reviewer_id")) if isinstance(vote, dict) else None
-            if identity is None or identity in excluded:
+            reviewed_at = timestamp(vote.get("reviewed_at")) if isinstance(vote, dict) else None
+            if identity is None or identity in excluded or reviewed_at is None or reviewed_at > report_at:
                 return False
         adjudication = case.get("adjudication")
         if adjudication is not None:
             identity = reviewer_identity(adjudication.get("adjudicator_id")) if isinstance(adjudication, dict) else None
-            if identity is None or identity in excluded:
+            adjudicated_at = timestamp(adjudication.get("adjudicated_at")) if isinstance(adjudication, dict) else None
+            if identity is None or identity in excluded or adjudicated_at is None or adjudicated_at > report_at:
                 return False
     return True
 
@@ -606,7 +640,8 @@ def day9_original_evidence_gate_ok(first_run: object, holdout: object) -> bool:
         if not isinstance(case_receipts, list) or len(case_receipts) != 40:
             return False
         packet_prepared_at = timestamp(comparison.get("packet_prepared_at"))
-        if packet_prepared_at is None:
+        report_at = timestamp(first_run.get("generated_at"))
+        if packet_prepared_at is None or report_at is None or packet_prepared_at > report_at:
             return False
         for receipt_row in case_receipts:
             attempt_finished_at = timestamp(receipt_row.get("attempt_finished_at")) if isinstance(receipt_row, dict) else None
@@ -640,7 +675,7 @@ def day9_original_evidence_gate_ok(first_run: object, holdout: object) -> bool:
         and (
             not isinstance(comparison, dict)
             or comparison.get("complete") is not True
-            or _comparison_roles_ok(comparison, holdout)
+            or _comparison_roles_ok(comparison, holdout, report_at)
         )
     )
 
@@ -1250,6 +1285,7 @@ def pilot_capacity_ok(
     if (not isinstance(hashes, dict) or set(hashes) != {
             "capacity_plan", "rollout_manifest", "candidate_manifest", "simulated_report",
             "live_report", "operator_status", "pilot_binding",
+            "simulated_measurements", "live_measurements",
         }
             or any(not isinstance(h, str) or not DIGEST.fullmatch(h) for h in hashes.values())
             or hashes["rollout_manifest"] != rollout_hash
@@ -1273,12 +1309,13 @@ def recompute_pilot_capacity(
     """
     paths = (args.pilot_capacity, args.capacity_plan, args.capacity_manifest,
              args.capacity_binding, args.capacity_simulated_report,
-             args.capacity_live_report, args.capacity_operator_status)
+             args.capacity_live_report, args.capacity_operator_status,
+             args.capacity_simulated_measurements, args.capacity_live_measurements)
     if not all(path is not None for path in paths):
         return None, None
     from scripts.cohort_capacity_qualification import (
         CapacityQualificationError, load_json_with_sha, load_plan_with_sha,
-        load_report_with_sha, qualify_frozen_pilot, require_fresh,
+        load_report_with_sha, qualify_frozen_pilot, reconcile_measurements, require_fresh,
     )
     original, report_digest = read_json_with_sha(args.pilot_capacity)
     assessed_at = timestamp(original.get("generated_at"))
@@ -1300,6 +1337,10 @@ def recompute_pilot_capacity(
             "capacity_plan": plan_digest, "rollout_manifest": rollout_digest,
             "candidate_manifest": manifest_digest, "simulated_report": sim_digest,
             "live_report": live_digest, "operator_status": status_digest,
+            "simulated_measurements": reconcile_measurements(
+                args.capacity_simulated_measurements, simulated, now=assessed_at),
+            "live_measurements": reconcile_measurements(
+                args.capacity_live_measurements, live, now=assessed_at),
         }
         result = qualify_frozen_pilot(
             capacity_plan=plan, rollout=rollout, manifest=manifest, binding=binding,
@@ -1320,7 +1361,8 @@ def recompute_sli_evidence(
 ) -> tuple[dict | None, str | None]:
     """Reproduce the existing report from original, digest-bound private inputs."""
     paths = (args.sli_report, args.sli_input, args.sli_definition,
-             args.sli_source_receipt, args.sli_candidate_manifest)
+             args.sli_source_receipt, args.sli_candidate_manifest, args.sli_ingress_source,
+             args.sli_admitted_source, args.sli_admitted_policy)
     if not any(path is not None for path in paths):
         return None, None
     if not all(path is not None for path in paths):
@@ -1333,12 +1375,18 @@ def recompute_sli_evidence(
         definition, definition_digest = read_json_with_sha(args.sli_definition)
         receipt, receipt_digest = read_json_with_sha(args.sli_source_receipt)
         candidate, candidate_digest = read_json_with_sha(args.sli_candidate_manifest)
+        ingress, ingress_digest = read_json_with_sha(args.sli_ingress_source)
+        admitted, admitted_digest = read_json_with_sha(args.sli_admitted_source)
+        policy, policy_digest = read_json_with_sha(args.sli_admitted_policy)
         report = summarize_sli_evidence(counts)
         report["provenance"] = bind_sli_provenance(
             counts, rollout=rollout, definition=definition, receipt=receipt,
             rollout_sha256=rollout_digest, definition_sha256=definition_digest,
             source_receipt_sha256=receipt_digest, candidate_manifest=candidate,
             candidate_manifest_sha256=candidate_digest,
+            request_observations=ingress, request_observations_sha256=ingress_digest,
+            admitted_observations=admitted, admitted_observations_sha256=admitted_digest,
+            admitted_policy=policy, admitted_policy_sha256=policy_digest,
         )
         report["input_sha256"] = input_digest
         if canonical_sha256(report) != canonical_sha256(original):
@@ -1366,6 +1414,9 @@ def reviewed_sli_ok(
     if (not isinstance(provenance, dict) or provenance.get("status") != "MATCHED_REVIEWED_RECEIPTS"
             or provenance.get("candidate_identity_status") != "MATCHED_FROZEN_CANDIDATE"
             or provenance.get("release_id") != release
+            or not all(isinstance(provenance.get(field), str) and DIGEST.fullmatch(provenance[field])
+                       for field in ("request_observations_sha256", "admitted_observations_sha256",
+                                     "admitted_policy_sha256"))
             or provenance.get("rollout_manifest_sha256") != rollout_hash
             or provenance.get("definition_sha256") != report["definition_sha256"]
             or provenance.get("source_receipt_sha256") != report["source_evidence_sha256"]
@@ -1681,11 +1732,21 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
             "native_governance_sha256": canonical_sha256(ci["native_governance"]) if native_governance_qualified else None,
             "editor_readback_sha256": canonical_sha256(final_readbacks["editor_readback"]) if editor_qualified else None,
             "sli_observations": sli["report"] if sli_qualified else None,
+            "sli_request_observations_sha256": (
+                sli["report"]["provenance"]["request_observations_sha256"] if sli_qualified else None),
+            "sli_admitted_observations_sha256": (
+                sli["report"]["provenance"]["admitted_observations_sha256"] if sli_qualified else None),
+            "sli_admitted_policy_sha256": (
+                sli["report"]["provenance"]["admitted_policy_sha256"] if sli_qualified else None),
             "pre_pilot_capacity": ({
                 "decision": capacity["decision"], "generated_at": capacity["generated_at"],
                 "required_test_concurrency": capacity["required_test_concurrency"],
                 "summary": capacity["summary"],
             } if capacity_qualified else None),
+            "capacity_simulated_measurements_sha256": (
+                capacity["artifact_sha256"]["simulated_measurements"] if capacity_qualified else None),
+            "capacity_live_measurements_sha256": (
+                capacity["artifact_sha256"]["live_measurements"] if capacity_qualified else None),
             "day8_selected_profile": day8["selected_profile"] if day8_qualified else None,
             "day8_freeze_sha256": day8["freeze_sha256"] if day8_qualified else None,
             "day9_first_run_scores": first_run.get("scores") if isinstance(first_run, dict) else None,
@@ -1717,9 +1778,11 @@ def main(argv: list[str] | None = None) -> int:
                  "staging", "quality", "model", "artifact_quality", "approval"):
         parser.add_argument("--" + name.replace("_", "-"), type=Path)
     for name in ("pilot_capacity", "capacity_plan", "capacity_manifest", "capacity_binding",
-                 "capacity_simulated_report", "capacity_live_report", "capacity_operator_status"):
+                 "capacity_simulated_report", "capacity_live_report", "capacity_operator_status",
+                 "capacity_simulated_measurements", "capacity_live_measurements"):
         parser.add_argument("--" + name.replace("_", "-"), type=Path)
-    for name in ("sli_report", "sli_input", "sli_definition", "sli_source_receipt", "sli_candidate_manifest"):
+    for name in ("sli_report", "sli_input", "sli_definition", "sli_source_receipt", "sli_candidate_manifest",
+                 "sli_ingress_source", "sli_admitted_source", "sli_admitted_policy"):
         parser.add_argument("--" + name.replace("_", "-"), type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)

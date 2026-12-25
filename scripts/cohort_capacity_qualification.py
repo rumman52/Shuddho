@@ -818,6 +818,15 @@ def derive_report(value: dict, *, now: datetime | None = None) -> dict:
     return report
 
 
+def reconcile_measurements(path: Path, report: dict, *, now: datetime | None = None) -> str:
+    """Return the original snapshot digest only when its full reduction matches."""
+    source, digest = load_json_with_sha(path, "original capacity measurements")
+    derived = derive_report(source, now=now)
+    if canonical_sha256(derived) != canonical_sha256(report):
+        raise CapacityQualificationError("Capacity report differs from original measurements.")
+    return digest
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Qualify measured Shuddho Coworker capacity before pilot admission or after the final cohort stage."
@@ -831,10 +840,15 @@ def main() -> None:
     parser.add_argument("--pilot-manifest", type=Path)
     parser.add_argument("--simulated-report", type=Path)
     parser.add_argument("--live-report", type=Path)
+    parser.add_argument("--simulated-measurements", type=Path)
+    parser.add_argument("--live-measurements", type=Path)
     parser.add_argument("--operator-status", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     qualification_inputs = (args.plan, args.rollout, args.simulated_report, args.live_report, args.operator_status)
+    raw_inputs = (args.simulated_measurements, args.live_measurements)
+    if any(raw_inputs) and (not all(raw_inputs) or args.pilot_binding is None):
+        parser.error("original pilot measurements require both files and --pilot-binding")
     if args.measurements is not None:
         if any(qualification_inputs) or args.pilot_manifest is not None:
             parser.error("--measurements requires only --output, not qualification inputs")
@@ -875,6 +889,11 @@ def main() -> None:
             "operator_status": status_sha256,
         }
         if args.pilot_binding is not None:
+            if all(raw_inputs):
+                input_sha256.update(
+                    simulated_measurements=reconcile_measurements(args.simulated_measurements, simulated),
+                    live_measurements=reconcile_measurements(args.live_measurements, live),
+                )
             manifest, manifest_sha = load_json_with_sha(args.pilot_manifest, "pilot manifest")
             binding, binding_sha = load_json_with_sha(args.pilot_binding, "pilot binding")
             input_sha256["candidate_manifest"] = manifest_sha
