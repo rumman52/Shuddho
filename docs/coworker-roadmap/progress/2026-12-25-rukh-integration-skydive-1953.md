@@ -16,6 +16,7 @@
 | The local default pointed to port 4000 even though the root dev command starts FastAPI on 8000. The ordinary Vercel proxy points at production. | Use the Vite /backend proxy, preserve explicit gateway configuration, supply a dedicated staging Vercel config and enforce isolated preview settings. |
 | No executable input adapter connected a trusted provisioning job to the private projection. | A single bounded stdin receipt binds an existing authenticated account, source, version, sequence and timestamps through publish_entitlement. No public writer, automatic registration grant, network billing lookup or default paid plan. |
 | Six simultaneous Trash retries returned inconsistent timestamps on a PostgreSQL session at UTC+06:00. | Serialize document dates as UTC. The original PostgreSQL run had one failure and 96 passes. The rerun including lifecycle regressions passed all 126 tests. |
+| The staging guard accepted platform or revision values from a Vite environment file, while the rollout manifest read only the build process. A passing guard could therefore produce an `unknown` or different source revision. | Resolve deployment identity from the same process-only helper in both scripts. Require a process-backed preview and full revision; preserve normal Vite precedence for public browser settings. Regression tests reproduce file-only identity and conflicting file/process values. |
 
 ## Evidence and remaining work
 
@@ -28,6 +29,12 @@
 | Staging and production | Blocked. No authorized hosted test identities, entitlement publisher mapping, approved live provider budget, matching preview or hosted deployment evidence. No production change, real provider transaction, customer grant, purchase or external action was made. |
 
 Next, verify the intended hosted revisions, schema and workers before running signed-in Free, Paid, Unknown, downgrade and account isolation journeys with an approved isolated cohort. Keep all unqualified capabilities closed. Preserve local checks and retained readback. Never mark fixture results as provider, storage, billing or deployment evidence.
+
+### Resume review — 26 December 2026 (Asia/Dhaka)
+
+The continued review used a source tree verified against the existing integration head and retained the same PR. All five new staging identity regressions failed before the fix. After the fix, all 12 authentication/build-configuration tests and all 516 web-editor tests passed with no skips. The TypeScript and Vite production build passed. Independent source review found no defect in the identity patch. Current final-head CI evidence belongs in the PR description after validation.
+
+Read-only review found no additional demonstrated defect in the entitlement receipt writer, streaming recovery, or account-switch boundary. This is a source-review result, not live acceptance. Supabase, Render and Vercel connections were unavailable in this session, and opening the existing PR preview reached Vercel sign-in. No hosted deployment, schema change, plan grant or provider request was performed. Keep the PR in draft pending authorized preview access, isolated test identities, trusted plan publication, approved provider settings, private storage and worker qualification.
 
 ## Historical Sky Dive checkpoints
 

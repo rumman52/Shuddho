@@ -1,5 +1,6 @@
 import { loadEnv } from "vite";
 import { authConfigurationStatus } from "../../../packages/auth/src/public-config.mjs";
+import { buildIdentity } from "./build-identity.mjs";
 
 // Use the same mode/files as Vite so .env.production and hosting values agree.
 const env = { ...loadEnv("production", process.cwd(), ""), ...process.env };
@@ -18,8 +19,8 @@ if (invalid) {
 // trusted issuer and API origin in scripts/staging_prerequisite_preflight.py
 // and scripts/staging_day2_execution.py. Do not log environment values.
 if (process.argv.includes("--staging")) {
-  const revision = env.VERCEL_GIT_COMMIT_SHA || env.GITHUB_SHA || env.SHUDDHO_BUILD_REVISION;
-  if (env.VERCEL_ENV !== "preview" || !/^[a-f0-9]{40}$/.test(revision ?? "") ||
+  const identity = buildIdentity();
+  if (identity.environment !== "preview" || !/^[a-f0-9]{40}$/.test(identity.sourceRevision) ||
       !configured || env.VITE_SUPABASE_URL !== "https://bsmbvjenpvcyfjzwtuax.supabase.co" ||
       (env.VITE_COWORKER_ENABLED ?? "true") !== "true" || (env.VITE_USE_GATEWAY ?? "true") !== "true" ||
       (env.VITE_API_BASE_URL ?? "/backend") !== "/backend" ||
@@ -28,7 +29,7 @@ if (process.argv.includes("--staging")) {
       (env.VITE_EDITOR_APP_URL ?? "/writing") !== "/writing" ||
       (env.VITE_COMPETITION_DEMO_MODE ?? "false") !== "false" ||
       (env.VITE_ENABLE_LOCAL_FALLBACK ?? "false") !== "false") {
-    console.error("Staging requires a preview build with a full revision, staging Supabase, same-origin routes and live service settings.");
+    console.error("Staging requires a preview build with a full revision from the build process, staging Supabase, same-origin routes and live service settings.");
     process.exitCode = 1;
   }
 }

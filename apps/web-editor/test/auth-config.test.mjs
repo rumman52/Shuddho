@@ -138,3 +138,67 @@ test("staging builds require the isolated identity project and same-origin API r
     assert.match(config.buildCommand, /check-auth-config\.mjs --staging && npm run build/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
+
+for (const revisionKey of ["VERCEL_GIT_COMMIT_SHA", "GITHUB_SHA", "SHUDDHO_BUILD_REVISION"]) {
+  test(`staging rejects a ${revisionKey} supplied only by a Vite env file`, () => {
+    inBuildFixture(directory => {
+      writeFileSync(join(directory, ".env.production"), [
+        "VITE_SUPABASE_URL=https://bsmbvjenpvcyfjzwtuax.supabase.co",
+        `VITE_SUPABASE_PUBLISHABLE_KEY=${publicKey}`,
+        `${revisionKey}=${"a".repeat(40)}`,
+      ].join("\n") + "\n");
+      const env = isolatedEnvironment({ VERCEL_ENV: "preview" });
+      const guard = spawnSync(process.execPath, [authCheck, "--staging"], { cwd: directory, encoding: "utf8", env });
+      assert.equal(guard.status, 1, "a file-only revision cannot qualify a staging artifact");
+      assert.match(guard.stderr, /Staging requires/);
+      const writer = spawnSync(process.execPath, [manifestWriter], { cwd: directory, encoding: "utf8", env });
+      assert.equal(writer.status, 0);
+      const manifest = JSON.parse(readFileSync(join(directory, "dist/shuddho-rollout-manifest.json"), "utf8"));
+      assert.equal(manifest.source_revision, "unknown");
+    });
+  });
+}
+
+test("a Vite env file cannot supply the staging platform environment", () => {
+  inBuildFixture(directory => {
+    writeFileSync(join(directory, ".env.production"), [
+      "VERCEL_ENV=preview",
+      "VITE_SUPABASE_URL=https://bsmbvjenpvcyfjzwtuax.supabase.co",
+      `VITE_SUPABASE_PUBLISHABLE_KEY=${publicKey}`,
+    ].join("\n") + "\n");
+    for (const platform of [{}, { VERCEL_ENV: "production" }]) {
+      const guard = spawnSync(process.execPath, [authCheck, "--staging"], {
+        cwd: directory, encoding: "utf8", env: isolatedEnvironment({ SHUDDHO_BUILD_REVISION: "a".repeat(40), ...platform }),
+      });
+      assert.equal(guard.status, 1, "the actual build process must identify a preview deployment");
+      assert.match(guard.stderr, /Staging requires/);
+    }
+  });
+});
+
+test("staging validation and rollout manifests use the same process revision precedence", () => {
+  inBuildFixture(directory => {
+    writeFileSync(join(directory, ".env.production"), [
+      "VERCEL_ENV=production",
+      "VERCEL_GIT_COMMIT_SHA=file-only-revision",
+      "GITHUB_SHA=file-only-revision",
+      "SHUDDHO_BUILD_REVISION=file-only-revision",
+      "VITE_SUPABASE_URL=https://bsmbvjenpvcyfjzwtuax.supabase.co",
+      `VITE_SUPABASE_PUBLISHABLE_KEY=${publicKey}`,
+    ].join("\n") + "\n");
+    for (const [revisions, expected] of [
+      [{ SHUDDHO_BUILD_REVISION: "a".repeat(40) }, "a".repeat(40)],
+      [{ GITHUB_SHA: "b".repeat(40), SHUDDHO_BUILD_REVISION: "a".repeat(40) }, "b".repeat(40)],
+      [{ VERCEL_GIT_COMMIT_SHA: "c".repeat(40), GITHUB_SHA: "b".repeat(40), SHUDDHO_BUILD_REVISION: "a".repeat(40) }, "c".repeat(40)],
+    ]) {
+      const env = isolatedEnvironment({ VERCEL_ENV: "preview", ...revisions });
+      const guard = spawnSync(process.execPath, [authCheck, "--staging"], { cwd: directory, encoding: "utf8", env });
+      assert.equal(guard.status, 0, "file-only identity must not override the build process");
+      const writer = spawnSync(process.execPath, [manifestWriter], { cwd: directory, encoding: "utf8", env });
+      assert.equal(writer.status, 0);
+      const manifest = JSON.parse(readFileSync(join(directory, "dist/shuddho-rollout-manifest.json"), "utf8"));
+      assert.equal(manifest.source_revision, expected);
+      assert.equal(manifest.auth_configured, true, "public browser settings still use Vite's env files");
+    }
+  });
+});
