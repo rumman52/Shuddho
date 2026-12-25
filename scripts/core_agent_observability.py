@@ -655,6 +655,13 @@ def _day8_attempt_interval(row: dict, *, now: datetime, label: str) -> tuple[dat
         return None
     if finished < started:
         raise ValueError(f"{label}: invalid attempt chronology")
+    latency_ms = row.get("end_to_end_latency_ms")
+    # End-to-end latency cannot be shorter than the contained original
+    # execution interval. Floor to integer milliseconds (sub-ms truncation
+    # is representable), but preserve larger latency for outer overhead.
+    elapsed_ms = (finished - started) // timedelta(milliseconds=1)
+    if _day8_uint(latency_ms) and latency_ms < elapsed_ms:
+        raise ValueError(f"{label}: end-to-end latency shorter than original execution interval")
     return started, finished
 
 
