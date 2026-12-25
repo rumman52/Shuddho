@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import uuid
 from contextlib import contextmanager
+from hashlib import sha256
 
 import pytest
 
@@ -29,7 +30,11 @@ from services.coworker.migrate import (
 pytestmark = pytest.mark.coworker_integration
 
 MERGE = "0072_merge_0071_heads"
-HEAD = "0073_worker_runtime_identity"
+LEGACY_HEAD = "0073_worker_runtime_identity"
+HEAD = "0074_chat_access_and_capacity"
+CHAT_ACCESS_TABLES = {
+    "cw_account_entitlements", "cw_provider_quota_windows", "cw_provider_route_health",
+}
 IDENTITY_COLUMNS = {("cw_worker_instances", key) for key in (
     "build_digest", "schema_revision", "model_provider", "model_id", "runtime_identity_sha256",
 )}
@@ -148,7 +153,7 @@ def _readback(
 
 
 def _data_only(snapshot: dict) -> dict:
-    """Only the Alembic revision row is expected to change across DDL."""
+    """Exclude only the Alembic ledger when comparing application data."""
     return {
         name: summary for name, summary in snapshot["tables"].items()
         if name != "cw_alembic_version"
@@ -194,6 +199,7 @@ def test_dual_0071_first_parent_upgrade_merge_rollback_and_replay(first_parent):
         )
         assert baseline["revision"] == "0070"
         assert baseline["tables"]["cw_accounts"]["rows"] == 1
+        assert not CHAT_ACCESS_TABLES.intersection(baseline["tables"])
         assert not (NEW_COLUMNS & initial_columns)
         assert INDEX not in initial_indexes and FK not in initial_constraints
 
@@ -217,18 +223,21 @@ def test_dual_0071_first_parent_upgrade_merge_rollback_and_replay(first_parent):
         assert intermediate["revision"] == MERGE
         assert NEW_COLUMNS <= columns and not (IDENTITY_COLUMNS & columns)
         assert _data_only(intermediate) == _data_only(baseline)
-        command.upgrade(config, "head")
+        # Preserve the historical rollback rehearsal before installing 0074,
+        # whose durable access/accounting receipts must never be dropped.
+        command.upgrade(config, LEGACY_HEAD)
         merged, columns, indexes, constraints = _readback(url, expect_worker_identity=True)
-        assert merged["revision"] == HEAD
+        assert merged["revision"] == LEGACY_HEAD
         assert IDENTITY_COLUMNS <= columns
         assert NEW_COLUMNS <= columns
         assert INDEX in indexes and FK in constraints
         assert _data_only(merged) == _data_only(baseline)
-        check_current_revision(url)
+        with pytest.raises(DatabaseReadinessError, match="migration revision"):
+            check_current_revision(url)
         _old_reader(url, sample)
 
         # Idempotent replay must not duplicate data or change the ledger.
-        command.upgrade(config, "head")
+        command.upgrade(config, LEGACY_HEAD)
         assert _readback(url, expect_worker_identity=True)[0] == merged
 
         command.downgrade(config, "0070")
@@ -241,11 +250,35 @@ def test_dual_0071_first_parent_upgrade_merge_rollback_and_replay(first_parent):
             check_current_revision(url)
         _old_reader(url, sample)
 
-        command.upgrade(config, "head")
+        command.upgrade(config, LEGACY_HEAD)
         replayed, columns, indexes, constraints = _readback(url, expect_worker_identity=True)
         assert replayed == merged
         assert (NEW_COLUMNS | IDENTITY_COLUMNS) <= columns
         assert INDEX in indexes and FK in constraints
+        with pytest.raises(DatabaseReadinessError, match="migration revision"):
+            check_current_revision(url)
+        _old_reader(url, sample)
+
+        command.upgrade(config, "head")
+        current, columns, indexes, constraints = _readback(url, expect_worker_identity=True)
+        assert current["revision"] == HEAD
+        assert (NEW_COLUMNS | IDENTITY_COLUMNS) <= columns
+        assert INDEX in indexes and FK in constraints
+        expected_data = {
+            **_data_only(baseline),
+            **{name: {"rows": 0, "sha256": sha256(b"").hexdigest()} for name in CHAT_ACCESS_TABLES},
+        }
+        # Exact equality preserves every old row/digest and permits only these
+        # three empty tables; arbitrary extra tables or seeded grants fail.
+        assert _data_only(current) == expected_data
+        check_current_revision(url)
+        _old_reader(url, sample)
+        command.upgrade(config, "head")
+        assert _readback(url, expect_worker_identity=True)[0] == current
+
+        with pytest.raises(RuntimeError, match="Retain Chat access receipts"):
+            command.downgrade(config, "0070")
+        assert _readback(url, expect_worker_identity=True)[0] == current
         check_current_revision(url)
         _old_reader(url, sample)
 

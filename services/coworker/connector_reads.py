@@ -15,6 +15,7 @@ from .connector_read_schemas import ConnectorReadGrantCreate
 from .connector_registry import CONNECTOR_READ_AUDIENCE, connector_read_capability
 from .connector_push import decode_gmail_pubsub
 from .errors import CoworkerError
+from .access_policy import require_work_access
 from .models import (
     Account,
     AuditEvent,
@@ -178,6 +179,7 @@ class ConnectorReadRepository:
                         409,
                     )
                 return self._grant_dto(previous), False
+            require_work_access(db, self.settings, owner, operation="connector.grant")
             grant = ConnectorReadGrant(
                 id=str(uuid4()),
                 owner_id=owner,
@@ -211,6 +213,12 @@ class ConnectorReadRepository:
                 action="connector_read_grant.created",
             ))
             return self._grant_dto(grant), True
+
+    def require_work_access(self, owner: str, operation: str) -> None:
+        if not getattr(self.settings, "access_policy_enabled", False):
+            return
+        with self.sessions() as db:
+            require_work_access(db, self.settings, owner, operation=operation)
 
     def get(self, owner: str, grant_id: str, *, lock: bool = False) -> dict:
         with self.sessions() as db:
@@ -543,6 +551,7 @@ class ConnectorReadRepository:
             ).with_for_update())
             if grant is None:
                 raise not_found()
+            require_work_access(db, self.settings, owner, operation="connector.subscribe")
             generation = (db.scalar(select(func.max(ConnectorSubscription.generation)).where(
                 ConnectorSubscription.grant_id == grant_id,
             )) or 0) + 1
@@ -1132,6 +1141,7 @@ class ConnectorReadService:
         *,
         replace_subscription_id: str | None = None,
     ) -> dict:
+        await asyncio.to_thread(self.repo.require_work_access, owner, "connector.subscribe")
         grant, adapter, token = await self.credential_broker.issue_read_access(
             owner, grant_id, audience=CONNECTOR_READ_AUDIENCE,
         )
@@ -1275,7 +1285,7 @@ class ConnectorReadService:
                 return
             if error.code in {
                 "connector_read_revoked", "connector_read_expired",
-                "connection_removed", "not_found",
+                "connection_removed", "not_found", "paid_access_required",
             }:
                 await asyncio.to_thread(self.repo.finish_event, event["id"], expected_attempt=attempt, ignored=True)
                 return
@@ -1340,6 +1350,7 @@ class ConnectorReadService:
         max_items: int = 30,
         event_claim: tuple[str, int] | None = None,
     ) -> dict:
+        await asyncio.to_thread(self.repo.require_work_access, owner, "connector.sync")
         grant, adapter, token = await self.credential_broker.issue_read_access(
             owner,
             grant_id,
@@ -1362,6 +1373,7 @@ class ConnectorReadService:
         cursor = cursor_state["cursor"]
         recovered = False
         try:
+            await asyncio.to_thread(self.repo.require_work_access, owner, "connector.read_dispatch")
             result = await adapter.read_connected(
                 grant["capability"],
                 token,
@@ -1383,6 +1395,7 @@ class ConnectorReadService:
             )
             recovered = True
             cursor = cursor_state["cursor"]
+            await asyncio.to_thread(self.repo.require_work_access, owner, "connector.read_dispatch")
             result = await adapter.read_connected(
                 grant["capability"],
                 token,

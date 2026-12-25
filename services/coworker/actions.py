@@ -345,6 +345,8 @@ class ActionService:
             return
         if action["state"] != "queued":
             return
+        if not await asyncio.to_thread(self.repo.preflight_execution_access, action_id):
+            return
         self.repo.enabled()
         try:
             attachments = await self.load_attachments(action)

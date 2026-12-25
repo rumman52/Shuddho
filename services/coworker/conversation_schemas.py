@@ -1,5 +1,6 @@
 """Bounded user-authored conversation inputs; chat conveys no approval grant."""
 from uuid import UUID
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from .task_brief_schemas import TaskBrief
@@ -34,6 +35,9 @@ class MessageCreate(BaseModel):
     text: str = Field(min_length=1, max_length=12000)
     client_request_key: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
     selected_resource_ids: list[UUID] = Field(default_factory=list, max_length=5)
+    # Intent describes this saved message, not permission or historical plan.
+    # Omitted legacy requests keep their original idempotency fingerprint.
+    intent: Literal["chat", "work", "save"] | None = None
 
     @field_validator("text")
     @classmethod
@@ -96,3 +100,5 @@ class ConversationReplyCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_sequence: int = Field(ge=1, strict=True)
     project_id: UUID | None = None
+    # The server resolves entitlement; this is only the requested Chat mode.
+    reply_mode: Literal["free", "premium"] | None = None

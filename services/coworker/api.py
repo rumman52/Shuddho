@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from .auth import Principal, require_principal
+from .access_policy import access_projection, require_work_access
 from .runtime_identity import build_runtime_identity, qualify_worker_inventory, runtime_manifest_payload
 from .container import Container
 from .project_schemas import ProjectCreate, ProjectEdit, ProjectRevision, ProjectLink
@@ -100,6 +101,19 @@ async def account(request: Request, principal: Annotated[Principal, Depends(requ
 
 Identity = Annotated[Principal, Depends(account)]
 Services = Annotated[Container, Depends(get_container)]
+
+
+async def work_account(identity: Identity, services: Services):
+    if not services.settings.access_policy_enabled:
+        return identity
+    def check():
+        with services.repository.sessions() as db:
+            require_work_access(db, services.settings, identity.account_id)
+    await run_in_threadpool(check)
+    return identity
+
+
+WorkIdentity = Annotated[Principal, Depends(work_account)]
 
 
 def _reconcile_personal_suggestion_delivery(services: Container, owner: str) -> None:
@@ -379,7 +393,7 @@ def transaction_events(
 def replace_transaction_terms(
     transaction_id: UUID,
     payload: TransactionTermsReplace,
-    identity: Identity,
+    identity: WorkIdentity,
     services: Services,
     response: Response,
 ):
@@ -397,7 +411,7 @@ def replace_transaction_terms(
 def start_transaction_review(
     transaction_id: UUID,
     payload: TransactionReviewStart,
-    identity: Identity,
+    identity: WorkIdentity,
     services: Services,
     response: Response,
 ):
@@ -414,7 +428,7 @@ def start_transaction_review(
 def confirm_transaction_review(
     transaction_id: UUID,
     payload: TransactionReviewConfirm,
-    identity: Identity,
+    identity: WorkIdentity,
     services: Services,
     response: Response,
 ):
@@ -558,7 +572,7 @@ def negotiation_case_revisions(
 def patch_negotiation_case(
     case_id: UUID,
     payload: NegotiationCasePatch,
-    identity: Identity,
+    identity: WorkIdentity,
     services: Services,
     response: Response,
 ):
@@ -723,7 +737,7 @@ def list_personal_suggestions(identity: Identity, services: Services):
 
 
 @router.post("/personal-suggestions/rank")
-async def rank_personal_suggestions(identity: Identity, services: Services):
+async def rank_personal_suggestions(identity: WorkIdentity, services: Services):
     return await services.suggestion_relevance.rank(identity.account_id)
 
 
@@ -749,7 +763,7 @@ def goal_revisions(goal_id: UUID, identity: Identity, services: Services):
 
 
 @router.patch("/goals/{goal_id}")
-def patch_goal(goal_id: UUID, payload: GoalPatch, identity: Identity, services: Services, response: Response):
+def patch_goal(goal_id: UUID, payload: GoalPatch, identity: WorkIdentity, services: Services, response: Response):
     goal = services.goals.update(identity.account_id, str(goal_id), payload)
     _reconcile_personal_suggestion_delivery(services, identity.account_id)
     response.headers["ETag"] = f'"{goal["revision"]}"'
@@ -764,7 +778,7 @@ def pause_goal(goal_id: UUID, payload: GoalTransition, identity: Identity, servi
 
 
 @router.post("/goals/{goal_id}/resume")
-def resume_goal(goal_id: UUID, payload: GoalTransition, identity: Identity, services: Services):
+def resume_goal(goal_id: UUID, payload: GoalTransition, identity: WorkIdentity, services: Services):
     value = services.goals.resume(identity.account_id, str(goal_id), payload.expected_revision)
     _reconcile_personal_suggestion_delivery(services, identity.account_id)
     return value
@@ -864,7 +878,7 @@ def automation_history(automation_id: UUID, identity: Identity, services: Servic
 
 
 @router.patch("/automations/{automation_id}")
-def patch_automation(automation_id: UUID, payload: AutomationPatch, identity: Identity, services: Services, response: Response):
+def patch_automation(automation_id: UUID, payload: AutomationPatch, identity: WorkIdentity, services: Services, response: Response):
     value = services.automations.update(identity.account_id, str(automation_id), payload)
     _reconcile_personal_suggestion_delivery(services, identity.account_id)
     response.headers["ETag"] = f'"{value["revision"]}"'
@@ -879,7 +893,7 @@ def pause_automation(automation_id: UUID, payload: AutomationTransition, identit
 
 
 @router.post("/automations/{automation_id}/resume")
-def resume_automation(automation_id: UUID, payload: AutomationTransition, identity: Identity, services: Services):
+def resume_automation(automation_id: UUID, payload: AutomationTransition, identity: WorkIdentity, services: Services):
     value = services.automations.resume(identity.account_id, str(automation_id), payload.expected_revision)
     _reconcile_personal_suggestion_delivery(services, identity.account_id)
     return value
@@ -1018,12 +1032,12 @@ def reject_memory_proposal(proposal_id: UUID, identity: Identity, services: Serv
 
 
 @router.post("/memory", status_code=201)
-def create_memory(payload: MemoryFactCreate, identity: Identity, services: Services):
+def create_memory(payload: MemoryFactCreate, identity: WorkIdentity, services: Services):
     return services.memory.create(identity.account_id, payload)
 
 
 @router.put("/memory/{fact_id}")
-def update_memory(fact_id: UUID, payload: MemoryFactUpdate, identity: Identity, services: Services):
+def update_memory(fact_id: UUID, payload: MemoryFactUpdate, identity: WorkIdentity, services: Services):
     return services.memory.update(identity.account_id, str(fact_id), payload)
 
 
@@ -1053,7 +1067,7 @@ def get_project(project_id: UUID, identity: Identity, services: Services):
 
 
 @router.patch("/projects/{project_id}")
-def edit_project(project_id: UUID, payload: ProjectEdit, identity: Identity, services: Services):
+def edit_project(project_id: UUID, payload: ProjectEdit, identity: WorkIdentity, services: Services):
     return services.projects.edit(identity.account_id, str(project_id), payload)
 
 
@@ -1104,7 +1118,7 @@ async def get_fly_workspace(project_id: UUID, identity: Identity, services: Serv
 async def sync_fly_workspace(
     project_id: UUID,
     payload: FlyWorkspaceSync,
-    identity: Identity,
+    identity: WorkIdentity,
     services: Services,
     response: Response,
 ):
@@ -1255,7 +1269,7 @@ def github_status(identity: Identity, services: Services):
 
 
 @router.post("/projects/{project_id}/github/connect/start")
-async def start_github_connection(project_id: UUID, identity: Identity, services: Services, response: Response):
+async def start_github_connection(project_id: UUID, identity: WorkIdentity, services: Services, response: Response):
     response.headers["Cache-Control"] = "no-store"
     return await run_in_threadpool(
         services.github.start_connection,
@@ -1265,7 +1279,7 @@ async def start_github_connection(project_id: UUID, identity: Identity, services
 
 
 @router.post("/github/connect/finish")
-async def finish_github_oauth(payload: GitHubOAuthFinish, identity: Identity, services: Services, response: Response):
+async def finish_github_oauth(payload: GitHubOAuthFinish, identity: WorkIdentity, services: Services, response: Response):
     response.headers["Cache-Control"] = "no-store"
     return await run_in_threadpool(
         services.github.finish_oauth,
@@ -1276,7 +1290,7 @@ async def finish_github_oauth(payload: GitHubOAuthFinish, identity: Identity, se
 
 
 @router.post("/github/connect/complete")
-async def complete_github_install(payload: GitHubInstallComplete, identity: Identity, services: Services, response: Response):
+async def complete_github_install(payload: GitHubInstallComplete, identity: WorkIdentity, services: Services, response: Response):
     response.headers["Cache-Control"] = "no-store"
     return await run_in_threadpool(
         services.github.complete_install,
@@ -1299,7 +1313,7 @@ def list_github_installations(identity: Identity, services: Services, response: 
 
 
 @router.get("/github/installations/{installation_record_id}/repositories")
-async def list_github_repositories(installation_record_id: UUID, identity: Identity, services: Services, response: Response):
+async def list_github_repositories(installation_record_id: UUID, identity: WorkIdentity, services: Services, response: Response):
     response.headers["Cache-Control"] = "no-store"
     return await run_in_threadpool(
         services.github.list_repositories,
@@ -1318,7 +1332,7 @@ def get_github_repository(project_id: UUID, identity: Identity, services: Servic
 async def bind_github_repository(
     project_id: UUID,
     payload: GitHubRepositoryBind,
-    identity: Identity,
+    identity: WorkIdentity,
     services: Services,
     response: Response,
 ):
@@ -1340,7 +1354,7 @@ def disconnect_github_repository(project_id: UUID, identity: Identity, services:
 
 
 @router.get("/projects/{project_id}/github/repository/tree")
-async def get_github_repository_tree(project_id: UUID, identity: Identity, services: Services, response: Response):
+async def get_github_repository_tree(project_id: UUID, identity: WorkIdentity, services: Services, response: Response):
     response.headers["Cache-Control"] = "no-store"
     return await run_in_threadpool(
         services.github.repository_tree,
@@ -1354,7 +1368,7 @@ async def get_github_repository_file(
     project_id: UUID,
     path: Annotated[str, Query(min_length=1, max_length=512)],
     commit_sha: Annotated[str, Query(min_length=40, max_length=40, pattern="^[0-9a-f]{40}$")],
-    identity: Identity,
+    identity: WorkIdentity,
     services: Services,
     response: Response,
 ):
@@ -1374,6 +1388,7 @@ def runtime_manifest(
     principal: Annotated[Principal, Depends(require_principal)],
     services: Services,
     editor_route_support: bool = False,
+    chat_access_policy: bool = False,
 ):
     settings = services.settings
     if (
@@ -1387,6 +1402,13 @@ def runtime_manifest(
         )
     response.headers["Cache-Control"] = "no-store"
     reviewed_skills = services.repository.reviewed_skill_runtime_manifest()
+    if chat_access_policy:
+        from .access_qualification import chat_access_manifest
+        try:
+            evidence = chat_access_manifest(settings, services.repository)
+        except ValueError:
+            raise CoworkerError("chat_policy_identity_unavailable", "Chat policy identity is unavailable.", 503) from None
+        return {**runtime_manifest_payload(settings, reviewed_skills), "chat_access_policy": evidence}
     if not editor_route_support:
         return runtime_manifest_payload(settings, reviewed_skills)
     # Opt-in API route availability is distinct from configured authority.
@@ -1495,7 +1517,7 @@ def list_browser_commands(session_id: UUID, identity: Identity, services: Servic
 def prepare_browser_navigation(
     session_id: UUID,
     payload: BrowserNavigateCreate,
-    identity: Identity,
+    identity: WorkIdentity,
     services: Services,
 ):
     return services.browser.prepare_navigation(
@@ -1509,7 +1531,7 @@ def prepare_browser_navigation(
 def prepare_browser_form(
     session_id: UUID,
     payload: BrowserFormPrepareCreate,
-    identity: Identity,
+    identity: WorkIdentity,
     services: Services,
 ):
     return services.browser.prepare_form(
@@ -1536,7 +1558,7 @@ def request_browser_takeover(
 @router.post("/browser-sessions/{session_id}/takeover-frame", status_code=202)
 def prepare_browser_takeover_frame(
     session_id: UUID,
-    identity: Identity,
+    identity: WorkIdentity,
     services: Services,
 ):
     return services.browser.prepare_takeover_frame(
@@ -1571,7 +1593,7 @@ def get_browser_takeover_frame(
 def prepare_browser_takeover_interaction(
     session_id: UUID,
     payload: BrowserTakeoverInteractionCreate,
-    identity: Identity,
+    identity: WorkIdentity,
     services: Services,
 ):
     return services.browser.prepare_takeover_interaction(
@@ -1585,7 +1607,7 @@ def prepare_browser_takeover_interaction(
 def prepare_browser_takeover_input(
     session_id: UUID,
     payload: BrowserTakeoverInputCreate,
-    identity: Identity,
+    identity: WorkIdentity,
     services: Services,
 ):
     return services.browser.prepare_takeover_input(
@@ -1596,7 +1618,7 @@ def prepare_browser_takeover_input(
 
 
 @router.post("/browser-sessions/{session_id}/resume")
-def resume_browser_session(session_id: UUID, identity: Identity, services: Services):
+def resume_browser_session(session_id: UUID, identity: WorkIdentity, services: Services):
     return services.browser.resume(identity.account_id, str(session_id))
 
 
@@ -1645,7 +1667,7 @@ def list_sandbox_executions(session_id: UUID, identity: Identity, services: Serv
 def prepare_sandbox_execution(
     session_id: UUID,
     payload: SandboxExecutionCreate,
-    identity: Identity,
+    identity: WorkIdentity,
     services: Services,
 ):
     return services.sandbox.prepare_execution(
@@ -1972,6 +1994,7 @@ async def reply_to_conversation_message(conversation_id: UUID, message_id: UUID,
     return await services.conversation_replies.reply(
         identity.account_id, str(conversation_id), str(message_id), payload.expected_sequence,
         str(payload.project_id) if payload.project_id else None,
+        reply_mode=payload.reply_mode,
     )
 
 
@@ -1983,6 +2006,7 @@ async def stream_reply_to_conversation_message(
     claim_result, queue = await services.conversation_replies.prepare_stream(
         identity.account_id, str(conversation_id), str(message_id), payload.expected_sequence,
         str(payload.project_id) if payload.project_id else None,
+        reply_mode=payload.reply_mode,
     )
 
     async def generate():
@@ -2005,7 +2029,7 @@ async def stream_reply_to_conversation_message(
 @router.post("/conversations/{conversation_id}/messages/{message_id}/task-brief/propose")
 async def propose_conversation_task_brief(
     conversation_id: UUID, message_id: UUID, payload: TaskBriefProposeRequest,
-    identity: Identity, services: Services, response: Response,
+    identity: WorkIdentity, services: Services, response: Response,
 ):
     response.headers["Cache-Control"] = "no-store"
     return await services.conversation_task_briefs.propose(
@@ -2019,7 +2043,7 @@ async def propose_conversation_task_brief(
 @router.post("/conversations/{conversation_id}/messages/{message_id}/task-brief/preview")
 def preview_conversation_task_brief(
     conversation_id: UUID, message_id: UUID, payload: TaskBriefPreviewRequest,
-    identity: Identity, services: Services, response: Response,
+    identity: WorkIdentity, services: Services, response: Response,
 ):
     response.headers["Cache-Control"] = "no-store"
     return services.conversation_task_briefs.validate(
@@ -2052,7 +2076,7 @@ def dispatch_conversation_message(
 @router.post("/conversations/{conversation_id}/messages/{message_id}/steer")
 def steer_conversation_agent(
     conversation_id: UUID, message_id: UUID, payload: ConversationSteerRequest,
-    identity: Identity, services: Services, response: Response,
+    identity: WorkIdentity, services: Services, response: Response,
 ):
     value = services.conversation_dispatch.steer(
         identity.account_id, str(conversation_id), str(message_id),
@@ -2091,7 +2115,7 @@ def conversation_activity(
 
 
 @router.post("/agent-route")
-def qualify_agent_route(payload: AgentRunCreate, identity: Identity, services: Services):
+def qualify_agent_route(payload: AgentRunCreate, identity: WorkIdentity, services: Services):
     # This endpoint is intentionally side-effect free. It exists so clients can
     # decide between direct chat, bounded Agent work, Actions, Automations and
     # Transactions without first creating a durable Agent run.
@@ -2346,7 +2370,7 @@ def promote_action_proposal(
     run_id: UUID,
     proposal_id: UUID,
     payload: ActionProposalPromotion,
-    identity: Identity,
+    identity: WorkIdentity,
     services: Services,
 ):
     return services.actions.repo.promote_proposal(
@@ -2414,7 +2438,7 @@ async def revoke_connector_read_grant(
 @router.post("/connector-read-grants/{grant_id}/subscribe")
 async def subscribe_connector_read_grant(
     grant_id: UUID,
-    identity: Identity,
+    identity: WorkIdentity,
     services: Services,
 ):
     current = await run_in_threadpool(
@@ -2449,7 +2473,7 @@ async def connector_read_subscription(
 async def sync_connector_read_grant(
     grant_id: UUID,
     payload: ConnectorReadSyncRequest,
-    identity: Identity,
+    identity: WorkIdentity,
     services: Services,
 ):
     return await services.connector_reads.sync(
@@ -2568,12 +2592,12 @@ def action_recipients(identity: Identity, services: Services):
 
 
 @router.post("/action-recipients", status_code=201)
-def create_action_recipient(payload: RecipientUpsert, identity: Identity, services: Services):
+def create_action_recipient(payload: RecipientUpsert, identity: WorkIdentity, services: Services):
     return services.recipients.create(identity.account_id, payload)
 
 
 @router.put("/action-recipients/{recipient_id}")
-def update_action_recipient(recipient_id: UUID, payload: RecipientUpsert, identity: Identity, services: Services):
+def update_action_recipient(recipient_id: UUID, payload: RecipientUpsert, identity: WorkIdentity, services: Services):
     return services.recipients.update(identity.account_id, str(recipient_id), payload)
 
 
@@ -2583,32 +2607,32 @@ def delete_action_recipient(recipient_id: UUID, identity: Identity, services: Se
 
 
 @router.post("/connections/google/start")
-async def connect_google(payload: OAuthStart, identity: Identity, services: Services):
+async def connect_google(payload: OAuthStart, identity: WorkIdentity, services: Services):
     return await services.actions.connect(identity.account_id, payload, "google")
 
 
 @router.post("/connections/google/finish")
-async def finish_google(payload: OAuthFinish, identity: Identity, services: Services):
+async def finish_google(payload: OAuthFinish, identity: WorkIdentity, services: Services):
     return await services.actions.finish_connect(identity.account_id, payload, "google")
 
 
 @router.post("/connections/microsoft/start")
-async def connect_microsoft(payload: OAuthStart, identity: Identity, services: Services):
+async def connect_microsoft(payload: OAuthStart, identity: WorkIdentity, services: Services):
     return await services.actions.connect(identity.account_id, payload, "microsoft")
 
 
 @router.post("/connections/microsoft/finish")
-async def finish_microsoft(payload: OAuthFinish, identity: Identity, services: Services):
+async def finish_microsoft(payload: OAuthFinish, identity: WorkIdentity, services: Services):
     return await services.actions.finish_connect(identity.account_id, payload, "microsoft")
 
 
 @router.post("/connections/linkedin/start")
-async def connect_linkedin(payload: OAuthStart, identity: Identity, services: Services):
+async def connect_linkedin(payload: OAuthStart, identity: WorkIdentity, services: Services):
     return await services.actions.connect(identity.account_id, payload, "linkedin")
 
 
 @router.post("/connections/linkedin/finish")
-async def finish_linkedin(payload: OAuthFinish, identity: Identity, services: Services):
+async def finish_linkedin(payload: OAuthFinish, identity: WorkIdentity, services: Services):
     return await services.actions.finish_connect(identity.account_id, payload, "linkedin")
 
 
@@ -2658,8 +2682,11 @@ def list_artifacts(identity: Identity, services: Services):
 
 
 @router.get("/me")
-def me(identity: Identity, services: Services):
-    return services.repository.ensure_account(identity)
+def me(identity: Identity, services: Services, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    profile = services.repository.ensure_account(identity)
+    with services.repository.sessions() as db:
+        return {**profile, "access": access_projection(db, services.settings, identity.account_id)}
 
 
 @router.put("/preferences")
@@ -2699,6 +2726,8 @@ def delete_document(document_id: UUID, identity: Identity, services: Services):
 @router.put("/documents/{document_id}/content")
 async def upload_content(document_id: UUID, request: Request, identity: Identity, services: Services):
     item = await run_in_threadpool(services.repository.get_upload, identity.account_id, str(document_id))
+    if item["state"] != "uploaded":
+        await work_account(identity, services)
     body = bytearray()
     try:
         async with asyncio.timeout(30):
@@ -2717,6 +2746,7 @@ async def upload_content(document_id: UUID, request: Request, identity: Identity
         return {key: value for key, value in current.items() if key != "object_key"}
     if item["kind"] == "pdf" and not body.startswith(b"%PDF-") or item["kind"] in {"docx", "pptx", "xlsx"} and not body.startswith(b"PK\x03\x04"):
         raise CoworkerError("file_type_mismatch", "The file content does not match its extension.", 415)
+    await work_account(identity, services)
     await run_in_threadpool(services.storage.put, item["object_key"], bytes(body), "application/octet-stream")
     return await run_in_threadpool(services.repository.finish_upload, identity.account_id, str(document_id))
 

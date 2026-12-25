@@ -74,6 +74,13 @@ export function mergeLlmJobIntoAnalysis(
 
 export function llmReviewStatusMessage(job: Partial<LlmReviewJobResponse>): string {
   const status = normalizeLlmStatus(job.llm_status ?? job.status);
+  if (status === "skipped") {
+    const reason = job.llm?.skip_reason;
+    if (reason === "sign_in_required") return "Sign in with a paid account to use AI review. Local suggestions remain available.";
+    if (reason === "paid_access_required") return "AI review requires paid access. Local suggestions remain available.";
+    if (reason === "entitlement_unavailable" || reason === "auth_unavailable") return "AI review access could not be verified. Local suggestions remain available.";
+    return "AI review was skipped. Local suggestions remain available.";
+  }
   if (status === "completed") return "AI review complete.";
   if (status === "completed_empty") return "AI reviewed the text and found no additional high-confidence issues.";
   if (status === "completed_rejected") return "AI reviewed the text, but its suggestions did not pass validation. Local suggestions are still shown.";

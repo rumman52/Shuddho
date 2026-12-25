@@ -727,15 +727,17 @@ export default function App({ initialText, onTextChange, documentTitle }: { init
         ? normalizedResponse.runtime_warnings.filter(Boolean)
         : [];
       const llmStatusMessage = friendlyLlmWarning(normalizedResponse as never);
+      const llmAccessSkipped = ["sign_in_required", "paid_access_required", "entitlement_unavailable", "auth_unavailable"]
+        .includes(String((normalizedResponse.llm as Record<string, unknown> | undefined)?.skip_reason ?? ""));
       setStatus(
-        responseSuggestions.length === 0
+        llmAccessSkipped && llmStatusMessage ? llmStatusMessage : responseSuggestions.length === 0
           ? "Analysis complete — no issues found by the available checks."
           : includeLLM
             ? (llmStatusMessage ?? "AI review complete.")
             : `${responseSuggestions.length} local suggestions ready`,
       );
       setAnalysisState(responseSuggestions.length ? "success" : "empty");
-      if (!responseSuggestions.length && responseWarnings.length) {
+      if (!responseSuggestions.length && responseWarnings.length && !llmAccessSkipped) {
         setStatus(`Analysis complete — no issues found. Backend warnings: ${responseWarnings.join(", ")}`);
       }
       setTone(null);
@@ -2034,6 +2036,7 @@ function getReviewStatusCopy(args: {
   if (args.competitionDemoActive) {
     return args.suggestions > 0 ? `${args.suggestions} local demo suggestions ready.` : "Offline demo ready. Load & Run Local Review to show prepared demo annotations.";
   }
+  if (/AI review requires paid access|Sign in with a paid account|AI review access could not be verified/.test(args.status)) return args.status;
   if (args.reviewUnavailable) {
     return "Contextual AI review is not connected. Retry the backend or continue only when limited local checks are available.";
   }
@@ -2242,6 +2245,9 @@ export function describeAnalyzeTextError(
   includeLLM: boolean,
 ): string {
   const lower = message.toLowerCase();
+  if (lower.includes("paid_access_required")) return "AI review requires paid access. Local suggestions remain available.";
+  if (lower.includes("sign_in_required")) return "Sign in with a paid account to use AI review. Local suggestions remain available.";
+  if (lower.includes("entitlement_unavailable") || lower.includes("auth_unavailable")) return "AI review access could not be verified. Local suggestions remain available.";
   if (lower.includes("timed out") || lower.includes("timeout")) {
     return includeLLM
       ? "AI review timed out. Showing local suggestions."

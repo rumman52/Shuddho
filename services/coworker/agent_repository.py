@@ -28,6 +28,7 @@ from .repository import aware, iso, not_found
 from .reviewed_skill_registry import WORKER_HEARTBEAT_TTL_SECONDS
 from .worker_claims import add_worker_claim, lock_running_worker
 from .provider_capacity import acquire_provider_lease, release_provider_lease, settle_provider_lease
+from .access_policy import require_work_access
 
 ACTIVE_RUN_STATES = {"queued", "planning", "running", "awaiting_approval"}
 AGENT_TERMINAL_STATES = {"completed", "failed", "cancelled", "needs_input", "blocked"}
@@ -213,6 +214,7 @@ class AgentRepository:
 
     def prepare_code_proposal(
         self, owner: str, run_id: str, proposal: CodeProposalEnvelope, request_key: str,
+        *, admitted_planner_call: int | None = None,
     ) -> tuple[dict, bool]:
         """Persist an exact review snapshot only; no approval or sandbox claim."""
         if proposal.owner_id != owner or str(proposal.run_id) != run_id:
@@ -255,6 +257,13 @@ class AgentRepository:
                         "code_proposal_changed", "Stored proposal identity is invalid.", 409,
                     )
                 return self._code_proposal_dto(previous), False
+            if getattr(self.settings, "access_policy_enabled", False) and admitted_planner_call is not None:
+                from .planner_settlement import require_planner_settlement
+                require_planner_settlement(
+                    db, run, admitted_planner_call, purpose="code_proposal", result_key=request_key,
+                )
+            else:
+                require_work_access(db, self.settings, owner, operation="agent.code_proposal")
             # Cap retained private code snapshots per bounded run. The run
             # row is locked above, so concurrent submissions cannot evade it.
             count = db.scalar(select(func.count()).select_from(AgentCodeProposal).where(
@@ -323,6 +332,7 @@ class AgentRepository:
                     )
                 self._verify_persisted_code_review_source(db, run, existing)
                 return {"existing": self._code_proposal_dto(existing)}
+            require_work_access(db, self.settings, owner, operation="agent.model_code_dispatch")
             return {"existing": None, "goal": run.goal, "deadline_at": iso(run.deadline_at)}
 
     def list_reviewable_code_proposals(self, owner: str, run_id: str) -> dict:
@@ -492,6 +502,7 @@ class AgentRepository:
                     "code_review_expiry", "The human review expiry exceeds the allowed period.", 409,
                 )
             if decision.decision == "approve":
+                require_work_access(db, self.settings, owner, operation="agent.code_approve")
                 self._verify_persisted_code_review_source(db, run, row)
             else:
                 # Denial is valid even if the source has since been withdrawn.
@@ -873,6 +884,7 @@ class AgentRepository:
                     raise CoworkerError("idempotency_conflict", "This request key belongs to a different agent goal.", 409)
                 return self._dto(db, previous), False
 
+            require_work_access(db, self.settings, owner, operation="agent.create")
             admission = None
             if automation_occurrence_id is not None:
                 # A new durable dispatch must still be authorized by the same
@@ -1369,7 +1381,13 @@ class AgentRepository:
         ))
         return max(0, limit - int(reserved))
 
-    def reserve_planner(self, run_id: str, reserve_tokens: int) -> dict:
+    def reserve_planner(self, run_id: str, reserve_tokens: int, *,
+                        result_purpose: str = "planner", result_key: str | None = None) -> dict:
+        if (result_purpose not in {"planner", "code_proposal"}
+                or result_purpose == "planner" and result_key is not None
+                or result_purpose == "code_proposal" and (
+                    not isinstance(result_key, str) or not 1 <= len(result_key) <= 128)):
+            raise ValueError("Invalid planner result binding.")
         with self.sessions.begin() as db:
             run = db.scalar(select(AgentRun).where(AgentRun.id == run_id).with_for_update())
             if run is None:
@@ -1425,6 +1443,9 @@ class AgentRepository:
                 )
             if db.scalar(select(Account.id).where(Account.id == run.owner_id).with_for_update()) is None:
                 raise not_found()
+            # Resolve after the owner lock: a downgrade may commit while this
+            # reservation waits behind the entitlement publisher.
+            access = require_work_access(db, self.settings, run.owner_id, operation="agent.planner_dispatch")
             require_admitted_briefing_sources(db, run, self.settings)
             goal_remaining = self._goal_planner_tokens_remaining(db, run, lock=True)
             if goal_remaining is not None and reserve_tokens > goal_remaining:
@@ -1454,6 +1475,15 @@ class AgentRepository:
             run.planner_calls = call
             run.planner_tokens += reserve_tokens
             run.planner_mode = "intelligent"
+            if getattr(self.settings, "access_policy_enabled", False):
+                from .planner_settlement import PLANNER_ADMISSION_KIND, result_key_digest
+                self._checkpoint(db, run, PLANNER_ADMISSION_KIND, resource_id=str(call), evidence={
+                    "schema_version": 1, "planner_call": call, "purpose": result_purpose,
+                    "result_key_sha256": result_key_digest(result_key), "route_lane": "legacy_paid",
+                    "entitlement_tier": access.tier, "entitlement_revision": access.revision,
+                    "access_policy_version": access.policy_version,
+                    "reserved_tokens": reserve_tokens,
+                })
             self._audit(db, run.owner_id, run.id, "agent_planner_budget_reserved")
             return {"call": run.planner_calls, "reserved_tokens": reserve_tokens, "day": day}
 
@@ -2048,6 +2078,7 @@ class AgentRepository:
                 task_queue=self.settings.task_queue,
                 now=now,
                 heartbeat_ttl_seconds=WORKER_HEARTBEAT_TTL_SECONDS,
+                settings=self.settings,
             )
             if worker is None:
                 return []
@@ -2060,14 +2091,52 @@ class AgentRepository:
             rows = db.scalars(
                 query.limit(limit).with_for_update(skip_locked=True)
             ).all()
+            claimed = []
             for row in rows:
                 row.lease_until = now + timedelta(seconds=30)
                 row.attempts += 1
+                if getattr(self.settings, "access_policy_enabled", False):
+                    run = db.get(AgentRun, row.run_id)
+                    if run is None or run.state in AGENT_TERMINAL_STATES:
+                        row.delivered = True
+                        continue
+                    if aware(run.deadline_at) <= now:
+                        row.delivered = True
+                        if run.state == "queued":
+                            run.error_code = "agent_deadline"
+                            self._event(db, run, "blocked", "blocked", "The Agent run exceeded its time limit.")
+                        continue
+                    try:
+                        require_work_access(db, self.settings, run.owner_id, operation="agent.dispatch")
+                    except CoworkerError as error:
+                        if error.code == "paid_access_required":
+                            row.delivered = True
+                            if run.state == "queued":
+                                run.error_code = error.code
+                                self._event(db, run, "blocked", "blocked", error.message)
+                        elif error.code == "entitlement_unavailable":
+                            # Preserve the occurrence/run link and bounded outbox
+                            # retry; an unknown plan never starts another workflow.
+                            if run.state == "queued" and run.phase != "entitlement_pending":
+                                self._event(db, run, "queued", "entitlement_pending", error.message)
+                        else:
+                            raise
+                        continue
                 add_worker_claim(
                     db, worker=worker, claim_type="agent_dispatch",
                     resource_id=row.run_id, now=now,
                 )
-            return [row.run_id for row in rows]
+                claimed.append(row.run_id)
+            return claimed
+
+    def require_dispatch_access(self, run_id: str) -> None:
+        if not getattr(self.settings, "access_policy_enabled", False):
+            return
+        with self.sessions() as db:
+            run = db.get(AgentRun, run_id)
+            if run is None:
+                raise not_found()
+            require_work_access(db, self.settings, run.owner_id, operation="agent.dispatch")
 
     def delivered(self, run_id: str):
         with self.sessions.begin() as db:
@@ -2423,8 +2492,10 @@ class AgentRepository:
             )
             run.planner_mode = "v3"
             if decision.memory_proposal is not None:
+                settlement = ({"admitted_planner_call": planner_call}
+                              if getattr(self.settings, "access_policy_enabled", False) else {})
                 memory_repository.propose_from_agent(
-                    run.owner_id, run_id, decision.memory_proposal, context_sources, _db=db,
+                    run.owner_id, run_id, decision.memory_proposal, context_sources, _db=db, **settlement,
                 )
             result = {"decision": decision.decision}
             if decision.decision == "next_step":
@@ -2792,6 +2863,7 @@ class AgentRepository:
                 return
             if invocation.consequential or invocation.approval_required:
                 raise CoworkerError("approval_required", "This agent runtime cannot execute consequential tools yet.", 409)
+            require_work_access(db, self.settings, run.owner_id, operation="agent.tool_dispatch")
             self._require_selected_memory_for_new_effect(db, run)
             now = utcnow()
             invocation.state = "running"

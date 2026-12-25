@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from sqlalchemy import delete, func, select, text
 
 from .errors import CoworkerError
-from .models import ProviderDailyUsage, ProviderLease, utcnow
+from .models import ProviderDailyUsage, ProviderLease, ProviderQuotaWindow, ProviderRouteHealth, utcnow
 
 
 # One transaction-wide lock serializes capacity admission across all worker replicas.
@@ -50,26 +50,31 @@ def acquire_provider_lease(
         raise CoworkerError("provider_reservation", "The provider reservation is invalid.", 500)
 
     key = lease_key(kind, resource_id, sequence)
-    now = utcnow()
     _serialize(db)
+    now = utcnow()  # The advisory-lock wait may cross a quota or expiry boundary.
     _cleanup_expired(db, now)
 
     existing = db.scalar(
         select(ProviderLease).where(ProviderLease.lease_key == key)
     )
     if existing is not None:
-        if existing.owner_id != owner_id or existing.reserved_tokens != reserved_tokens:
+        if existing.owner_id != owner_id or existing.reserved_tokens != reserved_tokens or existing.route_lane != "legacy_paid":
             raise CoworkerError("provider_reservation", "The provider reservation could not be recovered.", 409)
         return existing.id
 
+    decision = None
+    if getattr(settings, "access_policy_enabled", False):
+        from .access_policy import require_work_access
+        decision = require_work_access(db, settings, owner_id, operation="provider.paid_admission")
+
     active_calls = int(db.scalar(select(func.count()).select_from(ProviderLease)) or 0)
     owner_calls = int(db.scalar(
-        select(func.count()).select_from(ProviderLease).where(ProviderLease.owner_id == owner_id)
+        select(func.count()).select_from(ProviderLease).where(ProviderLease.owner_id == owner_id, ProviderLease.route_lane == "legacy_paid")
     ) or 0)
-    reserved = int(db.scalar(select(func.coalesce(func.sum(ProviderLease.reserved_tokens), 0))) or 0)
+    reserved = int(db.scalar(select(func.coalesce(func.sum(ProviderLease.reserved_tokens), 0)).where(ProviderLease.route_lane == "legacy_paid")) or 0)
     owner_reserved = int(db.scalar(
         select(func.coalesce(func.sum(ProviderLease.reserved_tokens), 0)).where(
-            ProviderLease.owner_id == owner_id
+            ProviderLease.owner_id == owner_id, ProviderLease.route_lane == "legacy_paid"
         )
     ) or 0)
 
@@ -115,9 +120,13 @@ def acquire_provider_lease(
         reserved_tokens=reserved_tokens,
         expires_at=now + timedelta(seconds=settings.provider_lease_seconds),
     )
+    if decision is not None and not decision.is_fresh():
+        raise CoworkerError("entitlement_unavailable", "Account access could not be verified. Try again shortly.", 503)
     db.add(lease)
     daily.allocated_tokens += reserved_tokens
     db.flush()
+    if decision is not None and not decision.is_fresh():
+        raise CoworkerError("entitlement_unavailable", "Account access could not be verified. Try again shortly.", 503)
     return lease.id
 
 
@@ -143,6 +152,14 @@ def settle_provider_lease(
         and actual_tokens >= 0
         else lease.reserved_tokens
     )
+    if lease.route_lane == "groq_free":
+        for receipt in lease.quota_windows:
+            start = datetime.fromisoformat(receipt["window_start"])
+            row = db.get(ProviderQuotaWindow, ("groq_free", receipt["scope"], receipt["window_seconds"], start))
+            if row is not None:
+                row.allocated_tokens = max(0, row.allocated_tokens + charged - lease.reserved_tokens)
+        db.delete(lease)
+        return
     created_at = lease.created_at
     if created_at.tzinfo is None:
         created_at = created_at.replace(tzinfo=timezone.utc)
@@ -197,3 +214,101 @@ def provider_capacity_snapshot(db) -> dict:
         "expired_leases_observed": int(expired),
         "daily_allocated_tokens": int(allocated),
     }
+
+
+FREE_CHAT_LANE = "groq_free"
+
+
+def acquire_free_chat_lease(db, settings, *, owner_id: str, resource_id: str,
+                            sequence: int, reserved_tokens: int) -> str:
+    """Serialize one free claim with the existing global admission lock.
+
+    Two adjacent fixed windows are counted, conservatively covering every rolling
+    minute/day without storing request payloads or a second execution ledger.
+    Unknown outcomes keep reservations. Paid allocation is never touched.
+    """
+    if not settings.free_chat_configured():
+        raise CoworkerError("free_chat_unavailable", "Free Chat is temporarily unavailable.", 503)
+    if isinstance(reserved_tokens, bool) or not isinstance(reserved_tokens, int) or reserved_tokens < 1:
+        raise CoworkerError("provider_reservation", "The provider reservation is invalid.", 500)
+    key = lease_key("chat", resource_id, sequence)
+    _serialize(db)
+    now = utcnow()  # Use admission time, not the start of an advisory-lock wait.
+    _cleanup_expired(db, now)
+    existing = db.scalar(select(ProviderLease).where(ProviderLease.lease_key == key))
+    if existing is not None:
+        if existing.owner_id != owner_id or existing.reserved_tokens != reserved_tokens or existing.route_lane != FREE_CHAT_LANE:
+            raise CoworkerError("provider_reservation", "The provider reservation could not be recovered.", 409)
+        return existing.id
+    health = db.get(ProviderRouteHealth, FREE_CHAT_LANE)
+    if health is not None:
+        until = health.cooldown_until
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        if now < until:
+            raise CoworkerError("free_chat_cooldown", "Free Chat is recovering. Try again shortly.", 503)
+    active = int(db.scalar(select(func.count()).select_from(ProviderLease)) or 0)
+    free = int(db.scalar(select(func.count()).select_from(ProviderLease).where(ProviderLease.route_lane == FREE_CHAT_LANE)) or 0)
+    owner = int(db.scalar(select(func.count()).select_from(ProviderLease).where(
+        ProviderLease.route_lane == FREE_CHAT_LANE, ProviderLease.owner_id == owner_id)) or 0)
+    if (active >= settings.provider_max_concurrent_calls
+        or free >= min(settings.free_chat_max_concurrent_calls,
+                       settings.provider_max_concurrent_calls - settings.free_chat_paid_reserved_calls)):
+        raise CoworkerError("free_chat_capacity_busy", "Free Chat is busy. Try again shortly.", 429)
+    if owner >= settings.free_chat_max_concurrent_per_account:
+        raise CoworkerError("free_chat_account_busy", "You already have a Free Chat reply in progress.", 429)
+
+    windows = [
+        ("organization", 60, settings.free_chat_rpm, settings.free_chat_tpm),
+        ("organization", 86400, settings.free_chat_rpd, settings.free_chat_tpd),
+        (owner_id, 86400, settings.free_chat_account_rpd, settings.free_chat_tpd),
+    ]
+    receipts = []
+    rows = []
+    for scope, seconds, max_requests, max_tokens in windows:
+        start = datetime.fromtimestamp(int(now.timestamp()) // seconds * seconds, tz=timezone.utc)
+        requests, tokens = db.execute(select(
+            func.coalesce(func.sum(ProviderQuotaWindow.requests), 0),
+            func.coalesce(func.sum(ProviderQuotaWindow.allocated_tokens), 0),
+        ).where(ProviderQuotaWindow.route_lane == FREE_CHAT_LANE,
+                ProviderQuotaWindow.scope == scope,
+                ProviderQuotaWindow.window_seconds == seconds,
+                ProviderQuotaWindow.window_start >= start - timedelta(seconds=seconds),
+                ProviderQuotaWindow.window_start <= start)).one()
+        if requests + 1 > max_requests or tokens + reserved_tokens > max_tokens:
+            raise CoworkerError("free_chat_quota", "The Free Chat allowance has been reached. Try again later.", 429)
+        row = db.get(ProviderQuotaWindow, (FREE_CHAT_LANE, scope, seconds, start))
+        if row is None:
+            row = ProviderQuotaWindow(route_lane=FREE_CHAT_LANE, scope=scope, window_seconds=seconds,
+                                      window_start=start, requests=0, allocated_tokens=0)
+            db.add(row)
+        rows.append(row)
+        receipts.append({"scope": scope, "window_seconds": seconds, "window_start": start.isoformat()})
+    for row in rows:
+        row.requests += 1
+        row.allocated_tokens += reserved_tokens
+    lease = ProviderLease(id=str(uuid4()), lease_key=key, owner_id=owner_id, kind="chat",
+                          resource_id=resource_id, sequence=sequence, reserved_tokens=reserved_tokens,
+                          route_lane=FREE_CHAT_LANE, quota_windows=receipts,
+                          expires_at=now + timedelta(seconds=settings.provider_lease_seconds))
+    db.add(lease)
+    db.flush()
+    return lease.id
+
+
+def record_free_route_failure(db, settings, *, retry_after_seconds: int | None = None) -> None:
+    """A shared, bounded circuit cooldown; never retry the dispatched claim."""
+    _serialize(db)
+    seconds = settings.free_chat_cooldown_seconds
+    if isinstance(retry_after_seconds, int) and not isinstance(retry_after_seconds, bool):
+        seconds = max(seconds, min(retry_after_seconds, 300))
+    seconds = max(1, min(seconds, 300))
+    until = utcnow() + timedelta(seconds=seconds)
+    health = db.get(ProviderRouteHealth, FREE_CHAT_LANE)
+    if health is None:
+        db.add(ProviderRouteHealth(route_lane=FREE_CHAT_LANE, cooldown_until=until))
+    else:
+        existing = health.cooldown_until
+        if existing.tzinfo is None:
+            existing = existing.replace(tzinfo=timezone.utc)
+        health.cooldown_until = max(existing, until)

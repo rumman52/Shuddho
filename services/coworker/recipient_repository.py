@@ -11,6 +11,7 @@ from uuid import uuid4
 from sqlalchemy import func, or_, select
 
 from .config import Settings
+from .access_policy import require_work_access
 from .errors import CoworkerError
 from .models import Account, ActionRecipient, AuditEvent, utcnow
 from .recipient_schemas import RecipientUpsert
@@ -95,6 +96,7 @@ class RecipientRepository:
         email_key = request.email.casefold()
         with self.sessions.begin() as db:
             self._account(db, owner)
+            require_work_access(db, self.settings, owner, operation="recipient.create")
             count = db.scalar(select(func.count()).select_from(ActionRecipient).where(
                 ActionRecipient.owner_id == owner,
             ))
@@ -130,6 +132,7 @@ class RecipientRepository:
         with self.sessions.begin() as db:
             self._account(db, owner)
             row = self._row(db, owner, recipient_id)
+            require_work_access(db, self.settings, owner, operation="recipient.update")
             if self._conflict(db, owner, name_key, email_key, exclude_id=row.id):
                 raise CoworkerError(
                     "action_recipient_conflict",

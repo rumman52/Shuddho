@@ -2,6 +2,7 @@
 from __future__ import annotations
 import asyncio
 import json
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 import httpx
@@ -10,10 +11,15 @@ from starlette.concurrency import run_in_threadpool
 
 from services.api.shuddho_api.llm_deepseek import DEEPSEEK_ENDPOINT, _post_review
 from .errors import CoworkerError
+from .access_policy import EntitlementDecision, require_chat_access, resolve_entitlement
 from .conversation_context import require_current_selected_sources
 from .conversation_grounding import check_grounded_citations
+from .conversation_reply_contract import FREE_CONTEXT_POLICY, ROUTING_METADATA_KEY, public_reply
 from .models import ConversationMessage, DailyUsage, Project, ProjectResource, utcnow
-from .provider_capacity import acquire_provider_lease, release_provider_lease
+from .provider_capacity import (
+    acquire_free_chat_lease, acquire_provider_lease, record_free_route_failure,
+    settle_provider_lease,
+)
 from .repository import iso, not_found
 
 SYSTEM = (
@@ -73,6 +79,49 @@ def build_reply_messages(history, project_context=None, grounding=None):
             break
         turns.insert(0, turn)
     return [system] + [item for turn in turns for item in turn], truncated
+
+
+def build_free_reply_messages(text: str, *, max_bytes: int):
+    """The explicit current message is the entire free-provider data allowlist."""
+    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": text}]
+    if len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) > max_bytes:
+        raise CoworkerError("free_chat_context_limit", "This message exceeds the Free Chat limit. Shorten it before sending.", 422)
+    return messages
+
+
+@dataclass(frozen=True)
+class PreparedReply:
+    result: dict
+    messages: list[dict] | None = None
+    model: object | None = None
+    lane: str = "legacy"
+
+
+class ReplyEventQueue(asyncio.Queue):
+    """Bound detached viewers without blocking the durable reply producer."""
+
+    def __init__(self):
+        super().__init__(maxsize=64)
+
+    async def put(self, event):
+        if not self.full():
+            self.put_nowait(event)
+            return
+        # Only deltas plus one terminal result enter this private queue. Merge
+        # adjacent buffered deltas without dropping any text or waiting for a
+        # disconnected viewer. Total text remains bounded by MAX_OUTPUT_BYTES.
+        pending = []
+        while not self.empty():
+            pending.append(self.get_nowait())
+        pending.append(event)
+        merged = []
+        for name, value in pending:
+            if name == "delta" and merged and merged[-1][0] == "delta":
+                merged[-1][1]["delta"] += value["delta"]
+            else:
+                merged.append((name, dict(value)))
+        for item in merged:
+            self.put_nowait(item)
 
 
 class DeepSeekReplyModel:
@@ -208,7 +257,8 @@ class DeepSeekReplyModel:
 
 
 class ConversationReplyService:
-    def __init__(self, conversations, settings, model=None, grounding=None):
+    def __init__(self, conversations, settings, model=None, grounding=None, *, groq_model=None,
+                 entitlement_resolver=None):
         self.conversations, self.settings = conversations, settings
         self.grounding = grounding
         if model is not None:
@@ -221,88 +271,232 @@ class ConversationReplyService:
         else:
             self.model = None  # Unsupported configuration is refused at admission.
         self.sessions = conversations.sessions
+        self.groq_model = groq_model
+        # The production resolver reads a trusted local projection. Injected
+        # resolvers run outside admission locks, never in the streaming producer.
+        self.entitlement_resolver = entitlement_resolver
         self._stream_tasks = set()
 
-    def claim(self, owner, conversation_id, message_id, expected_sequence, project_id=None):
-        self.conversations.enabled()
+    def _scope(self, db, owner, conversation_id, message_id, expected_sequence, project_id):
+        self.conversations._lock_account(db, owner)
+        try:
+            conversation = self.conversations._conversation(db, owner, conversation_id, lock=True)
+        except CoworkerError:
+            # Keep the legacy default-off response for an unclaimed/nonexistent
+            # target; an owned stored reply below remains readable after closure.
+            if (not self.settings.chat_tier_routing_enabled and not self.settings.access_policy_enabled
+                    and not self.settings.conversation_replies_enabled):
+                self._new_admission(project_id)
+            raise
+        if project_id is not None:
+            # Verify linkage without loading excluded project instructions.
+            project = db.scalar(select(Project.id).join(ProjectResource, ProjectResource.project_id == Project.id).where(
+                Project.id == str(project_id), Project.owner_id == owner, Project.deleted.is_(False),
+                ProjectResource.owner_id == owner, ProjectResource.resource_type == "conversation",
+                ProjectResource.resource_id == conversation_id,
+            ))
+            if project is None:
+                raise not_found()
+        row = db.scalar(select(ConversationMessage).where(ConversationMessage.owner_id == owner,
+            ConversationMessage.conversation_id == conversation_id, ConversationMessage.id == message_id).with_for_update())
+        if row is None:
+            raise not_found()
+        if row.sequence != expected_sequence:
+            raise CoworkerError("conversation_revision_conflict", "Reload the message before asking for a reply.", 409)
+        return conversation, row
+
+    @staticmethod
+    def _replay(row):
+        if not row.assistant_reply:
+            return None
+        prior = dict(row.assistant_reply)
+        if prior["state"] == "generating" and utcnow() > datetime.fromisoformat(prior["started_at"]) + timedelta(seconds=120):
+            prior.update(state="interrupted", error="The reply was interrupted. Send a new message to try again.")
+            row.assistant_reply = prior
+        return PreparedReply(prior)
+
+    @staticmethod
+    def _latest(conversation, expected_sequence):
+        if conversation.message_sequence != expected_sequence:
+            raise CoworkerError("conversation_revision_conflict", "Ask for a reply to the latest message.", 409)
+
+    @staticmethod
+    def _unavailable_entitlement():
+        return CoworkerError("entitlement_unavailable", "Account access could not be verified. Try again shortly.", 503)
+
+    def _fresh_decision(self, db, owner, decision):
+        try:
+            valid = isinstance(decision, EntitlementDecision) and decision.account_id == owner and decision.is_fresh()
+        except (AttributeError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            raise self._unavailable_entitlement()
+        if self.entitlement_resolver is None:
+            # The controlled writer takes the same account lock. An intervening
+            # downgrade cannot survive this local re-read and atomic claim.
+            current = resolve_entitlement(db, self.settings, owner)
+            if (not current.is_fresh() or current.tier != decision.tier
+                    or current.revision != decision.revision or current.source != decision.source
+                    or current.policy_version != decision.policy_version):
+                raise self._unavailable_entitlement()
+            return current
+        return decision
+
+    def _new_admission(self, project_id):
+        if not self.settings.conversation_replies_enabled:
+            raise CoworkerError("conversation_replies_unavailable", "AI chat is not enabled for this workspace.", 409)
         if project_id is not None and not self.settings.projects_enabled:
             raise CoworkerError("projects_unavailable", "Projects are not enabled for this workspace.", 409)
-        if not self.settings.conversation_replies_enabled or not self.settings.chat_provider_configured:
-            raise CoworkerError("conversation_replies_unavailable", "AI chat is not enabled for this workspace.", 409)
-        with self.sessions.begin() as db:
-            self.conversations._lock_account(db, owner)
-            conversation = self.conversations._conversation(db, owner, conversation_id, lock=True)
-            project_context = None
-            if project_id is not None:
-                project = db.scalar(
-                    select(Project)
-                    .join(ProjectResource, ProjectResource.project_id == Project.id)
-                    .where(
-                        Project.id == str(project_id),
-                        Project.owner_id == owner,
-                        Project.deleted.is_(False),
-                        ProjectResource.owner_id == owner,
-                        ProjectResource.resource_type == "conversation",
-                        ProjectResource.resource_id == conversation_id,
-                    )
-                )
-                if project is None:
-                    raise not_found()
-                project_context = {
-                    "name": project.name,
-                    "instructions": project.description or "",
-                }
-            row = db.scalar(select(ConversationMessage).where(ConversationMessage.owner_id == owner,
-                ConversationMessage.conversation_id == conversation_id, ConversationMessage.id == message_id).with_for_update())
-            if row is None: raise not_found()
-            if row.sequence != expected_sequence:
-                raise CoworkerError("conversation_revision_conflict", "Reload the message before asking for a reply.", 409)
-            if row.assistant_reply:
-                prior = dict(row.assistant_reply)
-                if prior["state"] == "generating" and utcnow() > datetime.fromisoformat(prior["started_at"]) + timedelta(seconds=120):
-                    prior.update(state="interrupted", error="The reply was interrupted. Send a new message to try again.")
-                    row.assistant_reply = prior
-                return prior, None
-            if conversation.message_sequence != expected_sequence:
-                raise CoworkerError("conversation_revision_conflict", "Ask for a reply to the latest message.", 409)
-            grounding = None
-            if row.selected_sources:
-                if self.grounding is None:
-                    raise CoworkerError("chat_sources_unavailable", "Attached-file chat is unavailable in this workspace.", 409)
-                grounding = self.grounding.resolve(db, owner, row.selected_sources, row.text)
-            history = list(db.scalars(select(ConversationMessage).where(ConversationMessage.owner_id == owner,
-                ConversationMessage.conversation_id == conversation_id, ConversationMessage.sequence <= expected_sequence)
-                .order_by(ConversationMessage.sequence.desc()).limit(13)))
-            messages, truncated = build_reply_messages(
-                [{"text": item.text, "assistant_reply": item.assistant_reply,
-                  "selected_sources": item.selected_sources} for item in reversed(history)],
-                project_context, grounding,
-            )
-            # UTF-8 bytes plus framing/output is a conservative token reservation.
-            reservation = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) + MAX_OUTPUT_TOKENS + 512
-            day = utcnow().date().isoformat()
-            daily = db.get(DailyUsage, (owner, day))
-            if daily is None:
-                daily = DailyUsage(owner_id=owner, day=day, allocated_tokens=0, task_count=0); db.add(daily)
-            if daily.allocated_tokens + reservation > self.settings.daily_token_budget:
-                raise CoworkerError("daily_limit", "Your daily coworker model budget has been reached.", 429)
+
+    def _requested_route_available(self, reply_mode):
+        if not self.settings.chat_tier_routing_enabled and reply_mode == "free":
+            raise CoworkerError("free_chat_unavailable", "Free Chat is temporarily unavailable.", 503)
+
+    def _prepare_reply(self, owner, conversation_id, message_id, expected_sequence, project_id=None, *, reply_mode=None):
+        self.conversations.enabled()
+        if reply_mode not in {None, "free", "premium"}:
+            raise CoworkerError("reply_mode_invalid", "Choose Free Chat or Premium Chat.", 422)
+        routing = self.settings.chat_tier_routing_enabled
+        access = self.settings.access_policy_enabled
+
+        decision = None
+        lookup_failed = False
+        if routing or access:
+            # No extra transaction or entitlement lookup on a legacy flag-off
+            # request. Routed ownership/replay checks precede any new lookup.
+            with self.sessions.begin() as db:
+                conversation, row = self._scope(db, owner, conversation_id, message_id, expected_sequence, project_id)
+                replay = self._replay(row)
+                if replay is not None:
+                    return replay
+                self._latest(conversation, expected_sequence)
+                self._new_admission(project_id)
+                self._requested_route_available(reply_mode)
             try:
-                acquire_provider_lease(db, self.settings, owner_id=owner, kind="chat", resource_id=message_id, sequence=1, reserved_tokens=reservation)
-            except CoworkerError as error:
-                if error.code in {"provider_capacity_busy", "workspace_provider_busy"}:
-                    raise CoworkerError(error.code, "AI chat is busy. Choose Check reply again in a moment.", 429) from None
-                raise
-            daily.allocated_tokens += reservation
+                # Only this phase may invoke an injected external resolver. The
+                # default implementation is a bounded primary-key projection read.
+                with self.sessions() as db:
+                    decision = (self.entitlement_resolver or resolve_entitlement)(db, self.settings, owner)
+            except Exception:
+                lookup_failed = True
+
+        with self.sessions.begin() as db:
+            conversation, row = self._scope(db, owner, conversation_id, message_id, expected_sequence, project_id)
+            replay = self._replay(row)
+            if replay is not None:
+                return replay
+            self._latest(conversation, expected_sequence)
+            self._new_admission(project_id)
+            self._requested_route_available(reply_mode)
+            if lookup_failed:
+                raise self._unavailable_entitlement()
+            if routing and not access:
+                raise CoworkerError("chat_policy_unavailable", "Chat access policy is not configured.", 503)
+            mode = None
+            if routing or access:
+                decision = self._fresh_decision(db, owner, decision)
+                mode = require_chat_access(decision, reply_mode if routing else "premium")
+            lane = "groq_free" if mode == "free" else "legacy"
+            grounding = None
+            if mode == "free":
+                if not self.settings.free_chat_configured():
+                    raise CoworkerError("free_chat_unavailable", "Free Chat is temporarily unavailable.", 503)
+                project_linked = db.scalar(select(Project.id).join(ProjectResource, ProjectResource.project_id == Project.id).where(
+                    Project.owner_id == owner, Project.deleted.is_(False), ProjectResource.owner_id == owner,
+                    ProjectResource.resource_type == "conversation", ProjectResource.resource_id == conversation_id,
+                ).limit(1)) is not None
+                if project_id is not None or project_linked or row.selected_sources or row.resource_links or row.reply_mode_intent == "work":
+                    raise CoworkerError("free_chat_context_unavailable", "Free Chat accepts a plain message without project, file or Work context. Use Premium Chat for this context.", 409)
+                messages = build_free_reply_messages(row.text, max_bytes=self.settings.free_chat_max_input_bytes)
+                truncated = row.sequence > 1
+                from .conversation_groq import GroqReplyModel
+                configured_model = self.groq_model or GroqReplyModel(self.settings)
+                factory = getattr(configured_model, "for_attempt", None)
+                model = factory() if callable(factory) else configured_model
+                output_tokens = self.settings.free_chat_max_output_tokens
+            else:
+                if (not self.settings.chat_provider_configured or self.model is None
+                        or (routing and self.settings.chat_provider != "deepseek")):
+                    raise CoworkerError("conversation_replies_unavailable", "AI chat is not enabled for this workspace.", 409)
+                model = self.model
+                project_context = None
+                if project_id is not None:
+                    project = db.get(Project, str(project_id))
+                    project_context = {"name": project.name, "instructions": project.description or ""}
+                if row.selected_sources:
+                    if self.grounding is None:
+                        raise CoworkerError("chat_sources_unavailable", "Attached-file chat is unavailable in this workspace.", 409)
+                    grounding = self.grounding.resolve(db, owner, row.selected_sources, row.text)
+                history = list(db.scalars(select(ConversationMessage).where(ConversationMessage.owner_id == owner,
+                    ConversationMessage.conversation_id == conversation_id, ConversationMessage.sequence <= expected_sequence)
+                    .order_by(ConversationMessage.sequence.desc()).limit(13)))
+                messages, truncated = build_reply_messages(
+                    [{"text": item.text, "assistant_reply": item.assistant_reply,
+                      "selected_sources": item.selected_sources} for item in reversed(history)],
+                    project_context, grounding,
+                )
+                output_tokens = MAX_OUTPUT_TOKENS
+            # UTF-8 bytes plus framing/output is a conservative token reservation.
+            reservation = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) + output_tokens + 512
+            if decision is not None and not decision.is_fresh():
+                raise self._unavailable_entitlement()
+            if mode == "free":
+                acquire_free_chat_lease(db, self.settings, owner_id=owner, resource_id=message_id,
+                                        sequence=1, reserved_tokens=reservation)
+            else:
+                day = utcnow().date().isoformat()
+                daily = db.get(DailyUsage, (owner, day))
+                if daily is None:
+                    daily = DailyUsage(owner_id=owner, day=day, allocated_tokens=0, task_count=0); db.add(daily)
+                if daily.allocated_tokens + reservation > self.settings.daily_token_budget:
+                    raise CoworkerError("daily_limit", "Your daily coworker model budget has been reached.", 429)
+                try:
+                    acquire_provider_lease(db, self.settings, owner_id=owner, kind="chat", resource_id=message_id, sequence=1, reserved_tokens=reservation)
+                except CoworkerError as error:
+                    if error.code in {"provider_capacity_busy", "workspace_provider_busy"}:
+                        raise CoworkerError(error.code, "AI chat is busy. Choose Check reply again in a moment.", 429) from None
+                    raise
+                daily.allocated_tokens += reservation
+            # Provider admission may wait on a cross-replica advisory lock. If
+            # that wait crosses expiry, roll back its reservation with the claim.
+            if decision is not None and not decision.is_fresh():
+                raise self._unavailable_entitlement()
             row.assistant_reply = {"state": "generating", "text": "", "error": None,
                 "started_at": iso(utcnow()), "context_truncated": truncated}
             if grounding:
                 row.assistant_reply["sources"] = grounding["sources"]
+            if decision is not None:
+                row.entitlement_revision = decision.revision
+                row.assistant_reply["reply_mode"] = mode
+                row.assistant_reply[ROUTING_METADATA_KEY] = {
+                    "version": 1, "mode": mode,
+                    "provider": "groq" if mode == "free" else self.settings.chat_provider,
+                    "model": self.settings.groq_model if mode == "free" else (
+                        self.settings.deepseek_model if self.settings.chat_provider == "deepseek" else self.settings.gemma_model),
+                    "context_policy": FREE_CONTEXT_POLICY if mode == "free" else "paid-grounding-v1",
+                    "entitlement_revision": decision.revision, "policy_version": decision.policy_version,
+                    "observed_at": iso(decision.observed_at), "expires_at": iso(decision.expires_at),
+                }
+            row.plain_chat_eligible = False
             self.conversations._audit(db, owner, message_id, "conversation.reply_requested")
-            return dict(row.assistant_reply), messages
+            return PreparedReply(dict(row.assistant_reply), messages, model, lane)
 
-    def release(self, message_id):
+    def claim(self, owner, conversation_id, message_id, expected_sequence, project_id=None, *, reply_mode=None):
+        """Compatibility read/claim seam; inference uses the captured prepared model."""
+        prepared = self._prepare_reply(owner, conversation_id, message_id, expected_sequence, project_id, reply_mode=reply_mode)
+        return public_reply(prepared.result), prepared.messages
+
+    async def prepare_reply(self, owner, conversation_id, message_id, expected_sequence, project_id=None, *, reply_mode=None):
+        return await run_in_threadpool(self._prepare_reply, owner, conversation_id, message_id,
+                                      expected_sequence, project_id, reply_mode=reply_mode)
+
+    def release(self, message_id, actual_tokens=None):
         with self.sessions.begin() as db:
-            release_provider_lease(db, kind="chat", resource_id=message_id, sequence=1)
+            settle_provider_lease(db, kind="chat", resource_id=message_id, sequence=1, actual_tokens=actual_tokens)
+
+    def free_route_failed(self, error):
+        with self.sessions.begin() as db:
+            record_free_route_failure(db, self.settings, retry_after_seconds=getattr(error, "retry_after_seconds", None))
 
     @staticmethod
     def validate_grounded_text(text, reply):
@@ -340,7 +534,17 @@ class ConversationReplyService:
                 except CoworkerError:
                     result = {**row.assistant_reply, "state": "failed", "text": "",
                         "sources": [], "error": "The selected source changed or was removed. Reselect it before asking again."}
+            routing = row.assistant_reply.get(ROUTING_METADATA_KEY)
+            if routing:
+                # Completion cannot lose or replace the route that won admission.
+                result = {**result, ROUTING_METADATA_KEY: routing,
+                          "reply_mode": row.assistant_reply.get("reply_mode")}
             row.assistant_reply = result
+            row.plain_chat_eligible = bool(
+                result.get("state") == "completed" and isinstance(routing, dict)
+                and routing.get("mode") == "free" and routing.get("context_policy") == FREE_CONTEXT_POLICY
+                and not row.selected_sources and not row.resource_links and row.reply_mode_intent != "work"
+            )
             self.conversations._audit(db, owner, message_id, "conversation.reply_" + result["state"])
             return result
 
@@ -349,15 +553,15 @@ class ConversationReplyService:
         return {**claim, "state": "interrupted", "text": "", "sources": [],
                 "error": "The reply was interrupted. Send a new message to try again."}
 
-    async def prepare_stream(self, owner, conversation_id, message_id, expected_sequence, project_id=None):
+    async def prepare_stream(self, owner, conversation_id, message_id, expected_sequence, project_id=None, *, reply_mode=None):
         """Claim and start the producer before HTTP headers or client reads can race it."""
-        claim_result, messages = await run_in_threadpool(
-            self.claim, owner, conversation_id, message_id, expected_sequence, project_id,
-        )
+        prepared = await self.prepare_reply(owner, conversation_id, message_id, expected_sequence,
+                                            project_id, reply_mode=reply_mode)
+        claim_result, messages, model = prepared.result, prepared.messages, prepared.model
         if messages is None:
-            return claim_result, None
+            return public_reply(claim_result), None
 
-        queue = asyncio.Queue()
+        queue = ReplyEventQueue()
 
         async def produce():
             parts = []
@@ -367,11 +571,12 @@ class ConversationReplyService:
             buffer_source_deltas = bool(claim_result.get("sources"))
             text = ""
             cancelled = None
+            actual_tokens = None
             try:
                 if buffer_source_deltas:
                     # Catch revocation between claim/source extraction and provider start.
                     await run_in_threadpool(self.assert_sources_current, owner, conversation_id, message_id)
-                stream_method = getattr(self.model, "stream", None)
+                stream_method = getattr(model, "stream", None)
                 if callable(stream_method):
                     async for part in stream_method(messages):
                         if not isinstance(part, str):
@@ -387,7 +592,7 @@ class ConversationReplyService:
                                 await queue.put(("delta", {"delta": part}))
                 else:
                     # Compatibility for injected deterministic models and older adapters.
-                    part = await self.model.generate(messages)
+                    part = await model.generate(messages)
                     if not isinstance(part, str) or len(part.encode("utf-8")) > MAX_OUTPUT_BYTES:
                         raise ValueError("Invalid model output")
                     if part:
@@ -404,18 +609,25 @@ class ConversationReplyService:
                     **claim_result, "state": "completed", "text": text,
                     "completed_at": iso(utcnow()),
                 }
+                if prepared.lane == "groq_free":
+                    actual_tokens = getattr(model, "usage_tokens", None)
             except asyncio.CancelledError as error:
                 cancelled = error
                 result = self.interrupted_reply(claim_result)
-            except Exception:
+            except Exception as error:
                 # Provider diagnostics may contain private input or credentials.
                 result = {
                     **claim_result, "state": "failed", "text": "", "sources": [],
                     "error": "The AI reply could not be completed. Send a new message to try again.",
                 }
+                if prepared.lane == "groq_free":
+                    try:
+                        await run_in_threadpool(self.free_route_failed, error)
+                    except Exception:
+                        pass
             finally:
                 try:
-                    await run_in_threadpool(self.release, message_id)
+                    await run_in_threadpool(self.release, message_id, actual_tokens)
                 except Exception:
                     pass
             try:
@@ -433,7 +645,7 @@ class ConversationReplyService:
                     # finish() has validated citations and rechecked the source pins
                     # under the owner lock before any grounded text becomes visible.
                     await queue.put(("delta", {"delta": stored["text"]}))
-                await queue.put(("final", stored))
+                await queue.put(("final", public_reply(stored)))
             finally:
                 if cancelled is not None:
                     raise cancelled
@@ -441,14 +653,14 @@ class ConversationReplyService:
         producer_task = asyncio.create_task(produce())
         self._stream_tasks.add(producer_task)
         producer_task.add_done_callback(self._stream_tasks.discard)
-        return claim_result, queue
+        return public_reply(claim_result), queue
 
     async def stream_events(self, claim_result, queue):
         """Yield the snapshot and queued deltas; the producer survives client disconnect."""
-        yield "snapshot", claim_result
+        yield "snapshot", public_reply(claim_result)
         if queue is None:
             if claim_result.get("state") != "generating":
-                yield "final", claim_result
+                yield "final", public_reply(claim_result)
             return
 
         while True:
@@ -457,38 +669,49 @@ class ConversationReplyService:
             except TimeoutError:
                 yield "keepalive", {}
                 continue
-            yield event
+            yield (event[0], public_reply(event[1])) if event[0] == "final" else event
             if event[0] in {"final", "error"}:
                 break
 
-    async def reply(self, owner, conversation_id, message_id, expected_sequence, project_id=None):
-        result, messages = await run_in_threadpool(
-            self.claim, owner, conversation_id, message_id, expected_sequence, project_id,
-        )
-        if messages is None: return result
+    async def reply(self, owner, conversation_id, message_id, expected_sequence, project_id=None, *, reply_mode=None):
+        prepared = await self.prepare_reply(owner, conversation_id, message_id, expected_sequence,
+                                            project_id, reply_mode=reply_mode)
+        result, messages, model = prepared.result, prepared.messages, prepared.model
+        if messages is None:
+            return public_reply(result)
         cancelled = None
+        actual_tokens = None
         try:
             if result.get("sources"):
                 # Recheck immediately before non-streaming inference as well.
                 await run_in_threadpool(self.assert_sources_current, owner, conversation_id, message_id)
-            text = await self.model.generate(messages)
+            text = await model.generate(messages)
+            if not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > MAX_OUTPUT_BYTES:
+                raise ValueError("Invalid model output")
             self.validate_grounded_text(text, result)
             result = {**result, "state": "completed", "text": text, "completed_at": iso(utcnow())}
+            if prepared.lane == "groq_free":
+                actual_tokens = getattr(model, "usage_tokens", None)
         except asyncio.CancelledError as error:
             cancelled = error
             result = self.interrupted_reply(result)
-        except Exception:
+        except Exception as error:
             # Provider diagnostics may contain private input or credentials.
             result = {**result, "state": "failed", "text": "", "sources": [],
                 "error": "The AI reply could not be completed. Check the selected source context and send a new message to try again."}
+            if prepared.lane == "groq_free":
+                try:
+                    await run_in_threadpool(self.free_route_failed, error)
+                except Exception:
+                    pass
         finally:
             try:
-                await run_in_threadpool(self.release, message_id)
+                await run_in_threadpool(self.release, message_id, actual_tokens)
             except Exception:
                 if cancelled is None:
                     raise
         try:
-            return await run_in_threadpool(self.finish, owner, conversation_id, message_id, result)
+            return public_reply(await run_in_threadpool(self.finish, owner, conversation_id, message_id, result))
         finally:
             if cancelled is not None:
                 raise cancelled

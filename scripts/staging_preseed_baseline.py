@@ -14,14 +14,13 @@ from scripts.staging_day2_archive_attestation import (
     _file_sha,
     _hash,
     _inventory,
-    _object,
     _private_json,
+    _schema_alignment,
 )
 from scripts.staging_object_backup import ObjectArchiveError, _manifest
 
 
 EXPECTED_SOURCE_REVISION = "0070"
-EXPECTED_CODE_HEAD = "0073_worker_runtime_identity"
 
 
 class PreseedBaselineFailure(RuntimeError):
@@ -45,9 +44,8 @@ def attest_preseed_baseline(
         inv = _inventory(pg.get("source"))
         if inv["revision"] != EXPECTED_SOURCE_REVISION:
             raise PreseedBaselineFailure("Original source was not captured at migration 0070.")
-        alignment = _object(pg.get("schema_alignment"), "Original migration alignment")
+        alignment = _schema_alignment(pg.get("schema_alignment"), inv["revision"])
         if (alignment.get("source_revision") != EXPECTED_SOURCE_REVISION
-                or alignment.get("code_head") != EXPECTED_CODE_HEAD
                 or alignment.get("status") != "migration_required"
                 or alignment.get("source_is_current") is not False
                 or alignment.get("release_qualified") is not False):

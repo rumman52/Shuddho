@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, String, Text, UniqueConstraint, text
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, String, Text, UniqueConstraint, false, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -24,6 +24,20 @@ class Account(Base):
     preferences: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     __table_args__ = (UniqueConstraint("issuer", "subject"),)
+
+
+class AccountEntitlement(Base):
+    """Server-written projection of an external authority, never a billing store."""
+    __tablename__ = "cw_account_entitlements"
+    owner_id: Mapped[str] = mapped_column(ForeignKey("cw_accounts.id"), primary_key=True)
+    tier: Mapped[str] = mapped_column(String(8))
+    source: Mapped[str] = mapped_column(String(80))
+    source_version: Mapped[str] = mapped_column(String(80))
+    revision: Mapped[str] = mapped_column(String(128))
+    sequence: Mapped[int] = mapped_column(BigInteger)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (CheckConstraint("tier IN ('FREE', 'PAID', 'UNKNOWN')", name="ck_cw_entitlement_tier"),)
 
 
 class Workspace(Base):
@@ -157,6 +171,9 @@ class ConversationMessage(Base):
     selected_sources: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     resource_links: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     assistant_reply: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    reply_mode_intent: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    entitlement_revision: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    plain_chat_eligible: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     __table_args__ = (
         ForeignKeyConstraint(["conversation_id", "owner_id"], ["cw_conversations.id", "cw_conversations.owner_id"]),
@@ -314,6 +331,7 @@ class WorkerInstance(Base):
     model_provider: Mapped[str | None] = mapped_column(String(32))
     model_id: Mapped[str | None] = mapped_column(String(120))
     runtime_identity_sha256: Mapped[str | None] = mapped_column(String(64))
+    access_policy_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     state: Mapped[str] = mapped_column(String(20), default="starting")
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
@@ -440,10 +458,29 @@ class ProviderDailyUsage(Base):
     allocated_tokens: Mapped[int] = mapped_column(BigInteger, default=0)
 
 
+class ProviderQuotaWindow(Base):
+    """Durable aggregate admission counters, extending the existing lease ledger."""
+    __tablename__ = "cw_provider_quota_windows"
+    route_lane: Mapped[str] = mapped_column(String(24), primary_key=True)
+    scope: Mapped[str] = mapped_column(String(80), primary_key=True)
+    window_seconds: Mapped[int] = mapped_column(Integer, primary_key=True)
+    window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    requests: Mapped[int] = mapped_column(Integer, default=0)
+    allocated_tokens: Mapped[int] = mapped_column(BigInteger, default=0)
+
+
+class ProviderRouteHealth(Base):
+    __tablename__ = "cw_provider_route_health"
+    route_lane: Mapped[str] = mapped_column(String(24), primary_key=True)
+    cooldown_until: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class ProviderLease(Base):
     __tablename__ = "cw_provider_leases"
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     lease_key: Mapped[str] = mapped_column(String(160), unique=True)
+    route_lane: Mapped[str] = mapped_column(String(24), default="legacy_paid", server_default="legacy_paid", index=True)
+    quota_windows: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, server_default="[]")
     owner_id: Mapped[str] = mapped_column(ForeignKey("cw_accounts.id"), index=True)
     kind: Mapped[str] = mapped_column(String(20))
     resource_id: Mapped[str] = mapped_column(String(64))

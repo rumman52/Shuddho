@@ -275,12 +275,13 @@ def test_storage_cleanup_failure_overrides_privacy_probe_failure(monkeypatch):
 @pytest.mark.parametrize("revision,tls,read_only,role,bound,expected", [
     ("0070_pin_worker_guard_search_path", True, "on", "shuddho_staging_runtime", False, "failed"),
     ("unrecognized", True, "on", "shuddho_staging_runtime", False, "failed"),
-    (["0072_merge_0071_heads", "0073_worker_runtime_identity"], True, "on", "shuddho_staging_runtime", True, "failed"),
-    ("0073_worker_runtime_identity", 1, "on", "shuddho_staging_runtime", False, "failed"),
-    ("0073_worker_runtime_identity", False, "on", "shuddho_staging_runtime", False, "failed"),
-    ("0073_worker_runtime_identity", True, "off", "shuddho_staging_runtime", True, "failed"),
-    ("0073_worker_runtime_identity", True, "on", "wrong_role", True, "failed"),
-    ("0073_worker_runtime_identity", True, "on", "shuddho_staging_runtime", True, "passed"),
+    (["0073_worker_runtime_identity", probe.EXPECTED_SCHEMA_REVISION], True, "on", "shuddho_staging_runtime", True, "failed"),
+    ("0073_worker_runtime_identity", True, "on", "shuddho_staging_runtime", True, "failed"),
+    (probe.EXPECTED_SCHEMA_REVISION, 1, "on", "shuddho_staging_runtime", False, "failed"),
+    (probe.EXPECTED_SCHEMA_REVISION, False, "on", "shuddho_staging_runtime", False, "failed"),
+    (probe.EXPECTED_SCHEMA_REVISION, True, "off", "shuddho_staging_runtime", True, "failed"),
+    (probe.EXPECTED_SCHEMA_REVISION, True, "on", "wrong_role", True, "failed"),
+    (probe.EXPECTED_SCHEMA_REVISION, True, "on", "shuddho_staging_runtime", True, "passed"),
 ])
 def test_database_probe_requires_exact_source_head_and_typed_tls(monkeypatch, revision, tls, read_only, role, bound, expected):
     calls = []
