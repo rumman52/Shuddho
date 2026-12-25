@@ -1304,6 +1304,15 @@ def day8_measured_freeze_ok(
             or evidence.get("freeze_sha256") != frozen.get("freeze_sha256")
             or evidence.get("selected_profile") != result.get("selected_least_cost_qualified_profile")):
         return False
+    # The comparator now preserves every original execution interval. A
+    # correctly recomputed digest still cannot show the review covered a
+    # first attempt or retry that had not finished when it was signed.
+    # The comparator has already validated all rows and both retry lists.
+    for arm in (evidence["baseline"], evidence["candidate"]):
+        for attempt in (*arm["results"], *arm["reruns"]):
+            finished_at = timestamp(attempt.get("attempt_finished_at"))
+            if finished_at is None or finished_at > verified_at:
+                return False
     config = frozen["configuration"]
     return (config["provider"] == identity.get("provider_id")
             and config["model"] == identity.get("model_id"))
