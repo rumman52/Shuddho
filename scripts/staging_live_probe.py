@@ -3,8 +3,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import uuid
-from datetime import timedelta
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -15,7 +17,17 @@ from temporalio.api.workflowservice.v1 import DescribeTaskQueueRequest
 from temporalio.client import Client
 
 from scripts.agent_eval import evaluate_live, load_cases
-from services.coworker.config import Settings
+from scripts.cohort_release_gate import validate_rollout
+from scripts.day1_staging_migration_drift import migration_graph, ordered_migrations
+from scripts.staging_prerequisite_preflight import (
+    PreflightFailure, STAGING_DB_USER, _validate_postgresql_url,
+)
+from scripts.staging_release_evidence import (
+    StagingReleaseEvidenceError, _read_rollout_manifest, passed as release_passed,
+    require_revision, write_private_json,
+)
+from scripts.staging_release_freeze import EXPECTED_SCHEMA_REVISION, RUNTIME_CAPABILITY_KEYS
+from services.coworker.config import Settings, _normalize_database_url
 from services.coworker.database import session_factory
 from services.coworker.storage import S3ObjectStore
 
@@ -52,22 +64,94 @@ async def probe_identity(settings: Settings) -> dict:
         return failed(f"managed identity JWKS probe failed: {type(error).__name__}")
 
 
-def probe_database(settings: Settings) -> dict:
-    sessions = session_factory(settings.database_url)
-    engine = sessions.kw["bind"]
+@dataclass(frozen=True)
+class DatabaseProbeSettings:
+    database_url: str = field(repr=False)
+    environment: str
+    source_revision: str | None
+
+
+def database_only_settings() -> DatabaseProbeSettings:
+    """Do not require identity, model, storage or Temporal credentials for this SQL-only check."""
+    environment = os.getenv("SHUDDHO_COWORKER_ENV", "production")
+    return DatabaseProbeSettings(
+        _normalize_database_url(os.getenv("SHUDDHO_COWORKER_DATABASE_URL", ""), environment),
+        environment,
+        os.getenv("SHUDDHO_SOURCE_REVISION"),
+    )
+
+
+def probe_database(settings: Settings | DatabaseProbeSettings, *, require_staging_role: bool = False) -> dict:
+    """Certify only the exact source migration head using a read-only TLS session."""
+    engine = None
     try:
+        graph = migration_graph()
+        head, _ = ordered_migrations(graph)
+        if head != EXPECTED_SCHEMA_REVISION:
+            return failed("Repository migration head does not match the frozen release schema contract")
+        sessions = session_factory(settings.database_url)
+        engine = sessions.kw["bind"]
         with engine.connect() as connection:
+            connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
             connection.execute(text("select 1")).scalar_one()
+            read_only = connection.execute(text("select current_setting('transaction_read_only')")).scalar_one()
             schema = connection.execute(text("select current_schema()")).scalar_one()
             tls = connection.execute(text("select ssl from pg_stat_ssl where pid = pg_backend_pid()")).scalar_one()
-            version = connection.execute(text("select version_num from cw_alembic_version")).scalar_one()
-        if schema != "shuddho_coworker" or not tls or not version:
-            return failed("PostgreSQL reachable but schema, TLS, or migration evidence is incomplete")
-        return passed(f"PostgreSQL reachable over TLS; schema={schema}; migration={version}")
+            if require_staging_role:
+                role = connection.execute(text("select current_user")).scalar_one()
+                database = connection.execute(text("select current_database()")).scalar_one()
+                if role != STAGING_DB_USER.split(".", 1)[0] or database != "postgres":
+                    return failed("PostgreSQL session does not use the approved staging runtime role/database")
+            versions = connection.execute(
+                text("select version_num from shuddho_coworker.cw_alembic_version")
+            ).scalars().all()
+        if read_only != "on" or schema != "shuddho_coworker" or tls is not True:
+            return failed("PostgreSQL reachable but read-only session, schema or TLS evidence is incomplete")
+        if versions != [head]:
+            observed = versions[0] if len(versions) == 1 and isinstance(versions[0], str) and versions[0] in graph else None
+            detail = observed if observed is not None else "missing, multiple or unrecognized revisions"
+            return failed(f"PostgreSQL migration drift: observed={detail}; expected={head}")
+        return {**passed(f"PostgreSQL reachable over TLS in a read-only session; schema={schema}; migration={head}"),
+                "schema_revision": head, "tls_verified": True, "read_only": True}
     except Exception as error:
         return failed(f"PostgreSQL probe failed: {type(error).__name__}")
     finally:
-        engine.dispose()
+        if engine is not None:
+            engine.dispose()
+
+
+def database_release_inputs(settings: DatabaseProbeSettings, rollout_path: Path) -> dict:
+    """Validate the approved staging DB destination and one exact rollout snapshot."""
+    if (os.getenv("SHUDDHO_STAGING_ALLOW_DATABASE_PROBE", "").lower() != "true"
+            or settings.environment != "staging"):
+        raise StagingReleaseEvidenceError("Database-only qualification requires explicit staging authorization.")
+    # Both the original operator value and the effective normalized URL must
+    # satisfy the existing staging project/runtime-role/TLS contract.
+    _validate_postgresql_url(os.getenv("SHUDDHO_COWORKER_DATABASE_URL", ""))
+    _validate_postgresql_url(settings.database_url)
+    rollout, digest = _read_rollout_manifest(rollout_path)
+    if (not isinstance(rollout, dict) or validate_rollout(rollout, max_cohort_users=10)
+            or not 5 <= rollout["cohort"]["max_users"] <= 10
+            or set(rollout["capabilities"]) != RUNTIME_CAPABILITY_KEYS):
+        raise StagingReleaseEvidenceError("Database qualification requires the reviewed exact pilot rollout.")
+    return {
+        "release_id": rollout["release_id"],
+        "source_revision": require_revision(settings.source_revision),
+        "rollout_manifest_sha256": digest,
+        "exercise_started_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def qualify_database(settings: DatabaseProbeSettings, context: dict) -> dict:
+    """Collect fresh SQL evidence only; API/worker deployment linkage is separate."""
+    result = probe_database(settings, require_staging_role=True)
+    if result.get("status") != "passed":
+        # Retain actual failed attempts, never supply a successful receipt.
+        return {**result, **context, "verified_at": datetime.now(timezone.utc).isoformat()}
+    return {
+        **result, **release_passed(result["evidence"], context),
+        "staging_runtime_role_verified": True,
+    }
 
 
 def anonymous_s3_client(settings: Settings):
@@ -259,9 +343,37 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run non-destructive Shuddho Coworker staging probes.")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--live-model", action="store_true")
+    parser.add_argument("--database-only", action="store_true",
+                        help="Collect only read-only exact-release database evidence.")
+    parser.add_argument("--rollout", type=Path,
+                        help="Reviewed Day 10 rollout, required for --database-only.")
     parser.add_argument("--cases", type=Path, default=Path("tests/fixtures/agent_eval_cases.jsonl"))
     parser.add_argument("--base-evidence", type=Path, help="Optional existing staging evidence JSON to merge without deleting manual checks.")
     args = parser.parse_args()
+
+    if args.database_only != (args.rollout is not None) or (args.database_only and args.live_model):
+        parser.error("--database-only and --rollout must be supplied together, without --live-model.")
+
+    if args.database_only:
+        try:
+            settings = database_only_settings()
+            context = database_release_inputs(settings, args.rollout)
+            if args.output.exists() or args.output.is_symlink():
+                raise StagingReleaseEvidenceError("Refusing to overwrite existing release evidence.")
+            base = {}
+            if args.base_evidence is not None:
+                base, _ = _read_rollout_manifest(args.base_evidence)
+                if not isinstance(base, dict):
+                    raise StagingReleaseEvidenceError("Base staging evidence must be a JSON object.")
+            receipt = qualify_database(settings, context)
+            write_private_json(args.output, {**base, "database": receipt})
+        except (StagingReleaseEvidenceError, PreflightFailure) as error:
+            print(json.dumps({"status": "failed", "error": str(error)}, indent=2))
+            raise SystemExit(1) from None
+        print(json.dumps({"written": str(args.output), "checks": {"database": receipt["status"]}}, indent=2))
+        if receipt["status"] != "passed":
+            raise SystemExit("Release-bound database probe failed.")
+        return
 
     settings = Settings.from_env()
     evidence = {}

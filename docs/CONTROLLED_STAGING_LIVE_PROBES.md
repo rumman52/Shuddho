@@ -18,12 +18,40 @@ The probe never enables a feature flag and does not use user content.
 ## What is verified automatically
 
 - managed identity JWKS endpoint is reachable and exposes supported asymmetric signing keys;
-- PostgreSQL is reachable, the active schema is `shuddho_coworker`, TLS is active, and the Alembic version table is present;
+- PostgreSQL is reachable in a repeatable-read, read-only TLS transaction, the active schema is `shuddho_coworker`, and the schema-qualified Alembic table contains exactly the source's frozen migration head;
 - private S3-compatible object storage can complete an isolated authenticated write/read/delete round trip, and unsigned anonymous object-read plus bucket-list attempts are denied;
 - the configured Temporal namespace is reachable over TLS and the expected Shuddho task queue has at least one workflow poller and one activity poller;
 - when `--live-model` is supplied, the checked-in planner evaluation runs against live DeepSeek and must score 100%.
 
 The output contains only statuses and concise evidence text. It must never include credentials, raw JWTs, database URLs, object keys, provider response bodies, model reasoning, or user data.
+
+## Read-only exact-release database qualification
+
+The database connectivity probe must not credit an earlier or unknown migration
+revision (for example, `0070_pin_worker_guard_search_path`) as qualified.
+For the database gate alone, run the following **only after the operator approves
+the actual staging project, runtime-role credentials and reviewed candidate**:
+
+```bash
+SHUDDHO_COWORKER_ENV=staging \
+SHUDDHO_STAGING_ALLOW_DATABASE_PROBE=true \
+SHUDDHO_SOURCE_REVISION=<reviewed-candidate-sha> \
+uv run --extra coworker python scripts/staging_live_probe.py \
+  --database-only --rollout /secure/path/day10-rollout.json \
+  --base-evidence /secure/path/staging-evidence.json \
+  --output /secure/path/new-staging-database-evidence.json
+```
+
+This uses only the approved Supabase staging runtime-role session-pooler URL
+with verify-full TLS and the pinned root certificate. It checks database name,
+authenticated role, server TLS, read-only transaction, and exact single Alembic
+head against the source migration graph and frozen schema contract. The new
+0600 receipt binds the fresh attempt to the exact reviewed rollout bytes and
+candidate source SHA, retains a failed result as failed, and never overwrites
+an old file. No identity, model, object storage or Temporal connectivity calls
+or credentials are needed for this mode. It does not migrate the DB, prove
+the deployed API/worker actually uses this database, or authorize a release;
+independent deployed-runtime and operator verification remain required.
 
 ## Fail-closed composite gates
 
