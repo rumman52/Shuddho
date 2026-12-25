@@ -200,6 +200,30 @@ def _bind_synthetic_approval_evidence(artifacts):
             approval[role]["qualification_evidence_sha256"] = digest
 
 
+def _synthetic_native_ci_observations(ci, *, attempt=2):
+    # Match the producer's bounded normalized native observations. These are
+    # test fixtures, not authenticated GitHub or governance evidence.
+    started = datetime.fromisoformat(STARTED)
+    at = lambda delta: (started + timedelta(seconds=delta)).isoformat()
+    url = "https://github.com/rumman52/Shuddho/actions/runs/123"
+    run = {"id": 123, "run_attempt": attempt, "workflow_id": 42, "name": "CI",
+           "path": ".github/workflows/ci.yml", "head_sha": REV, "head_branch": "main",
+           "event": "push", "status": "completed", "conclusion": "success",
+           "created_at": at(-10), "run_started_at": STARTED, "updated_at": STOPPED,
+           "html_url": url, "repository_id": 1178653125, "repository": "rumman52/Shuddho"}
+    jobs = [{"id": index + 1, "run_id": 123, "run_attempt": attempt, "head_sha": REV,
+             "name": name, "status": "completed", "conclusion": "success",
+             "started_at": at(31 if name == "ci-merge-gate" else 1),
+             "completed_at": at(50 if name == "ci-merge-gate" else 30)}
+            for index, name in enumerate(sorted(day10.REQUIRED_DAY9_CI))]
+    snapshot = {"branch": {"name": "main", "protected": True, "source_revision": REV},
+                "workflow": {"id": 42, "name": "CI", "path": run["path"], "state": "active"},
+                "run": run, "jobs": jobs}
+    digest = day10.canonical_sha256(snapshot)
+    ci.update(native_ci_observations=snapshot, native_ci_observations_sha256=digest,
+              evidence_ref="sha256:" + digest, exercise_started_at=STARTED)
+
+
 def evidence(schema_revision="0073_worker_runtime_identity"):
     # A schema-v2 release must enumerate every runtime capability (including false).
     capabilities = {key: key in {"coworker", "agent_runtime"}
@@ -228,6 +252,7 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
            "PostgreSQL 18 staging compatibility", "governance-audit", "ci-merge-gate")},
           "workflow_run_url": "https://github.com/rumman52/Shuddho/actions/runs/123",
           "native_governance": _synthetic_native_governance()}
+    _synthetic_native_ci_observations(ci)
     golden = {**proof(), "scenario": "integrated_multi_turn", "run_id": "golden-final",
               "turns": 5, "cancellation_checked": True, "owner_isolation_checked": True, "provider_model": "model-r"}
     first = {"release_id": RELEASE, "source_revision": REV,
@@ -2530,6 +2555,64 @@ def test_final_golden_requires_a_bounded_canonical_run_identity(monkeypatch, bad
     assert "final_sha_integrated_golden" in result["blockers"]
 
 
+@pytest.mark.parametrize("defect", [
+    "no-snapshot", "wrong-hash", "wrong-reference", "wrong-branch", "not-protected",
+    "wrong-repo", "wrong-head", "wrong-event", "wrong-run", "wrong-attempt",
+    "missing-job", "duplicate-id", "wrong-job-run", "skipped-required", "future-job", "early-gate",
+])
+def test_day10_rejects_missing_or_inconsistent_native_ci_job_observations(monkeypatch, defect):
+    rollout, artifacts = evidence()
+    ci = artifacts["ci"]
+    native = ci["native_ci_observations"]
+    if defect == "no-snapshot":
+        ci.pop("native_ci_observations")
+    elif defect == "wrong-hash":
+        ci["native_ci_observations_sha256"] = "f" * 64
+    elif defect == "wrong-reference":
+        ci["evidence_ref"] = "sha256:" + "e" * 64
+    elif defect == "wrong-branch":
+        native["branch"]["source_revision"] = "b" * 40
+    elif defect == "not-protected":
+        native["branch"]["protected"] = 1
+    elif defect == "wrong-repo":
+        native["run"]["repository_id"] = 10
+    elif defect == "wrong-head":
+        native["run"]["head_sha"] = "b" * 40
+    elif defect == "wrong-event":
+        native["run"]["event"] = "pull_request"
+    elif defect == "wrong-run":
+        native["run"]["id"] = 124
+    elif defect == "wrong-attempt":
+        ci["workflow_run_url"] += "/attempts/3"
+    elif defect == "missing-job":
+        native["jobs"].pop(0)
+    elif defect == "duplicate-id":
+        native["jobs"][1]["id"] = native["jobs"][0]["id"]
+    elif defect == "wrong-job-run":
+        native["jobs"][0]["run_id"] = 124
+    elif defect == "skipped-required":
+        native["jobs"][0]["conclusion"] = "skipped"
+    elif defect == "future-job":
+        native["jobs"][0]["completed_at"] = "2099-01-01T00:00:00Z"
+    elif defect == "early-gate":
+        next(row for row in native["jobs"] if row["name"] == "ci-merge-gate")["started_at"] = STARTED
+    if defect not in {"no-snapshot", "wrong-hash", "wrong-reference"}:
+        # Even re-hashing a contradictory original observation must not turn it
+        # into evidence of exact successful native jobs.
+        ci["native_ci_observations_sha256"] = day10.canonical_sha256(native)
+        ci["evidence_ref"] = "sha256:" + ci["native_ci_observations_sha256"]
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "final_head_ci" in result["blockers"]
+    assert result["pilot_activated"] is False
+
+
+def test_day10_binds_qualified_original_ci_to_scorecard(monkeypatch):
+    rollout, artifacts = evidence()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert result["scorecard"]["native_ci_observations_sha256"] == artifacts["ci"]["native_ci_observations_sha256"]
+
 @pytest.mark.parametrize("reference", [
     "https://github.com/rumman52/Shuddho/pull/123",
     "https://github.com/another-owner/another-repo/actions/runs/123",
@@ -3010,6 +3093,7 @@ def test_native_governance_keeps_consistent_run_identity_across_attempt_urls(mon
         workflow_run_url=controls[0]["workflow_run_url"] + "/attempts/2/",
     )
     ci["workflow_run_url"] += "/attempts/3"
+    _synthetic_native_ci_observations(ci, attempt=3)
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     assert result["pilot_activated"] is False

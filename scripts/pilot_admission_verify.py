@@ -91,6 +91,9 @@ def _require_release_decision_snapshot(
     evidence_digest = scorecard.get("qualification_evidence_sha256") if isinstance(scorecard, dict) else None
     if not isinstance(evidence_digest, str) or not DIGEST.fullmatch(evidence_digest):
         raise PilotVerificationFailure("Day 10 approval evidence scorecard is absent or invalid.")
+    if not all(isinstance(scorecard.get(field), str) and DIGEST.fullmatch(scorecard[field])
+               for field in ("native_ci_observations_sha256", "native_governance_sha256")):
+        raise PilotVerificationFailure("Day 10 native CI and governance scorecard is absent or invalid.")
     if not isinstance(scorecard, dict) or not all(
         isinstance(scorecard.get(field), str) and DIGEST.fullmatch(scorecard[field])
         for field in ("pilot_capacity_artifact_sha256", "capacity_simulated_measurements_sha256",

@@ -60,6 +60,8 @@ def ready_files(tmp_path: Path, monkeypatch):
             "final_runtime_readbacks_artifact_sha256": "4" * 64,
             "sli_report_artifact_sha256": "5" * 64,
             "qualification_evidence_sha256": "a" * 64,
+            "native_ci_observations_sha256": "b" * 64,
+            "native_governance_sha256": "c" * 64,
             "sli_request_observations_sha256": "6" * 64,
             "sli_admitted_observations_sha256": "7" * 64,
             "sli_admitted_policy_sha256": "8" * 64,
@@ -823,3 +825,13 @@ def test_pilot_rejects_missing_original_scheduled_snapshot_digest(tmp_path, monk
     decision_path.write_text(json.dumps(decision), encoding="utf-8")
     with pytest.raises(pilot.PilotVerificationFailure, match="scorecard"):
         pilot.require_release_decision(rollout, decision_path, REV)
+
+
+@pytest.mark.parametrize("field", ["native_ci_observations_sha256", "native_governance_sha256"])
+@pytest.mark.parametrize("value", [None, "malformed"])
+def test_pilot_requires_exact_native_ci_and_governance_scorecard(tmp_path, monkeypatch, field, value):
+    rollout, path, decision = ready_files(tmp_path, monkeypatch)
+    decision["scorecard"][field] = value
+    path.write_text(json.dumps(decision))
+    with pytest.raises(pilot.PilotVerificationFailure, match="scorecard"):
+        pilot.require_release_decision(rollout, path, REV)
