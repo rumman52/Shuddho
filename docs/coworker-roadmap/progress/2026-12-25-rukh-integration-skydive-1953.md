@@ -1,40 +1,37 @@
-# CW-XX task contract
+# Rukh frontend-to-backend integration | PR #1228
 
-<!-- Copy once into docs/coworker-roadmap/progress/ following its README. -->
+## Current task and scope
 
-- Objective and user-visible behavior:
-- Dependency tasks and current evidence:
-- Base branch/SHA:
-- Work branch/PR:
-- Existing interfaces to reuse:
-- Exact files to create/modify:
-- New interface signatures / schema and compatibility:
-- Acceptance scenarios and assertions:
-- Reproduction / initial failure:
-- Expected failure outcomes:
-- Tests and required CI commands:
-- Secrets / owner / grant / approval / egress boundaries:
-- Budget / timeout / cancellation / revocation behavior:
-- Default-off gate and rollback:
-- External prerequisites:
-- Out of scope:
+- Connect the existing web-editor shell, standalone Coworker and Writing entry points, auth, FastAPI, PostgreSQL, private files and Temporal. Preserve plan boundaries, free local Bangla checks and explicit release controls.
+- Work branch `work/rukh-integration-20261225-skydive` against `main` at `ff87af83f84e733ddf623b62d408c525b44e5b10`. The combined tree at `3325b4dc` preserved all four Sky Dive paths and integrated the 87 disjoint paths from #1227 at `e2ff9559` with both histories. No separate merge is required. The original #1227 branch was left intact.
+- See the [runbook and API inventory](../../RUKH_INTEGRATION.md) for exact setup, ownership, deployment, tests, gates, rollback and operator dependencies. The [UI task note](2026-12-26-frontend-completion-ui01.md) records inherited changes. Use the PR description for final SHA and Actions evidence.
 
-## Completion evidence
+## Reproduction and resolution
 
-| Level | Status | Exact revision / evidence |
-| --- | --- | --- |
-| Implemented | Pending | |
-| Repository-verified | Pending | |
-| Staging-verified | Pending / not applicable | |
-| Production-qualified | Pending / not applicable | |
-| Activated | No | |
+| Failure observed | Fix and regression |
+| --- | --- |
+| SSE callbacks waited for EOF because the JSON timeout helper consumed a cloned response. | Keep a shared deadline but pass the stream directly to the consumer. A split Bangla delta arrives while the socket stays open. Abort terminates the reader with one dispatch. Server generation can continue. |
+| An API 404, SPA fallback or unrelated JSON could produce the wrong account behavior. The retry button refreshed the task list instead of the profile. | Validate the profile before legacy access, report unavailable service, and retry /me. See client and workspaceAccess tests. |
+| A failing skills response hid successful task reads. | Load tasks, documents and available formats independently. Block new draft uploads and creation until a supported catalog is ready. Keep retained tasks visible and retry data reads. |
+| The local default pointed to port 4000 even though the root dev command starts FastAPI on 8000. The ordinary Vercel proxy points at production. | Use the Vite /backend proxy, preserve explicit gateway configuration, supply a dedicated staging Vercel config and enforce isolated preview settings. |
+| No executable input adapter connected a trusted provisioning job to the private projection. | A single bounded stdin receipt binds an existing authenticated account, source, version, sequence and timestamps through publish_entitlement. No public writer, automatic registration grant, network billing lookup or default paid plan. |
+| Six simultaneous Trash retries returned inconsistent timestamps on a PostgreSQL session at UTC+06:00. | Serialize document dates as UTC. The original PostgreSQL run had one failure and 96 passes. The rerun including lifecycle regressions passed all 126 tests. |
 
-- Test pass/fail/skip counts:
-- Exact-head CI links:
-- Review findings and resolution:
-- Residual risks:
-- Next exact action:
-## Intake: Rukh frontend-to-backend integration
+## Evidence and remaining work
+
+| Level | Result |
+| --- | --- |
+| Implemented | Code, tests, config, runbook and local smoke harness in the same PR. No additional schema after 0075. |
+| Local verification | Clean locked install. JavaScript test runners reported 652 passing tests plus the standalone assertion scripts. The database and lifecycle run passed 126 tests. All 38 Temporal tests passed with the test server. |
+| Integration | The real FastAPI app on migrated disposable PostgreSQL returned JSON via Vite for health, deep health and version, 401 for signed-out /me, and a Bangla suggestion with LLM disabled. The separate proxy harness used signed fixture identities, a test model and a Temporal test worker. It verified duplicate append, SSE, history, project linking, file transfer, private artifact access and Bangla DOCX parsing. |
+| Repository verification | See current PR checks. Local Chromium launcher lacked the executable. Browser qualification requires the hosted CI run for the final commit. |
+| Staging and production | Blocked. No authorized hosted test identities, entitlement publisher mapping, approved live provider budget, matching preview or hosted deployment evidence. No production change, real provider transaction, customer grant, purchase or external action was made. |
+
+Next, verify the intended hosted revisions, schema and workers before running signed-in Free, Paid, Unknown, downgrade and account isolation journeys with an approved isolated cohort. Keep all unqualified capabilities closed. Preserve local checks and retained readback. Never mark fixture results as provider, storage, billing or deployment evidence.
+
+## Historical Sky Dive checkpoints
+
+### Intake: Rukh frontend-to-backend integration
 
 Scope: one dedicated integration branch and draft PR against main. Preserve owner isolation, approval and idempotency; no production deployment, real-world actions, purchases or customer-data deletion.
 
@@ -45,7 +42,7 @@ Evidence: source review only. AGENTS.md and the engineering skill were read. No 
 Candidate to reproduce: ConversationWorkspace polls history, activity and the list with Promise.all. An ancillary rejection may prevent applying successful history. Verify in a synthetic browser test before patching; preserve stale-response guards and surface failures.
 
 Next: reproduce the candidate, trace the remaining journeys and access rules, reconcile overlap, run exact-head CI and record staging evidence. This intake is not a release-readiness claim.
-## Conversation slice update
+### Conversation slice update
 Draft PR #1228, branch work/rukh-integration-20261225-skydive. This is partial implementation, not the complete integration brief. No production activation or scoped staging journey was performed.
 
 Synthetic fixture failures reproduced partial poll and post-send reload loss in CI #5849 and #5851. ConversationWorkspace now applies fulfilled results independently while preserving selection, revision and abort guards and surfacing failures.
@@ -59,7 +56,7 @@ PR #1227 remained open at e2ff955 when checked. Its changed-file filter had no m
 Remaining: trace the other brief journeys and migration graph, reconcile adjacent PR overlap, and verify a scoped preview and API with approved test identities, isolated data and provider budget. No live staging probe or journey was run. Do not merge or deploy this draft as complete.
 
 
-## Slow ancillary refresh update
+### Slow ancillary refresh update
 CI #5860 reproduced delayed polling history while synthetic activity was unresolved; #5861's frontend job passed test 247 after commit 6062901, but other jobs were cancelled. CI #5862 reproduced the analogous post-send reload delay. Commit 5859c11 applies guarded prompt history on reload while retaining eventual error signaling.
 
 On code head 5859c11, CI #5863 frontend tests and builds passed, including synthetic tests 247 and 248. Other jobs were still running when checked; coworker and PostgreSQL staging jobs were skipped. This is not live or staging evidence.

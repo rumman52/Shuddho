@@ -143,6 +143,8 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
   const [notice, setNotice] = useState("");
   const [connection, setConnection] = useState("");
   const [reload, setReload] = useState(0);
+  const [dataError, setDataError] = useState("");
+  const [catalogReady, setCatalogReady] = useState(false);
   const submission = useRef<{ fingerprint: string; key: string }>();
   const accountEmail = useRef(email);
   const notesInput = useRef<HTMLTextAreaElement>(null);
@@ -253,6 +255,8 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
   }, [refreshAccess]);
 
   useEffect(() => {
+    setDataError("");
+    setCatalogReady(false);
     // Free Chat must not depend on paid catalogs or task/document bootstrap.
     // An explicit history view may still load the owner's retained records.
     if (!workspace || profileOwner?.client !== client || profileOwner.email !== email ||
@@ -264,17 +268,29 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
       if (error instanceof WorkspaceError && error.status === 404) return { skills: [originalService], upload_formats: ["txt", "docx", "pdf"] };
       throw error;
     }) : Promise.resolve({ skills: [originalService], upload_formats: ["txt", "docx", "pdf"] });
-    Promise.all([client.list(controller.signal), client.documents(controller.signal), catalog]).then(([tasks, files, catalog]) => {
+    // A slow catalog must not delay retained history or active-task controls.
+    const failed = (error: unknown) => {
+      if (!controller.signal.aborted) setDataError(message(error));
+    };
+    catalog.then(result => {
       if (controller.signal.aborted) return;
-      setHistory(tasks.tasks); setDocuments(files.documents); setSkills(catalog.skills);
-      setUploadFormats((catalog.upload_formats ?? ["txt", "docx", "pdf"]).filter(format => ["txt", "docx", "pdf", "csv", "xlsx", "pptx"].includes(format)));
+      setSkills(result.skills);
+      setUploadFormats((result.upload_formats ?? ["txt", "docx", "pdf"]).filter(format => ["txt", "docx", "pdf", "csv", "xlsx", "pptx"].includes(format)));
+      setCatalogReady(access.canStartWork);
+    }).catch(failed);
+    client.documents(controller.signal).then(files => {
+      if (!controller.signal.aborted) setDocuments(files.documents);
+    }).catch(failed);
+    client.list(controller.signal).then(tasks => {
+      if (controller.signal.aborted) return;
+      setHistory(tasks.tasks);
       setSelected(current => {
         if (current && tasks.tasks.some(item => item.id === current)) return current;
         let saved = "";
         try { saved = sessionStorage.getItem("shuddho:coworker:" + workspace.account_id) ?? ""; } catch { /* Storage is optional. */ }
         return tasks.tasks.some(item => item.id === saved) ? saved : tasks.tasks[0]?.id ?? "";
       });
-    }).catch(error => { if (!controller.signal.aborted) setError(message(error)); });
+    }).catch(failed);
     return () => controller.abort();
   }, [client, email, reload, workspace?.account_id, profileOwner, access.canStartWork, view === "drafts"]);
 
@@ -303,7 +319,7 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (busy || !access.canStartWork) return;
+    if (busy || !access.canStartWork || !catalogReady || !activeSkill) return;
     setBusy("submit"); setError(""); setNotice("");
     const input = { ...(skillId === "report_email" ? {} : { skill_id: skillId }), instruction, notes, document_ids: selectedDocs, output_language: language === "custom" ? customLanguage : language,
       ...(skillId === "research" ? { research } : {}) };
@@ -386,6 +402,7 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
       </details>
     </header>
     {error && <div className="cw-error cw-banner" role="alert">{error} {!workspace && <button className="cw-text-button" onClick={refreshAccess}>Try again</button>}</div>}
+    {dataError && <div className="cw-error cw-banner" role="alert">{dataError} <button className="cw-text-button" type="button" onClick={() => setReload(value => value + 1)}>Retry workspace data</button></div>}
     {notice && <p className="cw-notice cw-banner" role="status">{notice}</p>}
     <div className={"rukh-cw-shell" + (view === "conversations" ? " rukh-cw-shell-chat" : "")}>
       {view !== "conversations" && <>
@@ -445,8 +462,8 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
           </select></label><p className="cw-fineprint">Research uses up to five pages. A date range excludes pages without a usable publication or update date.</p>
         </fieldset>}
         <label>Your notes{skillId !== "report_email" && " (optional)"}<textarea ref={notesInput} dir="auto" rows={8} maxLength={20000} value={notes} required={skillId === "report_email" && !selectedDocs.length} onChange={event => setNotes(event.target.value)} placeholder="Paste notes, useful facts, or details you would like your coworker to use…" /><span className="cw-field-meta">{notes.length.toLocaleString()} / 20,000 characters</span></label>
-        <label className="cw-upload">Add source files<input type="file" multiple accept={uploadFormats.map(format => "." + format).join(",")} disabled={!access.canStartWork || Boolean(busy) || selectedDocs.length >= 5 || !workspace} onChange={async event => {
-          if (!access.canStartWork) return;
+        <label className="cw-upload">Add source files<input type="file" multiple accept={uploadFormats.map(format => "." + format).join(",")} disabled={!access.canStartWork || !catalogReady || Boolean(busy) || selectedDocs.length >= 5 || !workspace} onChange={async event => {
+          if (!access.canStartWork || !catalogReady) return;
           const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = "";
           if (files.length + selectedDocs.length > 5) { setError("Use up to five source files per task."); return; }
           setBusy("upload"); setError("");
@@ -474,7 +491,7 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
         <OutputLanguagePicker choice={language} customTag={customLanguage}
           onChoice={setLanguage} onCustomTag={setCustomLanguage} />
         {activeSkill && skills.length > 1 && <p className="cw-output-formats">{activeSkill.output}</p>}
-        <button className="cw-primary" type="submit" disabled={!access.canStartWork || Boolean(busy) || !workspace || !activeSkill || skillId === "report_email" && !notes.trim() && selectedDocs.length === 0}>{busy === "submit" ? "Starting your task…" : skillId === "report_email" ? "Create report & email draft" : "Create draft"}<span aria-hidden="true">↗</span></button>
+        <button className="cw-primary" type="submit" disabled={!access.canStartWork || !catalogReady || Boolean(busy) || !workspace || !activeSkill || skillId === "report_email" && !notes.trim() && selectedDocs.length === 0}>{busy === "submit" ? "Starting your task…" : skillId === "report_email" ? "Create report & email draft" : "Create draft"}<span aria-hidden="true">↗</span></button>
         <p className="cw-fineprint">Once submitted, your task continues if you close this page. You review the results before using them.</p>
         {workspace && <p className="cw-usage">{workspace.usage.tasks_today} of {workspace.limits.daily_tasks} daily coworker tasks used</p>}
       </form>

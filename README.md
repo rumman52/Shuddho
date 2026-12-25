@@ -1,5 +1,7 @@
 # Shuddho
 
+For the combined Rukh AI workspace, follow the [integration runbook](docs/RUKH_INTEGRATION.md) for local setup, private plan provisioning, isolated staging and rollback.
+
 Shuddho is a global multilingual writing platform evolving into an AI coworker for everyday and professional work. Its existing Bangla rules, spelling, punctuation, spacing, and dictionary engines remain the foundation of the free writing experience.
 
 Writing review uses a configurable DeepSeek adapter. The default is `SHUDDHO_LLM_PROVIDER=deepseek` with `DEEPSEEK_MODEL=deepseek-flash`. Explicit `gemma` configuration remains supported for existing deployments and rollback.
