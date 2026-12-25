@@ -29,6 +29,9 @@ export type EditorCopyClient = {
 export type SavedEditorCopy = { documentId: string; versionId: string; sha256: string; name: string };
 
 export function editorDraftStorageKey(userId: string): string;
+export function readLocalEditorDraft(storage: StorageLike): string | null;
+export function writeLocalEditorDraft(storage: StorageLike, text: string): void;
+export function clearLocalEditorDraft(storage: StorageLike): void;
 export function readEditorDraft(storage: StorageLike, userId: string): EditorDraftRecord | null;
 export function writeEditorDraft(storage: StorageLike, userId: string, record: EditorDraftRecord): void;
 export function clearEditorDraft(storage: StorageLike, userId: string): void;

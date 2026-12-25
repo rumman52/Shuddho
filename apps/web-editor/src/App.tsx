@@ -751,25 +751,8 @@ export default function App({ initialText, onTextChange, documentTitle }: { init
         backendHealth,
       );
       setBackendMode(nextBackendMode);
-      const responseWarnings = Array.isArray(
-        normalizedResponse.runtime_warnings,
-      )
-        ? normalizedResponse.runtime_warnings.filter(Boolean)
-        : [];
-      const llmStatusMessage = friendlyLlmWarning(normalizedResponse as never);
-      const llmAccessSkipped = ["sign_in_required", "paid_access_required", "entitlement_unavailable", "auth_unavailable"]
-        .includes(String((normalizedResponse.llm as Record<string, unknown> | undefined)?.skip_reason ?? ""));
-      setStatus(
-        llmAccessSkipped && llmStatusMessage ? llmStatusMessage : responseSuggestions.length === 0
-          ? "Analysis complete — no issues found by the available checks."
-          : includeLLM
-            ? (llmStatusMessage ?? "AI review complete.")
-            : `${responseSuggestions.length} local suggestions ready`,
-      );
+      setStatus(describeAnalysisCompletion(normalizedResponse, includeLLM));
       setAnalysisState(responseSuggestions.length ? "success" : "empty");
-      if (!responseSuggestions.length && responseWarnings.length && !llmAccessSkipped) {
-        setStatus(`Analysis complete — no issues found. Backend warnings: ${responseWarnings.join(", ")}`);
-      }
       setTone(null);
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
@@ -2366,6 +2349,29 @@ export function deriveBackendModeAfterSuccessfulCheck(
     normalizeShallowHealthAfterSuccessfulCheck(health),
     deepHealth,
   );
+}
+
+export function describeAnalysisCompletion(
+  response: Partial<AnalyzeResponse>,
+  includeLLM: boolean,
+): string {
+  const suggestionCount = Array.isArray(response.suggestions)
+    ? response.suggestions.length
+    : 0;
+  const llmStatusMessage = friendlyLlmWarning(response as never);
+  const llmAccessSkipped = ["sign_in_required", "paid_access_required", "entitlement_unavailable", "auth_unavailable"]
+    .includes(String((response.llm as Record<string, unknown> | undefined)?.skip_reason ?? ""));
+  if (llmStatusMessage && (includeLLM || llmAccessSkipped)) {
+    return llmStatusMessage;
+  }
+  if (suggestionCount === 0) {
+    return includeLLM
+      ? "Analysis complete — no issues found by the available checks."
+      : "Local checks complete — no issues found by the available checks.";
+  }
+  return includeLLM
+    ? "AI review complete."
+    : `${suggestionCount} local suggestions ready`;
 }
 
 export function describeAnalyzeTextError(

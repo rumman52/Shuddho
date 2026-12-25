@@ -509,7 +509,7 @@ test("gatewayCheckToAnalyzeResponse uses empty arrays when warnings and suggesti
 });
 
 test("readStoredApiBaseUrl ignores localhost override on deployed host", () => {
-  const originalWindow = globalThis.window;
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
   const store = new Map<string, string>([
     ["shuddho-api-base-url", "http://127.0.0.1:4000"],
   ]);
@@ -529,10 +529,8 @@ test("readStoredApiBaseUrl ignores localhost override on deployed host", () => {
     assert.equal(readStoredApiBaseUrl(), null);
     assert.equal(store.has("shuddho-api-base-url"), false);
   } finally {
-    Object.defineProperty(globalThis, "window", {
-      value: originalWindow,
-      configurable: true,
-    });
+    if (originalWindow) Object.defineProperty(globalThis, "window", originalWindow);
+    else Reflect.deleteProperty(globalThis, "window");
   }
 });
 

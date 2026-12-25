@@ -8,7 +8,7 @@ import WritingAssistant from "../../web-editor/src/App";
 import ThemeToggle from "../../web-editor/src/components/ThemeToggle";
 import { ErrorBoundary } from "../../web-editor/src/components/ErrorBoundary";
 import { CoworkerClient, isTextArtifact, type Artifact, type CoworkerTask, type ConversationRecord, type SourceDocument } from "../../web-editor/src/coworker/client";
-import { clearEditorDraft, clearEditorOperations, readEditorDraft, readEditorOperation, verifyEditorCopy, writeEditorDraft, writeEditorOperation, type EditorDraftRecord, type SavedEditorCopy } from "./persistence.mjs";
+import { clearEditorDraft, clearEditorOperations, clearLocalEditorDraft, readEditorDraft, readEditorOperation, readLocalEditorDraft, verifyEditorCopy, writeEditorDraft, writeEditorOperation, writeLocalEditorDraft, type EditorDraftRecord, type SavedEditorCopy } from "./persistence.mjs";
 import { editorCopyFilename, handoffEditorCopy, requireEditorMetadata, saveEditorCopy, type HandoffAttempt, type SaveAttempt } from "./handoff";
 import { resolveWorkspaceAccess, type WorkspaceAccess } from "../../web-editor/src/coworker/workspaceAccess";
 import DocumentLifecyclePanel, { type DocumentLifecycleSupport } from "./DocumentLifecyclePanel";
@@ -52,6 +52,7 @@ export default function App() {
     : null, [coworkerEnabled]);
   const [session, setSession] = useState<Session | null>(null);
   const [authLoading, setAuthLoading] = useState(Boolean(auth));
+  const [authStateKnown, setAuthStateKnown] = useState(!auth);
   const [tasks, setTasks] = useState<CoworkerTask[]>([]);
   const [sourceDocuments, setSourceDocuments] = useState<SourceDocument[]>([]);
   const [documentsLoading, setDocumentsLoading] = useState(false);
@@ -84,6 +85,7 @@ export default function App() {
   const [originProjectId, setOriginProjectId] = useState<string | null>(() => typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("project") : null);
   const [originArtifactId, setOriginArtifactId] = useState<string | null>(null);
   const [restoredUserId, setRestoredUserId] = useState<string | null>(null);
+  const [localDraftRestored, setLocalDraftRestored] = useState(false);
   const draftRestored = Boolean(session?.user.id && restoredUserId === session.user.id);
   const [savedDocumentId, setSavedDocumentId] = useState("");
   const [savedVersionId, setSavedVersionId] = useState("");
@@ -109,6 +111,7 @@ export default function App() {
   const artifactQueryHandled = useRef(false);
   const lastSavedRecord = useRef<SavedEditorRecord | null>(null);
   const pendingSavedDocumentRef = useRef<PendingSavedDocument | null>(null);
+  const localSavedText = useRef<string | null>(null);
   const onTextChange = useCallback((value: string) => {
     if (currentEditorText.current !== value) {
       currentEditorText.current = value;
@@ -131,7 +134,8 @@ export default function App() {
       setSavedVersionId("");
       setSavedSha256("");
       setSavedDocumentName("");
-      setSaveStatus(value.trim() ? "Unsaved changes" : "");
+      setSaveStatus(value.trim() ? activeUserId.current === null && localSavedText.current === value
+        ? "Saved in this tab" : "Unsaved changes" : "");
     }
     setSaveError("");
   }, []);
@@ -229,6 +233,7 @@ export default function App() {
       activeUserId.current = data.session?.user.id ?? null;
       setSession(data.session);
       setAuthLoading(false);
+      setAuthStateKnown(!error);
       if (error) setLibraryError("Your sign-in session could not be restored. Open Coworker and sign in again.");
     }).catch(() => {
       if (alive && !observedAuthEvent) {
@@ -240,6 +245,7 @@ export default function App() {
       if (!alive) return;
       observedAuthEvent = true;
       setAuthLoading(false);
+      setAuthStateKnown(true);
       const nextOwner = next?.user.id ?? null;
       if (activeUserId.current !== nextOwner) {
         cancelPrivateFileRequest();
@@ -251,6 +257,8 @@ export default function App() {
         setInitialText("");
         setEditorOpen(!coworkerEnabled);
         setRestoredUserId(null);
+        setLocalDraftRestored(false);
+        localSavedText.current = null;
         setBusy("");
         setVersionTarget(null);
         setHistoryDocumentId("");
@@ -267,10 +275,17 @@ export default function App() {
   }, [auth, cancelPrivateFileRequest]);
 
   useEffect(() => {
+    // Restore once the complete auth result is known, including for an owner.
+    if (authLoading || !authStateKnown) return;
     const userId = session?.user.id ?? null;
+    setLocalDraftRestored(false);
+    localSavedText.current = null;
     draftGeneration.current++;
     setHandoffError("");
     const previousId = previousUserId.current;
+    if ((userId || previousId) && typeof window !== "undefined") {
+      try { clearLocalEditorDraft(window.sessionStorage); } catch { /* Never copy account text into local recovery. */ }
+    }
     if (previousId && previousId !== userId && typeof window !== "undefined") {
       try {
         clearEditorDraft(window.sessionStorage, previousId);
@@ -284,18 +299,32 @@ export default function App() {
     previousUserId.current = userId;
     setVersionTarget(null);
     if (!userId || typeof window === "undefined") {
+      let localText = previousId ? "" : currentEditorText.current;
+      let restoreError = "";
+      if (typeof window !== "undefined" && activeUserId.current === null) {
+        try {
+          // Prefer a new local edit made while the initial auth check waited.
+          // After leaving an account, start empty instead of restoring its text.
+          const storedText = previousId ? null : readLocalEditorDraft(window.sessionStorage);
+          localText = previousId ? "" : currentEditorText.current || storedText || "";
+          localSavedText.current = storedText === localText ? storedText : null;
+          setLocalDraftRestored(true);
+        } catch {
+          restoreError = "This browser could not restore the local draft in this tab. You can still write here.";
+        }
+      }
       setRestoredUserId(null);
-      currentEditorText.current = "";
-      setEditorText("");
-      setInitialText("");
+      currentEditorText.current = localText;
+      setEditorText(localText);
+      setInitialText(localText);
       setOpenedArtifact("");
       setOpenedArtifactId("");
       setSavedDocumentId("");
       setSavedVersionId("");
       setSavedSha256("");
       setSavedDocumentName("");
-      setSaveStatus("");
-      setSaveError("");
+      setSaveStatus(localText.trim() ? localSavedText.current === localText ? "Saved in this tab" : "Unsaved changes" : "");
+      setSaveError(restoreError);
       setPendingSavedDocument(null);
       pendingSavedDocumentRef.current = null;
       lastSavedRecord.current = null;
@@ -356,10 +385,27 @@ export default function App() {
       setSaveError("The editor draft could not be restored in this tab.");
     }
     setRestoredUserId(userId);
-  }, [session?.user.id]);
+  }, [session?.user.id, authLoading, authStateKnown]);
 
   useEffect(() => {
-    if (!session || !draftRestored || typeof window === "undefined") return;
+    if (typeof window === "undefined") return;
+    if (!session) {
+      if (authLoading || !authStateKnown || !localDraftRestored || activeUserId.current !== null
+        || openedArtifact || openedArtifactId || originConversationId || originProjectId || originArtifactId
+        || savedDocumentId || savedVersionId || savedSha256 || savedDocumentName || versionTarget) return;
+      try {
+        writeLocalEditorDraft(window.sessionStorage, editorText);
+        localSavedText.current = editorText;
+        setSaveStatus(editorText.trim() ? "Saved in this tab" : "");
+        setSaveError("");
+      } catch {
+        localSavedText.current = null;
+        setSaveStatus(editorText.trim() ? "Unsaved changes" : "");
+        setSaveError("This browser could not preserve the local draft in this tab. Keep this page open or copy your text.");
+      }
+      return;
+    }
+    if (!draftRestored) return;
     const record: EditorDraftRecord = {
       text: editorText,
       openedArtifact,
@@ -375,7 +421,7 @@ export default function App() {
     };
     try { writeEditorDraft(window.sessionStorage, session.user.id, record); }
     catch { setSaveError("This browser could not preserve the editor draft in this tab."); }
-  }, [session?.user.id, draftRestored, editorText, openedArtifact, openedArtifactId, originConversationId, originProjectId, originArtifactId, savedDocumentId, savedVersionId, savedSha256, savedDocumentName, versionTarget]);
+  }, [session?.user.id, authLoading, authStateKnown, draftRestored, localDraftRestored, editorText, openedArtifact, openedArtifactId, originConversationId, originProjectId, originArtifactId, savedDocumentId, savedVersionId, savedSha256, savedDocumentName, versionTarget]);
 
   useEffect(() => {
     if (!client) { setTasks([]); setLibraryLoading(false); return; }
@@ -1017,9 +1063,9 @@ export default function App() {
               <>
                 <button type="button" className="rukh-editor-back-button" onClick={backToDocuments}>← Documents</button>
                 {openedArtifact && <span className="rukh-opened-file" title={openedArtifact}>Editing {openedArtifact}</span>}
+                {saveStatus && <span className="rukh-editor-save-status" role="status">{saveStatus}</span>}
+                {saveError && <span className="rukh-editor-save-error" role="alert">{saveError}</span>}
                 {coworkerEnabled && <>
-                  {saveStatus && <span className="rukh-editor-save-status" role="status">{saveStatus}</span>}
-                  {saveError && <span className="rukh-editor-save-error" role="alert">{saveError}</span>}
                   {handoffError && <span className="rukh-editor-save-error" role="alert">{handoffError}</span>}
                   <button type="button" className="rukh-save-workspace-button" onClick={() => void saveToWorkspace()}
                     disabled={!canStartWork || !editorText.trim() || Boolean(busy) || saveStatus === "Verifying saved copy…" || (Boolean(savedDocumentId) && saveStatus === "Saved to workspace")}
@@ -1146,6 +1192,7 @@ export default function App() {
                 </div>
                 {documentsError && <p className="rukh-documents-message rukh-documents-message--error" role="alert">{documentsError}</p>}
                 {libraryError && <p className="rukh-documents-message rukh-documents-message--error" role="alert">{libraryError}</p>}
+                {!session && saveError && <p className="rukh-documents-message rukh-documents-message--error" role="alert">{saveError}</p>}
                 {notice && <p className="rukh-documents-message" role="status">{notice}</p>}
                 {authLoading || documentsLoading || libraryLoading ? (
                   <div className="rukh-document-empty-state" role="status">Loading your documents…</div>
