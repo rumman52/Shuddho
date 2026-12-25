@@ -1171,3 +1171,27 @@ test("post-send reload preserves history when activity fails", async () => {
     assert.match(JSON.stringify(tree.toJSON()), /Reconnecting to conversation history/);
   }, data);
 });
+
+
+test("admitted steering is acknowledged when refresh fails", async () => {
+  const data = fixture([{ ...record, message_sequence: 1 }]);
+  const message = { id: "message-steer", conversation_id: record.id, sequence: 1, text: "Prepare a report", selected_sources: [], resource_links: [{ resource_type: "agent_run", resource_id: "run-steer" }], created_at: timestamp };
+  let failed = false;
+  let steers = 0;
+  data.client.conversationHistory = async () => ({ items: [message] });
+  data.client.conversationActivityHistory = async () => {
+    if (failed) throw new Error("Activity unavailable");
+    return { items: [{ message_id: message.id, sequence: 1, run_id: "run-steer", state: "running", phase: "planning", cancel_requested: false, event_sequence: 4, steering_revision: 2, runtime_version: 3, updated_at: timestamp, detail: "Planning the report" }] };
+  };
+  Object.assign(data.client, { steerConversationAgent: async () => { steers++; failed = true; return { run_id: "run-steer", steering_revision: 3 }; } });
+  await mount(async tree => {
+    await act(async () => tree.root.findByProps({ "aria-label": "Steer Agent task" }).props.onClick());
+    const input = tree.root.findByProps({ "aria-label": "Instruction for Agent" });
+    await act(async () => input.props.onChange({ target: { value: "Prioritize the Bangla summary." } }));
+    const form = tree.root.findByProps({ "aria-label": "Steer Agent form" });
+    await act(async () => form.props.onSubmit({ preventDefault() {} }));
+    assert.equal(steers, 1);
+    assert.match(JSON.stringify(tree.toJSON()), /Instruction added/);
+    assert.match(JSON.stringify(tree.toJSON()), /Activity unavailable/);
+  }, data, {}, "?conversation=conversation-1");
+});
