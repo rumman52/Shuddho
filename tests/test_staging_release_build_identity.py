@@ -140,11 +140,13 @@ def test_worker_registry_persists_immutable_release_identity_columns():
     } <= columns
 
 
-def test_worker_runtime_identity_migration_is_the_single_alembic_head():
+def test_current_alembic_head_preserves_worker_runtime_identity_ancestry():
     from alembic.script import ScriptDirectory
     from services.coworker.migrate import migration_config
 
     script = ScriptDirectory.from_config(migration_config("sqlite:///:memory:"))
-    assert script.get_heads() == ["0074_chat_access_and_capacity"]
+    assert script.get_heads() == ["0075_document_lifecycle"]
+    assert script.get_revision("0075_document_lifecycle").down_revision == "0074_chat_access_and_capacity"
+    assert script.get_revision("0074_chat_access_and_capacity").down_revision == "0073_worker_runtime_identity"
     migration = script.get_revision("0073_worker_runtime_identity")
     assert migration.down_revision == "0072_merge_0071_heads"

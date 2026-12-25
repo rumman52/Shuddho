@@ -42,7 +42,7 @@ test("Writing Assistant exposes a document-library landing page with real docume
   assert.match(app, /Trash/);
   assert.match(app, /client\.documents\(/);
   assert.match(app, /client\.upload\(/);
-  assert.match(app, /client\.deleteDocument\(/);
+  assert.match(app, /client\.trashDocument\(/);
   assert.match(app, /client\.readTextDocument\(/);
 });
 

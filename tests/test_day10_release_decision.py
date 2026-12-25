@@ -2459,7 +2459,7 @@ def test_day10_cli_malformed_holdout_writes_private_nogo(tmp_path, field, bad, c
     assert "Traceback" not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("revision", ["0070", "0072_merge_0071_heads", "0073_worker_runtime_identity", "0074_unreviewed"])
+@pytest.mark.parametrize("revision", ["0070", "0072_merge_0071_heads", "0073_worker_runtime_identity", "0074_chat_access_and_capacity", "0074_unreviewed"])
 def test_day10_rejects_consistent_nonrelease_schema(monkeypatch, revision):
     rollout, artifacts = evidence(schema_revision=revision)
     result = decision(monkeypatch, rollout, artifacts)

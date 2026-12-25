@@ -1,0 +1,25 @@
+.rukh-designed-page .rukh-project-card[aria-pressed="true"] {
+  border-color: var(--rukh-green, #365b40);
+  box-shadow: 0 0 0 1px var(--rukh-green, #365b40);
+}
+.rukh-plugin-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 16px 0;
+}
+.rukh-plugin-detail-actions a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
+.rukh-plugin-status-error { margin-bottom: 20px; }
+.rukh-plugin-empty { padding: 28px 0; }
+.rukh-plugin-empty h2 { font-size: 18px; }
+.rukh-plugin-empty p { color: var(--rukh-muted, #6a6d65); }
+.rukh-plugin-detail:focus,
+.cw-connection[tabindex="-1"]:focus {
+  outline: 2px solid var(--rukh-green, #365b40);
+  outline-offset: 4px;
+}

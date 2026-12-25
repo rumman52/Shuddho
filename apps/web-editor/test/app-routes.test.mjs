@@ -54,3 +54,14 @@ test("provider OAuth callbacks reach the authenticated Coworker handler regardle
     assert.equal(getWorkspaceAppRoute(path, false), "coworker");
   }
 });
+
+test("account routes reach authentication and policy links have real pages", () => {
+  for (const path of ["/login", "/signin", "/signup", "/verify-email", "/forgot-password", "/reset-password", "/auth/callback"]) {
+    assert.equal(getWorkspaceAppRoute(path, false), "coworker");
+    assert.equal(getWorkspaceAppRoute(path + "/?returnTo=%2Ffly", true), "coworker");
+  }
+  for (const path of ["/terms", "/privacy"]) {
+    assert.equal(getWorkspaceAppRoute(path, false), "policy");
+    assert.equal(getWorkspaceAppRoute(path + "/", true), "policy");
+  }
+});

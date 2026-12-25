@@ -124,8 +124,8 @@ export async function saveEditorCopy(
 ): Promise<SavedEditorCopy> {
   assertCurrent();
   const previous = attempt.saved ?? input.saved;
-  // A fresh independent save still uses upload and the workspace manifest;
-  // reusing a previous version or handing off requires exact metadata.
+  // A fresh independent save verifies exact metadata when advertised, with a
+  // complete-manifest fallback for older APIs. Reuse and handoff require metadata.
   if (previous || requiresHandoffMetadata) {
     await requireEditorMetadata(client, "document", requiresHandoffMetadata
       ? "Editor handoff is unavailable on this server. You can still save a new independent workspace copy."
@@ -135,8 +135,17 @@ export async function saveEditorCopy(
   let project = await validateEditorOrigin(client, input.origin);
   assertCurrent();
   if (project) checkProjectSnapshot(attempt, project, checkpoint);
-  const saved = previous ? await verifyEditorCopy(client, previous, input.text)
-    : await persistEditorCopy(client, input.text, input.filename, attempt);
+  let saved: SavedEditorCopy;
+  if (previous) saved = await verifyEditorCopy(client, previous, input.text);
+  else {
+    try { saved = await persistEditorCopy(client, input.text, input.filename, attempt); }
+    catch (error) {
+      // Retain an accepted upload even when verification fails so reload cannot
+      // redirect this attempt to a different matching catalog document.
+      if (attempt.uploaded) { assertCurrent(); checkpoint(); }
+      throw error;
+    }
+  }
   assertCurrent();
   attempt.saved = saved;
   checkpoint();

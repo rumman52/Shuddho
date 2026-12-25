@@ -405,8 +405,8 @@ def collect(url: str, *, application_workload: bool = False, conversation_worklo
         if not isinstance(version, str) or not re.fullmatch(r"(?:17|18)[0-9]{4}", version):
             raise ValueError("FK plan evidence requires PostgreSQL 17 or 18")
         revision = db.execute("SELECT version_num FROM shuddho_coworker.cw_alembic_version ORDER BY version_num").fetchall()
-        if revision != [("0074_chat_access_and_capacity",)]:
-            raise ValueError("FK plan evidence requires single schema head 0074_chat_access_and_capacity")
+        if revision != [("0075_document_lifecycle",)]:
+            raise ValueError("FK plan evidence requires single schema head 0075_document_lifecycle")
         for table, constraint in FINDINGS:
             entry = {"table": table, "constraint": constraint}
             columns = None

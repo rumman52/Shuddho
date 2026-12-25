@@ -8,6 +8,7 @@ import type {
   GitHubRepositoryFile,
   GitHubRepositoryTree,
 } from "./client";
+import { GITHUB_REPOSITORY_PANEL_ID } from "./pluginNavigation";
 import "./fly-repository-panel.css";
 
 type Props = {
@@ -16,6 +17,7 @@ type Props = {
   onProjectChange: (projectId: string) => void;
   onBindingChange: (binding: GitHubRepositoryBinding | null) => void;
   onImportFiles: (files: GitHubRepositoryFile[]) => Promise<void>;
+  focusOnEntry?: boolean;
 };
 
 const MAX_IMPORT_FILES = 8;
@@ -47,6 +49,7 @@ export default function FlyRepositoryPanel({
   onProjectChange,
   onBindingChange,
   onImportFiles,
+  focusOnEntry = false,
 }: Props) {
   const { canStartWork } = useWorkspaceAccess();
   const [enabled, setEnabled] = useState<boolean | null>(null);
@@ -65,6 +68,15 @@ export default function FlyRepositoryPanel({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [confirmRevoke, setConfirmRevoke] = useState(false);
   const callbackHandled = useRef(false);
+  const panel = useRef<HTMLElement>(null);
+  const entryFocused = useRef(false);
+
+  useEffect(() => {
+    if (!focusOnEntry || enabled === null || entryFocused.current || !panel.current) return;
+    panel.current.scrollIntoView({ block: "nearest" });
+    panel.current.focus({ preventScroll: true });
+    entryFocused.current = true;
+  }, [focusOnEntry, enabled]);
 
   useEffect(() => {
     let alive = true;
@@ -335,14 +347,14 @@ export default function FlyRepositoryPanel({
     }
   }
 
-  return <section className="rukh-fly-github" aria-label="GitHub repository">
+  return <section ref={panel} id={GITHUB_REPOSITORY_PANEL_ID} className="rukh-fly-github" aria-label="GitHub repository" tabIndex={-1}>
     <div className="rukh-fly-github-heading">
       <div><span>REPOSITORY</span><strong>GitHub</strong></div>
       {binding && <span className="rukh-fly-github-connected">Connected</span>}
     </div>
     {enabled === null && <p className="rukh-fly-github-muted" role="status">Checking GitHub integration…</p>}
     {enabled === false && <p className="rukh-fly-github-muted">GitHub App integration is not configured in this deployment. Fly's local editor remains available.</p>}
-    {enabled === true && !projectId && <p className="rukh-fly-github-muted">Select or create a Fly project before connecting a repository.</p>}
+    {enabled === true && !projectId && <p className="rukh-fly-github-muted">Choose a project above, or <a href="/coworker?view=projects">create a project</a>, before connecting a repository.</p>}
     {enabled === true && projectId && !binding && !pickerOpen && installations.length === 0 && <>
       <p className="rukh-fly-github-muted">Connect a GitHub App installation to browse files from a repository you can access.</p>
       <button type="button" className="rukh-fly-github-primary" onClick={() => void connectGitHub()} disabled={!canStartWork || Boolean(busy)}>

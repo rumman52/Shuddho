@@ -7,6 +7,8 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const outdir = join(root, ".test-dist");
 const tests = [
   "test/app-routes.test.mjs",
+  "test/auth-config.test.mjs",
+  "test/policy-page.test.tsx",
   "test/rukh-home.test.tsx",
   "test/editor-feature-gate.test.tsx",
   "test/coworker-app-navigation.test.tsx",
@@ -84,6 +86,8 @@ for (const testFile of tests) {
       "import.meta.env.VITE_COWORKER_ENABLED": JSON.stringify(["test/editor-workspace-layout.test.tsx", "test/rukh-responsive-ui.test.tsx"].includes(testFile) ? "true" : "false"),
       "import.meta.env.VITE_SUPABASE_URL": '""',
       "import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY": '""',
+      "import.meta.env.VITE_TERMS_URL": '""',
+      "import.meta.env.VITE_PRIVACY_URL": '""',
       "import.meta.env.VITE_COWORKER_API_BASE_URL": '"/backend"',
       "import.meta.env.VITE_COWORKER_APP_URL": '"/coworker"',
       "import.meta.env.VITE_EDITOR_APP_URL": '"/writing"',

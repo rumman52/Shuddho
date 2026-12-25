@@ -20,6 +20,7 @@ from .models import (
 )
 from .provider_capacity import acquire_provider_lease, release_provider_lease, settle_provider_lease
 from .access_policy import require_work_access
+from .document_lifecycle import DocumentLifecycleRepository, current_document_version, require_available, version_conflict
 from .worker_claims import (
     add_worker_claim,
     complete_worker_claim as finish_dispatch_claim,
@@ -67,7 +68,7 @@ def lock_account_reference(db, owner: str) -> bool:
     ).with_for_update(read=True, key_share=True)) is not None
 
 
-class Repository:
+class Repository(DocumentLifecycleRepository):
     def __init__(self, sessions, settings: Settings):
         self.sessions = sessions
         self.settings = settings
@@ -1241,8 +1242,9 @@ class Repository:
             if idempotency_key:
                 document = db.get(Document, document_id)
                 if document is not None:
-                    versions = list(db.scalars(select(DocumentVersion).where(DocumentVersion.document_id == document_id)))
-                    version = versions[0] if len(versions) == 1 else None
+                    version = db.scalar(select(DocumentVersion).where(
+                        DocumentVersion.document_id == document_id, DocumentVersion.version == 1,
+                    ))
                     if (
                         document.owner_id != owner or document.deleted
                         or document.filename != request.filename
@@ -1276,16 +1278,23 @@ class Repository:
     def _document_dto(self, document, version):
         return {"id": document.id, "version_id": version.id, "filename": document.filename,
                 "kind": version.kind, "byte_size": version.byte_size, "sha256": version.sha256,
-                "state": version.state, "created_at": iso(document.created_at), "expires_at": iso(version.expires_at)}
+                "state": version.state, "created_at": iso(version.created_at or document.created_at), "expires_at": iso(version.expires_at),
+                "version": version.version, "revision": document.lifecycle_revision,
+                "trashed_at": iso(document.trashed_at) if document.trashed_at else None,
+                "restorable": version.state == "uploaded" and aware(version.expires_at) > utcnow()}
 
-    def get_upload(self, owner, document_id):
+    def get_upload(self, owner, document_id, version_id=None):
         with self.sessions() as db:
             document = db.scalar(select(Document).where(Document.id == document_id, Document.owner_id == owner, Document.deleted.is_(False)))
             if document is None:
                 raise not_found()
+            current = current_document_version(db, document_id, owner)
             version = db.scalar(select(DocumentVersion).where(
                 DocumentVersion.document_id == document_id, DocumentVersion.owner_id == owner,
-            ))
+                DocumentVersion.id == version_id,
+            )) if version_id else current or db.scalar(select(DocumentVersion).where(
+                DocumentVersion.document_id == document_id, DocumentVersion.owner_id == owner,
+            ).order_by(DocumentVersion.version.desc()).limit(1))
             if version is None:
                 raise not_found()
             if (
@@ -1295,13 +1304,32 @@ class Repository:
                 raise CoworkerError(
                     "upload_expired", "This upload is no longer available. Please select the file again.", 410,
                 )
-            return self._document_dto(document, version) | {"object_key": version.object_key}
+            return self._version_dto(document, version, current) | {"object_key": version.object_key}
 
-    def finish_upload(self, owner, document_id):
+    def get_initial_upload(self, owner, document_id):
+        # The legacy PUT route belongs to document creation. Its lost-response
+        # retry must never select a later revision of the same document.
+        with self.sessions() as db:
+            version_id = db.scalar(select(DocumentVersion.id).where(
+                DocumentVersion.document_id == document_id,
+                DocumentVersion.owner_id == owner, DocumentVersion.version == 1,
+            ))
+        if version_id is None:
+            raise not_found()
+        return self.get_upload(owner, document_id, version_id)
+
+    def finish_upload(self, owner, document_id, version_id=None):
         with self.sessions.begin() as db:
-            version = db.scalar(select(DocumentVersion).where(DocumentVersion.document_id == document_id, DocumentVersion.owner_id == owner).with_for_update())
-            document = db.get(Document, document_id)
-            if version is None or document is None or document.deleted:
+            self._account(db, owner)
+            document = self._owned_document(db, owner, document_id)
+            current = current_document_version(db, document_id, owner)
+            version = db.scalar(select(DocumentVersion).where(
+                DocumentVersion.document_id == document_id, DocumentVersion.owner_id == owner,
+                DocumentVersion.id == version_id,
+            ).with_for_update()) if version_id else current or db.scalar(select(DocumentVersion).where(
+                DocumentVersion.document_id == document_id, DocumentVersion.owner_id == owner,
+            ).order_by(DocumentVersion.version.desc()).limit(1).with_for_update())
+            if version is None:
                 raise not_found()
             if (
                 version.state in {"expired", "revoked", "purged"}
@@ -1311,16 +1339,40 @@ class Repository:
                     "upload_expired", "This upload is no longer available. Please select the file again.", 410,
                 )
             if version.state != "uploaded":
+                if version.base_version_id:
+                    self.require_document_lifecycle()
+                require_work_access(db, self.settings, owner, operation="document.create")
+                if version.base_version_id and (current is None or current.id != version.base_version_id):
+                    raise version_conflict()
+                if version.restored_from_version_id:
+                    source = db.scalar(select(DocumentVersion).where(
+                        DocumentVersion.id == version.restored_from_version_id,
+                        DocumentVersion.document_id == document_id, DocumentVersion.owner_id == owner,
+                    ).with_for_update())
+                    if source is None:
+                        raise not_found()
+                    require_available(source)
+                    if source.state != "uploaded" or source.sha256 != version.sha256 or source.byte_size != version.byte_size:
+                        raise version_conflict()
+                    version.expires_at = min(aware(version.expires_at), aware(source.expires_at))
                 version.state = "uploaded"
+                version.published_at = utcnow()
+                document.lifecycle_revision += 1
                 self._audit(db, owner, document_id, "upload_completed")
-            return self._document_dto(document, version)
+                current = current_document_version(db, document_id, owner)
+            return self._version_dto(document, version, current)
 
     def list_documents(self, owner):
         with self.sessions() as db:
-            rows = db.execute(select(Document, DocumentVersion).join(DocumentVersion, Document.id == DocumentVersion.document_id).where(
-                Document.owner_id == owner, Document.deleted.is_(False), DocumentVersion.state == "uploaded",
+            documents = db.scalars(select(Document).where(
+                Document.owner_id == owner, Document.deleted.is_(False),
             ).order_by(Document.created_at.desc()).limit(100))
-            return [self._document_dto(document, version) for document, version in rows]
+            result = []
+            for document in documents:
+                version = current_document_version(db, document.id, owner)
+                if version is not None and version.state == "uploaded":
+                    result.append(self._version_dto(document, version, version))
+            return result
 
     def delete_document(self, owner, document_id):
         with self.sessions.begin() as db:
@@ -1329,12 +1381,13 @@ class Repository:
             if document is None:
                 raise not_found()
             versions = db.scalars(select(DocumentVersion).where(DocumentVersion.document_id == document_id)).all()
-            version_ids = {value.id for value in versions}
-            active = db.scalars(select(Task).where(Task.owner_id == owner, Task.state.not_in(TERMINAL)))
-            if any(version_ids.intersection(value.input_versions) for value in active):
-                raise CoworkerError("document_in_use", "This source is used by an active task. Wait for it to finish or cancel it first.", 409)
-            if not document.deleted:
+            # Preserve permanent deletion's existing Task-only protection.
+            # Agent context must still observe immediate source revocation.
+            self._require_document_idle(db, owner, document_id, include_agents=False)
+            if not document.deleted or document.trashed_at is not None:
                 document.deleted = True
+                document.trashed_at = None
+                document.lifecycle_revision += 1
                 for version in versions:
                     version.expires_at = utcnow()
                 self._audit(db, owner, document_id, "source_deletion_requested")
@@ -1585,11 +1638,12 @@ class Repository:
             for document_id in request.document_ids:
                 row = db.execute(select(DocumentVersion, Document).join(Document, DocumentVersion.document_id == Document.id).where(
                     Document.id == str(document_id), Document.owner_id == owner, Document.deleted.is_(False),
-                    DocumentVersion.owner_id == owner, DocumentVersion.state == "uploaded",
-                )).first()
+                    DocumentVersion.owner_id == owner,
+                    or_(DocumentVersion.state.in_(["uploaded", "revoked"]), DocumentVersion.published_at.is_not(None)),
+                ).order_by(DocumentVersion.version.desc()).limit(1)).first()
                 if row is None:
                     raise not_found()
-                if row[0].expires_at is not None and aware(row[0].expires_at) <= admitted_at:
+                if row[0].state != "uploaded" or row[0].expires_at is not None and aware(row[0].expires_at) <= admitted_at:
                     raise CoworkerError(
                         "source_expired",
                         "A selected source is no longer available. Please select it again.",
@@ -2316,15 +2370,29 @@ class Repository:
         for version_id in ids:
             with self.sessions.begin() as db:
                 owner = db.scalar(select(DocumentVersion.owner_id).where(DocumentVersion.id == version_id))
-                account = self._account(db, owner)
+                account = db.scalar(select(Account).where(Account.id == owner).with_for_update()) if owner else None
+                # Account erasure may win after the candidate snapshot. Its
+                # object deletion already owns cleanup; skip the vanished row.
+                if account is None:
+                    continue
                 version = db.scalar(select(DocumentVersion).where(DocumentVersion.id == version_id).with_for_update())
+                if version is None or version.state == "purged" or aware(version.expires_at) >= utcnow() - timedelta(minutes=2):
+                    continue
                 document = db.get(Document, version.document_id)
                 if version.state == "uploaded" and not document.deleted:
                     continue
                 if version.state != "expired":
-                    account.storage_bytes -= version.byte_size
+                    account.storage_bytes = max(0, account.storage_bytes - version.byte_size)
+                    # A previous writer may have inserted an uploaded row
+                    # without the additive marker after migration. Preserve its
+                    # committed identity before cleanup changes its state.
+                    if version.state in {"uploaded", "revoked"} and version.published_at is None:
+                        version.published_at = version.created_at or document.created_at
                     version.state = "expired"
-                    document.deleted = True
+                    # An abandoned edit reservation cannot delete an existing
+                    # document or the versions pinned by completed/active work.
+                    if current_document_version(db, document.id, owner) is None:
+                        document.deleted = True
                 keys.append(version.object_key)
         return keys
 

@@ -469,7 +469,12 @@ export type Workspace = {
   account_id: string; workspace_name: string; preferences: { language?: string; writing_goal?: string; tone_goal?: string; personal_dictionary?: string[] };
   usage: { tasks_today: number }; limits: { daily_tasks: number; upload_bytes: number };
 };
-export type SourceDocument = { id: string; version_id?: string; filename: string; kind?: string; state: string; byte_size: number; sha256?: string; created_at?: string };
+export type SourceDocument = {
+  id: string; version_id?: string; filename: string; kind?: string; state: string;
+  byte_size: number; sha256?: string; created_at?: string; expires_at?: string;
+  version?: number; current_version?: boolean; revision?: number;
+  trashed_at?: string | null; restorable?: boolean;
+};
 export type TaskInput = { skill_id?: SkillId; instruction: string; notes: string; document_ids: string[]; output_language: string; research?: ResearchOptions };
 export type ProgressEvent = { sequence: number; state: TaskState; phase: string; message: string };
 export const terminal = (state: TaskState) => ["completed", "needs_input", "failed", "cancelled"].includes(state);
@@ -635,6 +640,8 @@ export class CoworkerClient {
         weekly_briefing_create?: boolean;
         document_metadata?: boolean;
         artifact_metadata?: boolean;
+        document_versions?: boolean;
+        document_trash?: boolean;
       };
     }>("/api/v1/runtime-manifest?editor_route_support=true", { signal });
   }
@@ -1011,7 +1018,38 @@ export class CoworkerClient {
   skills(signal?: AbortSignal) { return this.json<{ skills: WorkSkill[]; upload_formats?: string[] }>("/api/v1/skills", { signal }); }
   list(signal?: AbortSignal) { return this.json<{ tasks: CoworkerTask[] }>("/api/v1/tasks", { signal }); }
   documents(signal?: AbortSignal) { return this.json<{ documents: SourceDocument[] }>("/api/v1/documents", { signal }); }
-  deleteDocument(id: string) { return this.json<{ message: string }>(`/api/v1/documents/${identifier(id)}`, { method: "DELETE" }); }
+  deleteDocument(id: string, signal?: AbortSignal) { return this.json<{ message: string }>(`/api/v1/documents/${identifier(id)}`, { method: "DELETE", signal }); }
+  documentVersions(id: string, signal?: AbortSignal) {
+    return this.json<{ document_id: string; versions: SourceDocument[] }>(`/api/v1/documents/${identifier(id)}/versions`, { signal });
+  }
+  trashedDocuments(signal?: AbortSignal) {
+    return this.json<{ documents: SourceDocument[] }>("/api/v1/documents/trash", { signal });
+  }
+  private lifecycleHeaders(key: string) {
+    if (!/^[A-Za-z0-9_.:-]{8,128}$/.test(key)) throw new WorkspaceError("The document request key is invalid.");
+    return { "Content-Type": "application/json", "Idempotency-Key": key };
+  }
+  private transitionDocument(source: SourceDocument, operation: "trash" | "restore", key: string, signal?: AbortSignal) {
+    if (!Number.isSafeInteger(source.revision) || source.revision! < 1 || !source.version_id) {
+      throw new WorkspaceError("Reload this document's current details before trying again.");
+    }
+    return this.json<SourceDocument>(`/api/v1/documents/${identifier(source.id)}/${operation}`, {
+      method: "POST", headers: this.lifecycleHeaders(key), signal,
+      body: JSON.stringify({ expected_version_id: identifier(source.version_id), expected_revision: source.revision }),
+    });
+  }
+  trashDocument(source: SourceDocument, key: string, signal?: AbortSignal) {
+    return this.transitionDocument(source, "trash", key, signal);
+  }
+  restoreTrashedDocument(source: SourceDocument, key: string, signal?: AbortSignal) {
+    return this.transitionDocument(source, "restore", key, signal);
+  }
+  restoreDocumentVersion(id: string, versionId: string, expectedVersionId: string, key: string, signal?: AbortSignal) {
+    return this.json<SourceDocument>(`/api/v1/documents/${identifier(id)}/versions/${identifier(versionId)}/restore`, {
+      method: "POST", headers: this.lifecycleHeaders(key), signal,
+      body: JSON.stringify({ expected_version_id: identifier(expectedVersionId) }),
+    });
+  }
   task(id: string, signal?: AbortSignal) { return this.json<CoworkerTask>(`/api/v1/tasks/${identifier(id)}`, { signal }); }
   cancel(id: string) { return this.json<CoworkerTask>(`/api/v1/tasks/${identifier(id)}/cancel`, { method: "POST" }); }
   connections(signal?: AbortSignal) { return this.json<{ enabled: boolean; reads_enabled: boolean; reminders_enabled: boolean; document_sharing_enabled: boolean; threading_enabled: boolean; social_publishing_enabled: boolean; personal_transactions_enabled: boolean; restaurant_reservations_enabled: boolean; transaction_operations?: string[]; connections: ConnectedAccount[] }>("/api/v1/connections", { signal }); }
@@ -1392,7 +1430,7 @@ export class CoworkerClient {
     return this.json<ArtifactDetail>(`/api/v1/artifacts/${identifier(id)}`, { signal });
   }
 
-  async upload(file: File, idempotencyKey?: string): Promise<SourceDocument> {
+  private async uploadMetadata(file: File, idempotencyKey?: string) {
     if (!/\.(txt|docx|pdf|csv|xlsx|pptx)$/i.test(file.name) || file.size < 0 ||
       (file.size === 0 && !/\.txt$/i.test(file.name)) || file.size > 8 * 1024 * 1024) {
       throw new WorkspaceError("Choose a TXT, DOCX, PDF, CSV, XLSX, or PPTX file up to 8 MB.");
@@ -1402,9 +1440,30 @@ export class CoworkerClient {
     if (idempotencyKey !== undefined && !/^[A-Za-z0-9_.:-]{8,128}$/.test(idempotencyKey)) {
       throw new WorkspaceError("The upload request key is invalid.");
     }
-    const document = await this.json<SourceDocument>("/api/v1/documents", { method: "POST", headers: { "Content-Type": "application/json", ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}) },
-      body: JSON.stringify({ filename: file.name, byte_size: file.size, sha256 }) });
-    return (await this.response(`/api/v1/documents/${identifier(document.id)}/content`, { method: "PUT", body: file }, 40000)).json();
+    return { filename: file.name, byte_size: file.size, sha256 };
+  }
+
+  async upload(file: File, idempotencyKey?: string, signal?: AbortSignal): Promise<SourceDocument> {
+    const metadata = await this.uploadMetadata(file, idempotencyKey);
+    signal?.throwIfAborted();
+    const source = await this.json<SourceDocument>("/api/v1/documents", { method: "POST", signal,
+      headers: { "Content-Type": "application/json", ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}) },
+      body: JSON.stringify(metadata) });
+    return (await this.response(`/api/v1/documents/${identifier(source.id)}/content`, { method: "PUT", body: file, signal }, 40000)).json();
+  }
+
+  async uploadDocumentVersion(id: string, file: File, expectedVersionId: string, key: string, signal?: AbortSignal): Promise<SourceDocument> {
+    const path = `/api/v1/documents/${identifier(id)}/versions`;
+    const headers = this.lifecycleHeaders(key);
+    const metadata = await this.uploadMetadata(file, key);
+    signal?.throwIfAborted();
+    const version = await this.json<SourceDocument>(path, { method: "POST", headers, signal,
+      body: JSON.stringify({ ...metadata, expected_version_id: identifier(expectedVersionId) }) });
+    // Replaying a completed operation must not PUT bytes again or republish it
+    // as the current revision after another save has already completed.
+    if (version.state === "uploaded") return version;
+    if (!version.version_id) throw new WorkspaceError("The version reservation did not return a version identity.");
+    return (await this.response(`${path}/${identifier(version.version_id)}/content`, { method: "PUT", body: file, signal }, 40000)).json();
   }
 
   /**
@@ -1412,7 +1471,16 @@ export class CoworkerClient {
    * content route. The server rechecks ownership and object integrity; the
    * browser independently verifies the returned bytes before decoding UTF-8.
    */
-  async readTextDocument(source: SourceDocument, signal?: AbortSignal): Promise<string> {
+  readTextDocument(source: SourceDocument, signal?: AbortSignal): Promise<string> {
+    return this.readDocumentText(source, `/api/v1/documents/${identifier(source.id)}/content`, signal);
+  }
+
+  readTextDocumentVersion(source: SourceDocument, signal?: AbortSignal): Promise<string> {
+    if (!source.version_id) throw new WorkspaceError("Select a saved document version to preview.");
+    return this.readDocumentText(source, `/api/v1/documents/${identifier(source.id)}/versions/${identifier(source.version_id)}/content`, signal);
+  }
+
+  private async readDocumentText(source: SourceDocument, path: string, signal?: AbortSignal): Promise<string> {
     if ((source.kind && source.kind !== "txt") || !source.filename.toLowerCase().endsWith(".txt")) {
       throw new WorkspaceError("Only plain-text TXT files can be opened in the editor.");
     }
@@ -1422,14 +1490,14 @@ export class CoworkerClient {
     if (!source.sha256 || !/^[a-f0-9]{64}$/i.test(source.sha256)) {
       throw new WorkspaceError("This file is missing a valid integrity checksum.");
     }
-    const id = identifier(source.id);
-    const response = await this.response(`/api/v1/documents/${id}/content`, { signal });
+    const response = await this.response(path, { signal });
     const bytes = await response.arrayBuffer();
     if (bytes.byteLength !== source.byte_size) {
       throw new WorkspaceError("The downloaded file size does not match its saved metadata.");
     }
     const digest = await crypto.subtle.digest("SHA-256", bytes);
     const actual = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+    signal?.throwIfAborted();
     if (actual !== source.sha256.toLowerCase()) {
       throw new WorkspaceError("The downloaded file failed its integrity check. Upload it again.");
     }
@@ -1441,7 +1509,16 @@ export class CoworkerClient {
   }
 
   /** Download a source document through the same-origin owner-authenticated route. */
-  async downloadSourceDocument(source: SourceDocument, signal?: AbortSignal): Promise<void> {
+  downloadSourceDocument(source: SourceDocument, signal?: AbortSignal): Promise<void> {
+    return this.downloadDocumentContent(source, `/api/v1/documents/${identifier(source.id)}/content`, signal);
+  }
+
+  downloadDocumentVersion(source: SourceDocument, signal?: AbortSignal): Promise<void> {
+    if (!source.version_id) throw new WorkspaceError("Select a saved document version to download.");
+    return this.downloadDocumentContent(source, `/api/v1/documents/${identifier(source.id)}/versions/${identifier(source.version_id)}/content`, signal);
+  }
+
+  private async downloadDocumentContent(source: SourceDocument, path: string, signal?: AbortSignal): Promise<void> {
     const emptyText = source.filename.toLowerCase().endsWith(".txt") && (!source.kind || source.kind === "txt");
     if (!Number.isSafeInteger(source.byte_size) || source.byte_size < 0 ||
       (source.byte_size === 0 && !emptyText) || source.byte_size > MAX_SOURCE_DOCUMENT_BYTES) {
@@ -1450,13 +1527,18 @@ export class CoworkerClient {
     if (source.sha256 && !/^[a-f0-9]{64}$/i.test(source.sha256)) {
       throw new WorkspaceError("This file is missing a valid integrity checksum.");
     }
-    const id = identifier(source.id);
-    const response = await this.response(`/api/v1/documents/${id}/content`, { signal });
+    const response = await this.response(path, { signal });
     const blob = await response.blob();
     signal?.throwIfAborted();
     if (blob.size !== source.byte_size) {
       throw new WorkspaceError("The downloaded file size does not match its saved metadata.");
     }
+    if (source.sha256) {
+      const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+      const actual = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+      if (actual !== source.sha256.toLowerCase()) throw new WorkspaceError("The downloaded file failed its integrity check.");
+    }
+    signal?.throwIfAborted();
     const href = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = href;

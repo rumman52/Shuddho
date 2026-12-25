@@ -5,51 +5,121 @@ import { RukhCompanionMark } from "./CoworkerWelcome";
 import CoworkerEntry from "./CoworkerEntry";
 import CoworkerWorkspace from "./CoworkerWorkspace";
 import { CoworkerClient } from "./client";
+import { authCallbackError, authDestination, authModeFromPath, authPageUrl, safeAuthReturnTo, type AuthMode } from "./authNavigation";
 
 const ENTRY_DRAFT_STORAGE_KEY = "rukh-coworker-entry-draft:v1";
+const RESEND_DELAY_MS = 60_000;
+type AuthOutcome = { kind: "signup" | "reset"; email: string } | { kind: "password-saved" | "link-error" };
 
-export type CoworkerGateProps = {
-  authClientFactory?: typeof getRukhAuthClient;
-};
+function browserLocation() {
+  return typeof window === "undefined"
+    ? { pathname: "/", search: "", hash: "", origin: "https://rukh.invalid" }
+    : { pathname: String(window.location?.pathname ?? "/"), search: String(window.location?.search ?? ""), hash: String(window.location?.hash ?? ""), origin: window.location.origin };
+}
+
+function PasswordEye({ visible }: { visible: boolean }) {
+  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z" /><circle cx="12" cy="12" r="3" />{visible && <path d="m3 3 18 18" />}</svg>;
+}
+
+export type CoworkerGateProps = { authClientFactory?: typeof getRukhAuthClient };
 
 export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: CoworkerGateProps = {}) {
   const auth = useMemo(
     () => authClientFactory(import.meta.env.VITE_SUPABASE_URL, import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY),
     [authClientFactory],
   );
+  const [initialLocation] = useState(browserLocation);
+  const [initialCallbackError] = useState(() => authCallbackError(initialLocation.pathname, initialLocation.search, initialLocation.hash));
+  const initialMode = authModeFromPath(initialLocation.pathname);
+  const [destination, setDestination] = useState(() => authDestination(initialLocation.pathname, initialLocation.search, initialLocation.origin));
+  const destinationRef = useRef(destination);
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(Boolean(auth));
-  const [mode, setMode] = useState<"signin" | "signup" | "reset" | "recovery">("signin");
+  const [mode, setMode] = useState<AuthMode>(initialMode ?? "signin");
+  const modeRef = useRef<AuthMode>(initialMode ?? "signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [confirmation, setConfirmation] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState(initialCallbackError ?? "");
   const [notice, setNotice] = useState("");
+  const [outcome, setOutcome] = useState<AuthOutcome | null>(initialCallbackError ? { kind: "link-error" } : null);
+  const [recoveryReady, setRecoveryReady] = useState(false);
+  const recoveryReadyRef = useRef(false);
+  const [resendAfter, setResendAfter] = useState(0);
+  const resendAfterRef = useRef(0);
+  const [remainingSeconds, setRemainingSeconds] = useState(0);
   const [draft, setDraft] = useState(() => {
     try { return typeof window === "undefined" ? "" : window.sessionStorage.getItem(ENTRY_DRAFT_STORAGE_KEY) ?? ""; }
     catch { return ""; }
   });
   const draftOwner = useRef<string | null>(null);
+  const operation = useRef(0);
+  const operationPending = useRef(false);
+  const mounted = useRef(true);
+  const [entryError, setEntryError] = useState("");
+  const [authOpen, setAuthOpen] = useState(Boolean(initialMode || initialCallbackError));
+  const [redirecting, setRedirecting] = useState(false);
+  const activeAuthFlow = useRef(Boolean(initialMode));
+  const destinationPath = destination.split("?", 1)[0];
+  const flyIntent = destinationPath === "/fly";
+  const projectsIntent = !flyIntent && new URLSearchParams(destination.split("?")[1] ?? "").get("view") === "projects";
+  const destinationName = flyIntent ? "Fly" : destinationPath === "/writing" ? "Writing Assistant" : projectsIntent ? "Projects" : "Coworker";
+
+  function invalidateOperation() {
+    operation.current++;
+    operationPending.current = false;
+    setBusy(false);
+  }
+  function clearPasswords() { setPassword(""); setConfirmation(""); setShowPassword(false); }
   function acceptSession(next: Session | null) {
     const owner = next?.user.id ?? null;
-    if (draftOwner.current && draftOwner.current !== owner) setDraft("");
+    if (draftOwner.current !== owner) {
+      invalidateOperation();
+      if (draftOwner.current) { setDraft(""); setEmail(""); }
+      if (recoveryReadyRef.current) {
+        recoveryReadyRef.current = false;
+        setRecoveryReady(false);
+        setOutcome({ kind: "link-error" });
+      }
+      clearPasswords();
+    }
     draftOwner.current = owner;
     setSession(next);
   }
-  const [entryError, setEntryError] = useState("");
-  const [authOpen, setAuthOpen] = useState(false);
-  const currentPath = typeof window === "undefined" ? "/" : String(window.location?.pathname ?? "/");
-  const currentSearch = typeof window === "undefined" ? "" : String(window.location?.search ?? "");
-  const flyIntent = currentPath.replace(/\/+$/, "") === "/fly";
-  const projectsIntent = !flyIntent && new URLSearchParams(currentSearch).get("view") === "projects";
-  const authReturnUrl = () => {
-    const destination = new URL(flyIntent ? "/fly" : "/coworker", window.location.origin);
-    if (!flyIntent && new URLSearchParams(window.location.search ?? "").get("view") === "projects") {
-      destination.searchParams.set("view", "projects");
+  function rememberDestination() {
+    const location = browserLocation();
+    const next = authDestination(location.pathname, location.search, location.origin);
+    destinationRef.current = next;
+    setDestination(next);
+    return next;
+  }
+  function returnToWorkspace(next: Session) {
+    const location = browserLocation();
+    if (activeAuthFlow.current || authModeFromPath(location.pathname)) {
+      const target = safeAuthReturnTo(destinationRef.current, location.origin);
+      if (target.split("?", 1)[0] === "/writing" || target.split("?", 1)[0] === "/workspaces") {
+        setRedirecting(true);
+        window.location.replace(target);
+        return;
+      }
+      window.history?.replaceState({}, "", target);
     }
-    return destination.href;
-  };
+    activeAuthFlow.current = false;
+    modeRef.current = "signin";
+    recoveryReadyRef.current = false;
+    setRecoveryReady(false);
+    setMode("signin");
+    setAuthOpen(false);
+    setOutcome(null);
+    setError("");
+    setNotice("");
+    setEntryError("");
+    acceptSession(next);
+  }
+  const authReturnUrl = () => new URL(safeAuthReturnTo(destinationRef.current, browserLocation().origin), browserLocation().origin).href;
+  const recoveryReturnUrl = () => new URL(authPageUrl("recovery", destinationRef.current), browserLocation().origin).href;
 
   const client = useMemo(() => auth && session ? new CoworkerClient(
     import.meta.env.VITE_COWORKER_API_BASE_URL ?? (import.meta.env.DEV ? "http://127.0.0.1:8000" : "/backend"),
@@ -60,22 +130,41 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
   ) : null, [auth, session?.user.id]);
 
   useEffect(() => {
-    if (!auth) {
-      setLoading(false);
-      return;
-    }
+    mounted.current = true;
+    if (initialCallbackError) window.history?.replaceState({}, "", authPageUrl(initialMode ?? "signin", destinationRef.current));
+    return () => { mounted.current = false; operation.current++; operationPending.current = false; };
+  }, []);
+  useEffect(() => {
+    if (!resendAfter) { setRemainingSeconds(0); return; }
+    let timer: ReturnType<typeof setTimeout>;
+    const update = () => {
+      const remaining = Math.max(0, Math.ceil((resendAfter - Date.now()) / 1000));
+      setRemainingSeconds(remaining);
+      if (remaining) timer = setTimeout(update, 1000);
+    };
+    update();
+    return () => clearTimeout(timer);
+  }, [resendAfter]);
+  useEffect(() => {
+    if (!auth) { setLoading(false); return; }
     let alive = true;
     let observedSession = false;
     auth.auth.getSession().then(({ data, error: failure }) => {
-      if (!alive) return;
-      if (observedSession) return;
-      acceptSession(data.session);
+      if (!alive || observedSession) return;
+      acceptSession(failure ? null : data.session);
       setLoading(false);
-      if (failure) setEntryError("Please sign in again to open your workspace.");
+      if (failure) {
+        setError("Your account link or session could not be restored. Sign in again or request a new link.");
+        if (initialMode === "recovery") setOutcome({ kind: "link-error" });
+        else setEntryError("Please sign in again to open your workspace.");
+      } else if (data.session && modeRef.current !== "recovery" && !initialCallbackError) {
+        returnToWorkspace(data.session);
+      }
     }).catch(() => {
-      if (alive) {
+      if (alive && !observedSession) {
         setLoading(false);
         setEntryError("Sign-in could not be reached. Please try again.");
+        setError("Sign-in could not be reached. Please try again.");
       }
     });
     const { data } = auth.auth.onAuthStateChange((event, next) => {
@@ -83,28 +172,36 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
       observedSession = true;
       acceptSession(next);
       setLoading(false);
-      setPassword("");
-      if (event === "PASSWORD_RECOVERY") {
+      if (event === "PASSWORD_RECOVERY" && next) {
+        invalidateOperation();
+        modeRef.current = "recovery";
+        recoveryReadyRef.current = true;
+        activeAuthFlow.current = true;
+        setRecoveryReady(true);
         setMode("recovery");
-        setAuthOpen(true);
-      } else if (next) {
-        setAuthOpen(false);
+        setOutcome(null);
         setError("");
         setNotice("");
-        setEntryError("");
+        clearPasswords();
+        setAuthOpen(true);
+      } else if (event === "SIGNED_OUT") {
+        invalidateOperation();
+        recoveryReadyRef.current = false;
+        setRecoveryReady(false);
+        clearPasswords();
+        if (modeRef.current === "recovery") setOutcome({ kind: "link-error" });
+      } else if (next && modeRef.current !== "recovery" && !(initialCallbackError && event === "INITIAL_SESSION")) {
+        returnToWorkspace(next);
       }
     });
     return () => { alive = false; data.subscription.unsubscribe(); };
   }, [auth]);
 
-  // A Projects deep link must never silently fall back to the Coworker landing
-  // screen. Wait for session restoration, then request authentication while
-  // retaining ?view=projects for the post-login workspace.
+  // Keep supported explicit workspace views available after authentication.
   useEffect(() => {
-    if (!loading && auth && !session && projectsIntent && mode !== "recovery") {
-      setAuthOpen(true);
-    }
-  }, [auth, loading, session?.user.id, projectsIntent, mode]);
+    const params = new URLSearchParams(browserLocation().search);
+    if (!loading && auth && !session && params.has("view") && modeRef.current !== "recovery") setAuthOpen(true);
+  }, [auth, loading, session?.user.id]);
 
   useEffect(() => {
     try {
@@ -113,194 +210,261 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
     } catch { /* Session storage is optional; the in-memory draft remains available. */ }
   }, [draft, session?.user.id]);
 
-  function openAuth() {
-    if (!auth) {
-      const requestedProjects = typeof window !== "undefined" && new URLSearchParams(window.location.search ?? "").get("view") === "projects";
-      setEntryError(requestedProjects
+  function changeMode(next: AuthMode) {
+    invalidateOperation();
+    modeRef.current = next;
+    recoveryReadyRef.current = false;
+    setRecoveryReady(false);
+    setMode(next);
+    clearPasswords();
+    setError("");
+    setNotice("");
+    setOutcome(null);
+    setAuthOpen(true);
+    activeAuthFlow.current = true;
+    window.history?.replaceState({}, "", authPageUrl(next, destinationRef.current));
+  }
+  function openAuth(next: AuthMode = "signin") {
+    rememberDestination();
+    if (!auth && !authModeFromPath(browserLocation().pathname)) {
+      const projects = new URLSearchParams(browserLocation().search).get("view") === "projects";
+      setEntryError(projects
         ? "Account access is not configured for this deployment. Your projects remain private."
         : "Sign-in is not configured for this deployment. Your draft has not been sent.");
-      return;
+      if (next === "signin" && projects) return;
     }
-    setEntryError("");
+    invalidateOperation();
+    modeRef.current = next;
+    setMode(next);
     setError("");
     setNotice("");
-    if (mode !== "recovery") setMode("signin");
+    setOutcome(null);
+    clearPasswords();
+    activeAuthFlow.current = true;
     setAuthOpen(true);
+    if (next === "signup") window.history?.replaceState({}, "", authPageUrl(next, destinationRef.current));
   }
-
   function requestFirstMessage() {
     if (!draft.trim() || loading) return;
-    if (!auth) {
-      setEntryError("Sign-in is not configured for this deployment. Your draft has not been sent.");
-      return;
-    }
-    setEntryError("");
-    setError("");
-    setNotice("");
-    setMode("signin");
-    setAuthOpen(true);
+    if (!auth) { setEntryError("Sign-in is not configured for this deployment. Your draft has not been sent."); return; }
+    openAuth();
   }
-
   function closeAuth() {
+    if (busy || modeRef.current === "recovery") return;
+    invalidateOperation();
+    const target = destinationRef.current;
+    if (authModeFromPath(browserLocation().pathname)) {
+      if (target.split("?", 1)[0] === "/writing" || target.split("?", 1)[0] === "/workspaces") {
+        window.location.assign(target);
+        return;
+      }
+      window.history?.replaceState({}, "", target);
+    }
+    activeAuthFlow.current = false;
     setAuthOpen(false);
-    setPassword("");
-    setShowPassword(false);
+    clearPasswords();
     setError("");
     setNotice("");
-    if (mode !== "recovery") setMode("signin");
+    setOutcome(null);
+    modeRef.current = "signin";
+    setMode("signin");
   }
-
-  async function signInWithGoogle() {
-    if (!auth || busy) return;
+  function startOperation() {
+    if (!auth || loading || operationPending.current) return null;
+    operationPending.current = true;
+    const id = ++operation.current;
     setBusy(true);
     setError("");
     setNotice("");
+    return id;
+  }
+  function isCurrent(id: number) { return mounted.current && id === operation.current; }
+  function endOperation(id: number) {
+    if (isCurrent(id)) { operationPending.current = false; setBusy(false); }
+  }
+  function startCooldown() {
+    const until = Date.now() + RESEND_DELAY_MS;
+    resendAfterRef.current = until;
+    setResendAfter(until);
+    setRemainingSeconds(Math.ceil(RESEND_DELAY_MS / 1000));
+  }
+  async function signInWithGoogle() {
+    const id = startOperation();
+    if (id === null || !auth) return;
     try {
-      const { error } = await auth.auth.signInWithOAuth({
-        provider: "google",
-        options: { redirectTo: authReturnUrl() },
-      });
+      const { error } = await auth.auth.signInWithOAuth({ provider: "google", options: { redirectTo: authReturnUrl() } });
       if (error) throw error;
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "Google sign-in could not start. Please use email instead.");
-    } finally {
-      setBusy(false);
-    }
+      if (isCurrent(id)) setError(failure instanceof Error ? failure.message : "Google sign-in could not start. Please use email instead.");
+    } finally { endOperation(id); }
   }
-
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!auth || busy) return;
-    setBusy(true);
-    setError("");
-    setNotice("");
+    if (!auth || loading || operationPending.current) return;
+    if (mode === "recovery" && !recoveryReadyRef.current) { setOutcome({ kind: "link-error" }); return; }
+    if ((mode === "signup" || mode === "recovery") && password !== confirmation) { setError("The passwords do not match. Enter the same password twice."); return; }
+    if ((mode === "signup" || mode === "recovery") && (password.length < 12 || password.length > 128)) { setError("Use a password between 12 and 128 characters."); return; }
+    if (mode !== "recovery" && !email.trim()) { setError("Enter your email address."); return; }
+    if ((mode === "confirm" || mode === "reset") && Date.now() < resendAfterRef.current) return;
+    const id = startOperation();
+    if (id === null) return;
+    const submittedMode = mode;
+    const submittedEmail = email.trim();
+    if (submittedMode === "reset" || submittedMode === "confirm") startCooldown();
     try {
-      if (mode === "reset") {
-        const { error } = await auth.auth.resetPasswordForEmail(email, { redirectTo: authReturnUrl() });
+      if (submittedMode === "reset") {
+        const { error } = await auth.auth.resetPasswordForEmail(submittedEmail, { redirectTo: recoveryReturnUrl() });
         if (error) throw error;
-        setNotice("Check your email for the password reset link.");
-      } else if (mode === "recovery") {
+        if (isCurrent(id)) { setOutcome({ kind: "reset", email: submittedEmail }); startCooldown(); }
+      } else if (submittedMode === "recovery") {
         const { error } = await auth.auth.updateUser({ password });
         if (error) throw error;
-        setMode("signin");
-        setPassword("");
-        setAuthOpen(false);
-      } else if (mode === "signup") {
-        const { error, data } = await auth.auth.signUp({ email, password, options: { emailRedirectTo: authReturnUrl() } });
+        if (isCurrent(id)) {
+          clearPasswords();
+          recoveryReadyRef.current = false;
+          setRecoveryReady(false);
+          setOutcome({ kind: "password-saved" });
+          setNotice("Your password has been updated.");
+        }
+      } else if (submittedMode === "confirm") {
+        const { error } = await auth.auth.resend({ type: "signup", email: submittedEmail, options: { emailRedirectTo: authReturnUrl() } });
         if (error) throw error;
-        if (!data.session) setNotice("Check your email to confirm your account, then sign in.");
+        if (isCurrent(id)) { setOutcome({ kind: "signup", email: submittedEmail }); startCooldown(); }
+      } else if (submittedMode === "signup") {
+        const { error, data } = await auth.auth.signUp({ email: submittedEmail, password, options: { emailRedirectTo: authReturnUrl() } });
+        if (error) throw error;
+        if (isCurrent(id)) {
+          clearPasswords();
+          if (data.session) returnToWorkspace(data.session);
+          else { setOutcome({ kind: "signup", email: submittedEmail }); startCooldown(); }
+        }
       } else {
-        const { error } = await auth.auth.signInWithPassword({ email, password });
+        const { error, data } = await auth.auth.signInWithPassword({ email: submittedEmail, password });
         if (error) throw error;
+        if (isCurrent(id) && data?.session) returnToWorkspace(data.session);
       }
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "Sign-in could not finish. Please try again.");
-    } finally {
-      setBusy(false);
-    }
+      if (isCurrent(id)) {
+        setError(failure instanceof Error ? failure.message : "Account access could not finish. Please try again.");
+        const code = typeof failure === "object" && failure && "code" in failure ? failure.code : null;
+        if (code === "email_not_confirmed" || (submittedMode === "recovery" && ["otp_expired", "session_not_found", "refresh_token_not_found"].includes(String(code)))) {
+          clearPasswords();
+          recoveryReadyRef.current = false;
+          setRecoveryReady(false);
+          setOutcome({ kind: "link-error" });
+        }
+      }
+    } finally { endOperation(id); }
+  }
+  async function resend() {
+    if (!outcome || (outcome.kind !== "signup" && outcome.kind !== "reset") || Date.now() < resendAfterRef.current) return;
+    const id = startOperation();
+    if (id === null || !auth) return;
+    try {
+      const { error } = outcome.kind === "signup"
+        ? await auth.auth.resend({ type: "signup", email: outcome.email, options: { emailRedirectTo: authReturnUrl() } })
+        : await auth.auth.resetPasswordForEmail(outcome.email, { redirectTo: recoveryReturnUrl() });
+      if (error) throw error;
+      if (isCurrent(id)) { startCooldown(); setNotice("A new link has been requested. Check your inbox and spam folder."); }
+    } catch (failure) {
+      if (isCurrent(id)) { startCooldown(); setError(failure instanceof Error ? failure.message : "A new email could not be requested. Please try again."); }
+    } finally { endOperation(id); }
   }
 
-  if (session && client && mode !== "recovery") {
-    return (
-      <CoworkerWorkspace
-        key={session.user.id}
-        client={client}
-        email={session.user.email ?? "Your account"}
-        initialDraft={draft}
-        onInitialDraftChange={setDraft}
-        signOut={async () => {
-          const { error } = await auth!.auth.signOut({ scope: "local" });
-          if (error) throw error;
-          acceptSession(null);
-          setNotice("");
-          setEntryError("");
-          setAuthOpen(false);
-        }}
-      />
-    );
+  if (redirecting) return <p className="cw-loading" role="status">Opening your workspace…</p>;
+  if (session && client && mode !== "recovery" && !authOpen) {
+    return <CoworkerWorkspace key={session.user.id} client={client} email={session.user.email ?? "Your account"}
+      initialDraft={draft} onInitialDraftChange={setDraft}
+      signOut={async () => {
+        const { error } = await auth!.auth.signOut({ scope: "local" });
+        if (error) throw error;
+        acceptSession(null);
+        setNotice(""); setEntryError(""); setAuthOpen(false);
+      }} />;
   }
 
-  if (authOpen && auth) {
-    return (
-      <main className="rukh-login-page" aria-label="Rukh AI sign in">
-        <aside className="rukh-login-story">
-          <div className="rukh-login-brand"><RukhCompanionMark /><strong>rukh AI</strong></div>
-          <div className="rukh-login-story-copy">
-            <h1>A little less busy.<br />A lot more possible.</h1>
-            <p>Your ideas, your projects, your AI coworker. One calm place to move things forward.</p>
-            <section>
-              <h2>One conversation. Real progress.</h2>
-              <p>Start with a message. Rukh helps you plan, create, and follow through — with you in control.</p>
-            </section>
-          </div>
-          <p className="rukh-login-story-footer">Designed around the way you work.</p>
-        </aside>
-        <section className="rukh-login-form-panel">
-          {mode !== "recovery" && <button type="button" className="rukh-login-back" onClick={closeAuth}>← Back to {flyIntent ? "Fly" : projectsIntent ? "Projects" : "Coworker"}</button>}
-          <div className="rukh-login-form-content">
-            <h2 id="rukh-login-title">
-              {mode === "signup" ? "Create your account" : mode === "reset" ? "Reset your password" : mode === "recovery" ? "Choose a new password" : "Welcome back"}
-            </h2>
-            <p id="rukh-login-description">
-              {mode === "signup" ? (flyIntent ? "Create an account to open Fly." : projectsIntent ? "Create an account to open Projects." : "Create an account to open your personal AI workspace.") : mode === "reset" ? "Enter your email and we will send you a password reset link." : mode === "recovery" ? "Choose a new password for your Rukh account." : (flyIntent ? "Sign in to open Fly." : projectsIntent ? "Sign in to open Projects." : "Sign in to your AI coworker.")}
-            </p>
-            {mode === "signin" && (
-              <>
-                <button type="button" className="rukh-login-google" disabled={busy} onClick={() => void signInWithGoogle()}>
-                  <svg className="rukh-google-mark" viewBox="0 0 48 48" aria-hidden="true"><path fill="#4285F4" d="M43.6 24.5c0-1.4-.1-2.7-.4-4H24v7.5h11a9.4 9.4 0 0 1-4.1 6.2v5h6.6c3.9-3.6 6.1-8.9 6.1-14.7Z"/><path fill="#34A853" d="M24 44c5.5 0 10.1-1.8 13.5-4.8l-6.6-5c-1.8 1.2-4 2-6.9 2-5.3 0-9.8-3.6-11.4-8.4H5.8v5.2C9.2 39.6 16 44 24 44Z"/><path fill="#FBBC05" d="M12.6 27.8a12 12 0 0 1 0-7.6V15H5.8a20 20 0 0 0 0 18l6.8-5.2Z"/><path fill="#EA4335" d="M24 11.8c3 0 5.6 1 7.7 3l5.8-5.8C34 5.7 29.5 4 24 4 16 4 9.2 8.4 5.8 15l6.8 5.2c1.6-4.8 6.1-8.4 11.4-8.4Z"/></svg> Continue with Google
-                </button>
-                <div className="rukh-login-divider"><span>or use email</span></div>
-              </>
-            )}
-            <form aria-label="Account access" aria-describedby="rukh-login-description" onSubmit={submit}>
-              {mode !== "recovery" && (
-                <label htmlFor="rukh-login-email">Email address
-                  <input id="rukh-login-email" type="email" autoComplete="email" placeholder="you@example.com" required maxLength={254} value={email} onChange={event => setEmail(event.target.value)} autoFocus />
-                </label>
-              )}
-              {mode !== "reset" && (
-                <div className="rukh-login-password-group">
-                  <label htmlFor="rukh-login-password">Password</label>
-                  <span className="rukh-login-password-field">
-                    <input id="rukh-login-password" type={showPassword ? "text" : "password"} autoComplete={mode === "signin" ? "current-password" : "new-password"} placeholder={mode === "signin" ? "Enter your password" : "Choose a password"} minLength={mode === "signin" ? 1 : 12} required maxLength={128} value={password} onChange={event => setPassword(event.target.value)} />
-                    <button type="button" aria-label={showPassword ? "Hide password" : "Show password"} onClick={() => setShowPassword(value => !value)}>{showPassword ? "Hide" : "Show"}</button>
-                  </span>
-                  {mode !== "signin" && <small>Use at least 12 characters.</small>}
-                </div>
-              )}
-              <button className="cw-primary rukh-login-submit" aria-label={mode === "signin" ? "Sign in" : mode === "signup" ? "Create account" : mode === "reset" ? "Send reset link" : "Save password"} disabled={busy} type="submit">
-                {busy ? "Please wait…" : mode === "signup" ? "Create account" : mode === "reset" ? "Send reset link" : mode === "recovery" ? "Save password" : "Sign in →"}
+  if (authOpen) {
+    const blockedRecovery = mode === "recovery" && !loading && !recoveryReady && outcome?.kind !== "password-saved";
+    const linkError = outcome?.kind === "link-error" || blockedRecovery;
+    const emailSent = outcome?.kind === "signup" || outcome?.kind === "reset";
+    const title = emailSent ? "Check your inbox" : linkError ? "Let’s get you a new link" : outcome?.kind === "password-saved" ? "Password updated"
+      : mode === "signup" ? "Create your account" : mode === "reset" ? "Reset your password" : mode === "recovery" ? "Choose a new password" : mode === "confirm" ? "Confirm your email" : "Welcome back";
+    const description = emailSent ? (outcome.kind === "signup" ? "Follow the confirmation link to finish creating your account." : "If this address has an account, a password reset link is on its way.")
+      : linkError ? "Account links can expire or be used only once. Request a fresh link below."
+      : outcome?.kind === "password-saved" ? "Your account is ready. Continue to your workspace."
+      : mode === "signup" ? `Create an account to open ${destinationName === "Coworker" ? "your personal AI workspace" : destinationName}.`
+      : mode === "reset" ? "Enter your email and we will send you a password reset link."
+      : mode === "recovery" ? "Choose a new password for your Rukh account."
+      : mode === "confirm" ? "Enter the email you used to sign up and request a new confirmation link."
+      : `Sign in to ${destinationName === "Coworker" ? "your AI coworker" : "open " + destinationName}.`;
+    const unavailable = !auth || loading || busy;
+    return <main className="rukh-login-page" aria-label="Rukh AI account access">
+      <aside className="rukh-login-story">
+        <div className="rukh-login-brand"><RukhCompanionMark /><strong>rukh AI</strong></div>
+        <div className="rukh-login-story-copy">
+          <h1>A little less busy.<br />A lot more possible.</h1>
+          <p>Your ideas, your projects, your AI coworker. One calm place to move things forward.</p>
+          <section><h2>One conversation. Real progress.</h2><p>Start with a message. Rukh helps you plan, create, and follow through — with you in control.</p></section>
+        </div>
+        <p className="rukh-login-story-footer">Designed around the way you work.</p>
+      </aside>
+      <section className="rukh-login-form-panel">
+        {mode !== "recovery" && <button type="button" className="rukh-login-back" disabled={busy} onClick={closeAuth}>← Back to {destinationName}</button>}
+        <div className="rukh-login-form-content">
+          <div className="rukh-login-mobile-brand"><RukhCompanionMark /><strong>rukh AI</strong></div>
+          <h2 id="rukh-login-title" tabIndex={-1}>{title}</h2>
+          <p id="rukh-login-description">{description}</p>
+          {!auth && <div className="rukh-login-unavailable" role="alert"><strong>Account access is temporarily unavailable.</strong><p>Sign-in is not configured for this deployment. Your information has not been sent. You can return to the workspace and try again later.</p></div>}
+          {loading && <p role="status">Checking your account…</p>}
+          {emailSent && <section className="rukh-login-confirmation" aria-label="Email link requested">
+            <p>Check <strong><bdi>{outcome.email}</bdi></strong> and your spam folder.</p>
+            <button type="button" className="cw-primary rukh-login-submit" onClick={() => void resend()} disabled={unavailable || remainingSeconds > 0}>{busy ? "Requesting…" : remainingSeconds > 0 ? `Resend email in ${remainingSeconds}s` : "Resend email"}</button>
+            <button type="button" className="rukh-login-text-action" disabled={busy} onClick={() => changeMode(outcome.kind === "signup" ? "confirm" : "reset")}>Use a different email</button>
+            <button type="button" className="rukh-login-text-action" disabled={busy} onClick={() => changeMode("signin")}>Back to sign in</button>
+          </section>}
+          {linkError && <section className="rukh-login-confirmation" aria-label="Account link recovery">
+            <button type="button" className="cw-primary rukh-login-submit" disabled={busy} onClick={() => changeMode("reset")}>Request a new reset link</button>
+            <button type="button" className="rukh-login-text-action" disabled={busy} onClick={() => changeMode("confirm")}>Resend confirmation email</button>
+            <button type="button" className="rukh-login-text-action" disabled={busy} onClick={() => changeMode("signin")}>Back to sign in</button>
+          </section>}
+          {outcome?.kind === "password-saved" && <button type="button" className="cw-primary rukh-login-submit" onClick={() => session ? returnToWorkspace(session) : changeMode("signin")}>Continue to {session ? destinationName : "sign in"}</button>}
+          {!outcome && !blockedRecovery && <>
+            {(mode === "signin" || mode === "signup") && <>
+              <button type="button" className="rukh-login-google" disabled={unavailable} onClick={() => void signInWithGoogle()}>
+                <svg className="rukh-google-mark" viewBox="0 0 48 48" aria-hidden="true"><path fill="#4285F4" d="M43.6 24.5c0-1.4-.1-2.7-.4-4H24v7.5h11a9.4 9.4 0 0 1-4.1 6.2v5h6.6c3.9-3.6 6.1-8.9 6.1-14.7Z"/><path fill="#34A853" d="M24 44c5.5 0 10.1-1.8 13.5-4.8l-6.6-5c-1.8 1.2-4 2-6.9 2-5.3 0-9.8-3.6-11.4-8.4H5.8v5.2C9.2 39.6 16 44 24 44Z"/><path fill="#FBBC05" d="M12.6 27.8a12 12 0 0 1 0-7.6V15H5.8a20 20 0 0 0 0 18l6.8-5.2Z"/><path fill="#EA4335" d="M24 11.8c3 0 5.6 1 7.7 3l5.8-5.8C34 5.7 29.5 4 24 4 16 4 9.2 8.4 5.8 15l6.8 5.2c1.6-4.8 6.1-8.4 11.4-8.4Z"/></svg> Continue with Google
+              </button>
+              <div className="rukh-login-divider"><span>or use email</span></div>
+            </>}
+            <form aria-label="Account access" aria-describedby="rukh-login-description" aria-busy={busy} onSubmit={submit}>
+              {mode !== "recovery" && <label htmlFor="rukh-login-email">Email address<input id="rukh-login-email" type="email" autoComplete="email" placeholder="you@example.com" required maxLength={254} value={email} onChange={event => setEmail(event.target.value)} disabled={busy || !auth} autoFocus /></label>}
+              {(mode === "signin" || mode === "signup" || mode === "recovery") && <div className="rukh-login-password-group">
+                <label htmlFor="rukh-login-password">{mode === "recovery" ? "New password" : "Password"}</label>
+                <span className="rukh-login-password-field">
+                  <input id="rukh-login-password" type={showPassword ? "text" : "password"} autoComplete={mode === "signin" ? "current-password" : "new-password"} placeholder={mode === "signin" ? "Enter your password" : "Choose a password"} minLength={mode === "signin" ? 1 : 12} required maxLength={128} value={password} onChange={event => setPassword(event.target.value)} disabled={busy || !auth} aria-describedby={mode === "signin" ? undefined : "rukh-password-guidance"} />
+                  <button type="button" aria-label={showPassword ? "Hide password" : "Show password"} aria-pressed={showPassword} disabled={busy} onClick={() => setShowPassword(value => !value)}><PasswordEye visible={showPassword} /></button>
+                </span>
+                {mode !== "signin" && <small id="rukh-password-guidance">Use at least 12 characters.</small>}
+              </div>}
+              {(mode === "signup" || mode === "recovery") && <label htmlFor="rukh-login-confirmation">Confirm password<input id="rukh-login-confirmation" type={showPassword ? "text" : "password"} autoComplete="new-password" placeholder="Enter your password again" required minLength={12} maxLength={128} value={confirmation} onChange={event => setConfirmation(event.target.value)} disabled={busy || !auth} /></label>}
+              <button className="cw-primary rukh-login-submit" aria-label={mode === "signin" ? "Sign in" : mode === "signup" ? "Create account" : mode === "reset" ? "Send reset link" : mode === "confirm" ? "Resend confirmation email" : "Save password"} disabled={unavailable || (mode === "recovery" && !recoveryReady) || ((mode === "confirm" || mode === "reset") && remainingSeconds > 0)} type="submit">
+                {busy ? "Please wait…" : mode === "signup" ? "Create account" : mode === "reset" ? remainingSeconds > 0 ? `Send link in ${remainingSeconds}s` : "Send reset link" : mode === "confirm" ? remainingSeconds > 0 ? `Resend email in ${remainingSeconds}s` : "Resend confirmation email" : mode === "recovery" ? "Save password" : "Sign in →"}
               </button>
             </form>
-            {error && <p className="cw-error" role="alert">{error}</p>}
-            {notice && <p className="cw-notice" role="status">{notice}</p>}
-            {mode !== "recovery" && (
-              <div className="rukh-login-links">
-                <button type="button" onClick={() => { setMode(mode === "signup" ? "signin" : "signup"); setError(""); setNotice(""); }}>
-                  {mode === "signup" ? "Already have an account? Sign in" : "New here? Create an account"}
-                </button>
-                <button type="button" onClick={() => { setMode(mode === "reset" ? "signin" : "reset"); setError(""); setNotice(""); }}>
-                  {mode === "reset" ? "Back to sign in" : "Forgot password?"}
-                </button>
-              </div>
-            )}
-            <p className="rukh-login-legal">By continuing, you agree to our Terms and Privacy Policy.</p>
-          </div>
-        </section>
-      </main>
-    );
+            {mode !== "recovery" && <div className="rukh-login-links">
+              <button type="button" disabled={busy} onClick={() => changeMode(mode === "reset" || mode === "confirm" ? "signin" : "reset")}>{mode === "reset" || mode === "confirm" ? "Back to sign in" : "Forgot password?"}</button>
+              <button type="button" disabled={busy} onClick={() => changeMode(mode === "signup" ? "signin" : "signup")}>{mode === "signup" ? "Already have an account? Sign in" : "New here? Create an account"}</button>
+            </div>}
+          </>}
+          {error && <p className="cw-error" role="alert">{error}</p>}
+          {notice && <p className="cw-notice" role="status">{notice}</p>}
+          <p className="rukh-login-legal">Read our <a href="/terms">Terms</a> and <a href="/privacy">Privacy Policy</a>.</p>
+        </div>
+      </section>
+    </main>;
   }
 
-  return (
-    <CoworkerEntry
-      authConfigured={Boolean(auth)}
-      loading={loading}
-      draft={draft}
-      error={entryError}
-      onDraftChange={value => { setDraft(value); setEntryError(""); }}
-      onSubmit={requestFirstMessage}
-      onOpenSignIn={openAuth}
-      workspaceIntent={flyIntent ? "fly" : projectsIntent ? "projects" : "coworker"}
-    />
-  );
+  return <CoworkerEntry authConfigured={Boolean(auth)} loading={loading} draft={draft} error={entryError}
+    onDraftChange={value => { setDraft(value); setEntryError(""); }} onSubmit={requestFirstMessage}
+    onOpenSignIn={() => openAuth()} onOpenSignUp={() => openAuth("signup")}
+    workspaceIntent={flyIntent ? "fly" : projectsIntent ? "projects" : "coworker"} />;
 }

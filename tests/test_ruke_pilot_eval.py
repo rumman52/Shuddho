@@ -2440,7 +2440,7 @@ def test_day9_conflicted_reviewer_roles_block_before_holdout(
         assert "reviewer role conflict" in result["error"]
 
 
-@pytest.mark.parametrize("revision", ["0070", "0072_merge_0071_heads", "0074_unreviewed"])
+@pytest.mark.parametrize("revision", ["0070", "0072_merge_0071_heads", "0074_chat_access_and_capacity", "0074_unreviewed"])
 def test_day9_rejects_consistent_nonrelease_schema_before_corpus_read(monkeypatch, tmp_path, revision):
     from scripts import ruke_pilot_eval as evaluator
 
