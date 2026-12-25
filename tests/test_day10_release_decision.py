@@ -2658,6 +2658,60 @@ def test_internally_valid_reduced_suite_cannot_stand_in_for_the_canonical_suite(
     assert day10.canonical_live_suite_complete(report, kind) is False
 
 
+@pytest.mark.parametrize("arm,kind", [
+    ("baseline", "first_run"),
+    ("candidate", "first_run"),
+    ("baseline", "rerun"),
+    ("candidate", "rerun"),
+])
+def test_day10_rejects_day8_attempt_finishing_after_freeze_review(monkeypatch, arm, kind):
+    from scripts.core_agent_observability import compare_day8_development
+    from scripts.pilot_workflow_eval import load_suite
+    from test_core_agent_observability import _day8_synthetic_rerun
+
+    rollout, artifacts = evidence()
+    measurement = artifacts["day8_development"]
+    report = measurement[arm]
+    if kind == "first_run":
+        row = report["results"][0]
+    else:
+        row = _day8_synthetic_rerun(report, cost=1)
+        report["reruns"] = [row]
+    # The original attempt is perfectly valid, but finishes *after* the
+    # claimed review. Recompute the comparator digest so the failure must
+    # be caused by chronology rather than a stale hash.
+    row.update(attempt_started_at="2026-11-11T23:59:58.900Z",
+               attempt_finished_at="2026-11-11T23:59:59.200Z")
+    result = compare_day8_development(measurement["baseline"], measurement["candidate"],
+                                      load_suite(development_only=True))
+    assert result["status"] == "FROZEN_FOR_DAY9"
+    measurement["freeze_sha256"] = result["freeze"]["freeze_sha256"]
+    assert not day10.day8_measured_freeze_ok(measurement, artifacts["day9_first_run"], RELEASE, REV, HASH)
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day8_measured_profile_frozen_for_candidate" in result["blockers"]
+    assert result["pilot_activated"] is False
+
+
+def test_day10_accepts_day8_attempt_completed_at_review_in_equivalent_timezone(monkeypatch):
+    from scripts.core_agent_observability import compare_day8_development
+    from scripts.pilot_workflow_eval import load_suite
+    from test_core_agent_observability import _day8_synthetic_rerun
+
+    rollout, artifacts = evidence()
+    measurement = artifacts["day8_development"]
+    row = _day8_synthetic_rerun(measurement["candidate"], cost=1)
+    row.update(attempt_started_at="2026-11-12T05:59:58.700+06:00",
+               attempt_finished_at="2026-11-12T05:59:59+06:00")
+    measurement["candidate"]["reruns"] = [row]
+    result = compare_day8_development(measurement["baseline"], measurement["candidate"],
+                                      load_suite(development_only=True))
+    assert result["status"] == "FROZEN_FOR_DAY9"
+    measurement["freeze_sha256"] = result["freeze"]["freeze_sha256"]
+    assert day10.day8_measured_freeze_ok(measurement, artifacts["day9_first_run"], RELEASE, REV, HASH)
+    assert decision(monkeypatch, rollout, artifacts)["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+
+
 def test_day10_requires_measured_day8_profile_selection(monkeypatch):
     rollout, artifacts = evidence()
     artifacts.pop("day8_development", None)
