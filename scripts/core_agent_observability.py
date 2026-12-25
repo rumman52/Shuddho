@@ -1806,6 +1806,9 @@ def bind_sli_provenance(
     value: dict, *, rollout: dict, definition: dict, receipt: dict,
     rollout_sha256: str, definition_sha256: str, source_receipt_sha256: str,
     candidate_manifest: dict | None = None, candidate_manifest_sha256: str | None = None,
+    request_observations: dict | None = None, request_observations_sha256: str | None = None,
+    admitted_observations: dict | None = None, admitted_observations_sha256: str | None = None,
+    admitted_policy: dict | None = None, admitted_policy_sha256: str | None = None,
 ) -> dict:
     """Link observed counts to the reviewed definition and original receipt bytes.
 
@@ -1876,9 +1879,27 @@ def bind_sli_provenance(
                 or any(type(ms) is not int for ms in schedule_deadlines.values())
                 or schedule_deadlines != value["scheduled_inventory"]["deadline_ms"]):
             raise ValueError("Scheduled inventory deadlines differ from the reviewed definition")
+    ingress_fields = {}
+    if ("request_observations_sha256" in receipt or request_observations is not None
+            or request_observations_sha256 is not None):
+        if (version != 2 or not _day8_digest(request_observations_sha256)
+                or receipt.get("request_observations_sha256") != request_observations_sha256):
+            raise ValueError("SLI ingress snapshot is not bound to the reviewed receipt")
+        ingress_fields = {"request_observations_sha256": request_observations_sha256}
+    admitted_fields = {}
+    if ({"admitted_observations_sha256", "admitted_policy_sha256"} & receipt.keys()
+            or any(item is not None for item in (
+                admitted_observations, admitted_observations_sha256, admitted_policy, admitted_policy_sha256))):
+        if (version != 2 or not _day8_digest(admitted_observations_sha256)
+                or not _day8_digest(admitted_policy_sha256)
+                or receipt.get("admitted_observations_sha256") != admitted_observations_sha256
+                or receipt.get("admitted_policy_sha256") != admitted_policy_sha256):
+            raise ValueError("SLI admission snapshot and workflow policy must bind the reviewed receipt")
+        admitted_fields = {"admitted_observations_sha256": admitted_observations_sha256,
+                           "admitted_policy_sha256": admitted_policy_sha256}
     if (set(receipt) != base | {
             "definition_sha256", "window_start", "window_end", "aggregate_sha256",
-            "source_ref", "verified_at", "independently_verified",
+            "source_ref", "verified_at", "independently_verified", *ingress_fields, *admitted_fields,
         }
             or receipt["definition_sha256"] != definition_sha256
             or receipt["window_start"] != value["window_start"]
@@ -1902,9 +1923,34 @@ def bind_sli_provenance(
         raise ValueError("SLI definition must precede collection; review must follow the observation")
     if scheduled_fields and timestamp(receipt["verified_at"]) < timestamp(value["scheduled_inventory"]["observed_through"]):
         raise ValueError("SLI review must follow scheduled observation cutoff")
+    if ingress_fields:
+        reduced = reconcile_request_observations(
+            request_observations, definition, definition_sha256=definition_sha256,
+        )
+        if (timestamp(reduced["window_start"]) != timestamp(value["window_start"])
+                or timestamp(reduced["window_end"]) != timestamp(value["window_end"])
+                or timestamp(reduced["observed_through"]) > timestamp(receipt["verified_at"])
+                or _sha256_json(reduced["request_availability"]) != _sha256_json(value["request_availability"])):
+            raise ValueError("SLI request counts differ from the reviewed original ingress observations")
+    if admitted_fields:
+        from scripts.cohort_observability_export import reconcile_admitted_observations
+
+        reduced = reconcile_admitted_observations(
+            admitted_observations, definition, admitted_policy,
+            definition_sha256=definition_sha256, policy_sha256=admitted_policy_sha256,
+        )
+        verified_at = timestamp(receipt["verified_at"])
+        if (timestamp(reduced["window_start"]) != timestamp(value["window_start"])
+                or timestamp(reduced["window_end"]) != timestamp(value["window_end"])
+                or timestamp(reduced["observed_through"]) > verified_at
+                or any(row["reviewed_at"] is not None and timestamp(row["reviewed_at"]) > verified_at
+                       for row in admitted_observations["observed"])
+                or _sha256_json(reduced["admitted_run_completion"]) != _sha256_json(value["admitted_run_completion"])):
+            raise ValueError("SLI admitted completion differs from original admission and review evidence")
     # Do not copy private evidence references into the summary.
     return {
         "status": "MATCHED_REVIEWED_RECEIPTS",
+        **ingress_fields, **admitted_fields,
         "release_id": release,
         "route_deadlines_ms": deadlines,
         "rollout_manifest_sha256": rollout_sha256,
@@ -2048,13 +2094,17 @@ def main() -> int:
     parser.add_argument("--sli-definition", type=Path)
     parser.add_argument("--sli-source-receipt", type=Path)
     parser.add_argument("--sli-candidate-manifest", type=Path)
+    parser.add_argument("--sli-ingress-source", type=Path)
+    parser.add_argument("--sli-admitted-source", type=Path)
+    parser.add_argument("--sli-admitted-policy", type=Path)
     parser.add_argument("--sli-request-observations", type=Path)
     parser.add_argument("--sli-request-counts", type=Path)
     args = parser.parse_args()
     if args.sli_request_observations or args.sli_request_counts:
         if (not args.sli_request_observations or not args.sli_request_counts or not args.sli_definition
                 or any((args.sli_input, args.sli_report, args.sli_rollout, args.sli_source_receipt,
-                        args.sli_candidate_manifest, args.day8_baseline, args.day8_candidate,
+                        args.sli_candidate_manifest, args.sli_ingress_source,
+                        args.sli_admitted_source, args.sli_admitted_policy, args.day8_baseline, args.day8_candidate,
                         args.day8_report, args.json_output, args.prom_output))):
             parser.error("Ingress counts mode requires original observations, reviewed definition and count output only")
         from scripts.ruke_pilot_eval import _read_evidence_bytes, strict_json_loads
@@ -2076,14 +2126,19 @@ def main() -> int:
         print(json.dumps({"qualification": "REPORT_ONLY", "request_counts": str(args.sli_request_counts)}))
         return 0
     provenance_paths = (args.sli_rollout, args.sli_definition, args.sli_source_receipt)
-    if args.sli_input or args.sli_report or any(provenance_paths) or args.sli_candidate_manifest:
+    source_paths = (args.sli_ingress_source, args.sli_admitted_source, args.sli_admitted_policy)
+    if args.sli_input or args.sli_report or any(provenance_paths) or args.sli_candidate_manifest or any(source_paths):
         if not args.sli_input or not args.sli_report or any((
             args.day8_baseline, args.day8_candidate, args.day8_report,
             args.json_output, args.prom_output,
         )):
             parser.error("SLI mode requires both SLI paths and cannot be combined with other exports")
-        if (any(provenance_paths) or args.sli_candidate_manifest) and not all(provenance_paths):
+        if (any(provenance_paths) or args.sli_candidate_manifest or any(source_paths)) and not all(provenance_paths):
             parser.error("SLI provenance requires rollout, definition and source receipt together")
+        if any(source_paths) and not args.sli_candidate_manifest:
+            parser.error("SLI original sources require the frozen candidate manifest")
+        if (args.sli_admitted_source is None) != (args.sli_admitted_policy is None):
+            parser.error("SLI admitted evidence requires both observations and reviewed workflow policy")
         from scripts.ruke_pilot_eval import _read_evidence_bytes, strict_json_loads
         try:
             content, _ = _read_evidence_bytes(args.sli_input, max_bytes=2_000_000)
@@ -2104,11 +2159,23 @@ def main() -> int:
                 candidate, candidate_digest = (
                     read_snapshot(args.sli_candidate_manifest) if args.sli_candidate_manifest else (None, None)
                 )
+                ingress, ingress_digest = (
+                    read_snapshot(args.sli_ingress_source) if args.sli_ingress_source else (None, None)
+                )
+                admitted, admitted_digest = (
+                    read_snapshot(args.sli_admitted_source) if args.sli_admitted_source else (None, None)
+                )
+                policy, policy_digest = (
+                    read_snapshot(args.sli_admitted_policy) if args.sli_admitted_policy else (None, None)
+                )
                 report["provenance"] = bind_sli_provenance(
                     counts, rollout=rollout, definition=definition, receipt=receipt,
                     rollout_sha256=rollout_digest, definition_sha256=definition_digest,
                     source_receipt_sha256=receipt_digest,
                     candidate_manifest=candidate, candidate_manifest_sha256=candidate_digest,
+                    request_observations=ingress, request_observations_sha256=ingress_digest,
+                    admitted_observations=admitted, admitted_observations_sha256=admitted_digest,
+                    admitted_policy=policy, admitted_policy_sha256=policy_digest,
                 )
         except (ValueError, OSError, OverflowError):
             parser.error("Invalid SLI evidence; verify the bounded aggregate input schema and window")
