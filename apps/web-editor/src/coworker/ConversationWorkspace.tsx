@@ -790,7 +790,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     setWorking(true); setError(""); setNotice("");
     try {
       await client.cancelConversationAgent(selected, item.id, selectedConversation.message_sequence, run.event_sequence);
-      await reloadConversation(selected);
+      await reloadConversation(selected).catch(cause => { setError(cause instanceof Error ? cause.message : "Conversation refresh failed."); });
       setNotice("Agent cancellation recorded. Continue with a new reviewed message.");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Agent cancellation was not accepted.");
