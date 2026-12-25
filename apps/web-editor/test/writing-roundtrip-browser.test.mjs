@@ -227,11 +227,17 @@ for (const width of [1365, 390]) {
       f.page.on("dialog", dialog => dialog.accept());
       await f.page.goto(base + "/writing");
       await f.page.getByRole("button", { name: "Open", exact: true }).click();
+      await f.page.evaluate(async () => { await document.fonts.ready; });
       const editor = f.page.getByRole("textbox", { name: "Bangla editor", exact: true });
       assert.equal(await editor.inputValue(), "Original বাংলা document");
       await editor.fill("Updated বাংলা document");
       await f.page.getByRole("button", { name: "Save a new version of this document", exact: true }).click();
-      await f.page.getByText("Saved to workspace", { exact: true }).waitFor();
+      const savedStatus = f.page.getByRole("status").filter({ hasText: /^Saved to workspace$/ });
+      await savedStatus.waitFor();
+      const feedback = await savedStatus.boundingBox();
+      assert.ok(feedback && feedback.width > 0 && feedback.height > 0, "save confirmation remains visible after fonts load");
+      assert.ok(feedback.x >= 0 && feedback.x + feedback.width <= width + 1 && feedback.y >= 0 && feedback.y + feedback.height <= 961,
+        "save confirmation stays inside the viewport without scrolling the action row");
       assert.equal(f.state.documents.size, 1); assert.equal(f.state.versionWrites, 1);
       await f.page.getByRole("button", { name: "← Documents", exact: true }).click();
       await f.page.getByRole("button", { name: "Version history for source.txt", exact: true }).click();

@@ -1002,13 +1002,18 @@ body { margin: 0; overflow: hidden; background: var(--rukh-bg); color: var(--ruk
     flex: 1 1 100%;
     width: 100%;
     max-width: 100%;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     justify-content: flex-start;
     gap: 7px;
-    overflow-x: auto;
-    scrollbar-width: none;
+    overflow: visible;
   }
-  .rukh-editor-app:has(.rukh-editor-library) .rukh-editor-top-actions::-webkit-scrollbar { display: none; }
+  .rukh-editor-app:has(.rukh-editor-library) .rukh-editor-save-status,
+  .rukh-editor-app:has(.rukh-editor-library) .rukh-editor-save-error {
+    flex: 0 0 100%;
+    order: 1;
+    overflow: visible;
+    overflow-wrap: anywhere;
+  }
   .rukh-editor-canvas .app-header { align-items: flex-start; }
   .rukh-editor-canvas .brand-text { flex: 1 1 100%; }
   .rukh-editor-canvas .header-actions { width: 100%; justify-content: flex-start; }

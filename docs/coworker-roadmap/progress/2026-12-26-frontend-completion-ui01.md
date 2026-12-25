@@ -37,6 +37,8 @@
 
 The first published implementation passed the frontend job and real Chromium qualification: Writing 10/10, authentication 8/8, delayed-auth mobile navigation 2/2 and the browser-worker boundary 3/3. The core Python run found two existing context/memory revocation tests failing because the shared idle guard had unintentionally extended permanent DELETE's historical Task-only restriction to active Agent runs. The follow-up preserves the original Task-only permanent-delete boundary and keeps the stricter Task-and-Agent guard on the new Trash transition. Existing source-invalidation tests are unchanged. The complete lifecycle suite, both original failing context tests and the original active-Task delete guard passed together: 31/31. The final-head CI result remains recorded on PR #1227.
 
+A subsequent Chromium run exposed a narrow-screen feedback issue: the 560px action-row rule prevented wrapping while status/error messages requested a full-width flex row. Depending on loaded font widths, the save confirmation could collapse to zero width. Mobile actions now wrap and feedback has a nonshrinking full-width row. The regression waits for fonts, requires the live status to be visible, and checks its geometry stays inside the viewport; the timeout is unchanged. Final-head Chromium results on the PR verify this correction.
+
 ## User-visible changes
 
 ### Account access
