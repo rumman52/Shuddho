@@ -23,6 +23,7 @@ from sqlalchemy import select, update
 
 from .action_security import TokenVault
 from .errors import CoworkerError
+from .access_policy import require_work_access
 from .models import (
     GitHubConnectAttempt,
     GitHubInstallation,
@@ -257,6 +258,7 @@ class GitHubAppService:
         challenge = _b64url(hashlib.sha256(verifier.encode("ascii")).digest())
         attempt_id = str(uuid4())
         with self.sessions.begin() as db:
+            require_work_access(db, self.settings, owner, operation="github.start_connection")
             ConversationRepository._lock_account(db, owner)
             self._project(db, owner, project_id)
             existing_installation = db.scalar(select(GitHubInstallation.id).where(
@@ -300,6 +302,7 @@ class GitHubAppService:
         if not isinstance(state, str) or not 32 <= len(state) <= 256 or not isinstance(code, str) or not 1 <= len(code) <= 512:
             raise CoworkerError("github_oauth_invalid", "The GitHub callback is incomplete. Start the connection again.", 422)
         with self.sessions.begin() as db:
+            require_work_access(db, self.settings, owner, operation="github.finish_oauth")
             ConversationRepository._lock_account(db, owner)
             row = db.scalar(select(GitHubConnectAttempt).where(
                 GitHubConnectAttempt.state_hash == _sha(state),
@@ -384,6 +387,7 @@ class GitHubAppService:
         if not isinstance(state, str) or not 32 <= len(state) <= 256 or type(installation_id) is not int or installation_id <= 0:
             raise CoworkerError("github_install_invalid", "The GitHub installation callback is invalid.", 422)
         with self.sessions.begin() as db:
+            require_work_access(db, self.settings, owner, operation="github.complete_install")
             ConversationRepository._lock_account(db, owner)
             row = db.scalar(select(GitHubConnectAttempt).where(
                 GitHubConnectAttempt.state_hash == _sha(state),
@@ -669,6 +673,7 @@ class GitHubAppService:
     def list_repositories(self, owner: str, installation_record_id: str):
         self._enabled()
         with self.sessions() as db:
+            require_work_access(db, self.settings, owner, operation="github.list_repositories")
             installation = self._installation(db, owner, installation_record_id)
             installation_id = installation.installation_id
         token = self._user_token(owner, installation_record_id)
@@ -682,6 +687,7 @@ class GitHubAppService:
         if type(repository_id) is not int or repository_id <= 0 or type(expected_revision) is not int or expected_revision < 1:
             raise CoworkerError("github_repository_invalid", "Choose a valid repository and current project revision.", 422)
         with self.sessions() as db:
+            require_work_access(db, self.settings, owner, operation="github.bind_repository")
             project = self._project(db, owner, project_id)
             revision = project.revision
             installation = self._installation(db, owner, installation_record_id)
@@ -954,6 +960,7 @@ class GitHubAppService:
 
     def _bound(self, owner: str, project_id: str):
         with self.sessions() as db:
+            require_work_access(db, self.settings, owner, operation="github.bound")
             self._project(db, owner, project_id)
             row = db.scalar(select(GitHubRepositoryBinding).where(
                 GitHubRepositoryBinding.owner_id == owner,

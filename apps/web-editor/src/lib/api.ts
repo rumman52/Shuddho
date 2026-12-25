@@ -15,6 +15,7 @@ import {
 } from "./preferences";
 import { approximateSentenceCount, normalizeAnalyzeResponse } from "./analysis";
 import { normalizeGatewaySuggestions } from "./suggestionAdapter";
+import { writingAuthHeaders } from "./writingAuthHeaders";
 import {
   AI_REVIEW_TIMEOUT_MS,
   DEFAULT_REQUEST_TIMEOUT_MS,
@@ -245,7 +246,9 @@ async function request<TResponse>(
   }
 
   const url = `${getApiBaseUrl()}${path}`;
-  const headers = new Headers(init.headers);
+  const headers = /^\/api\/(?:check|ai\/check|llm\/review(?:\/|$))/.test(path)
+    ? await writingAuthHeaders(getApiBaseUrl(), apiConfiguration.source, init.headers)
+    : new Headers(init.headers);
   headers.set("Accept", "application/json");
   const method = (init.method ?? "GET").toUpperCase();
   const hasBody = init.body !== undefined && init.body !== null;
@@ -261,6 +264,7 @@ async function request<TResponse>(
       {
         ...init,
         headers,
+        ...(headers.has("Authorization") ? { credentials: "omit" as const, redirect: "error" as const, cache: "no-store" as const } : {}),
       },
       timeoutMs,
     );
@@ -364,7 +368,8 @@ export async function analyzeText(
       {
         method: "POST",
         signal: options.signal,
-        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        headers: await writingAuthHeaders(getApiBaseUrl(), apiConfiguration.source, { Accept: "application/json", "Content-Type": "application/json" }),
+        credentials: "omit", redirect: "error", cache: "no-store",
         body: JSON.stringify(body),
       },
       options.includeLLM ? AI_REVIEW_TIMEOUT_MS : GRAMMAR_CHECK_TIMEOUT_MS,
@@ -746,8 +751,8 @@ export function gatewayCheckToAnalyzeResponse(
 }
 
 export function friendlyLlmWarning(response: GatewayCheckResponse): string | null {
-  const status = response.llm_status;
   const llm = (response.llm ?? {}) as Record<string, unknown>;
+  const status = String(response.llm_status ?? llm.status ?? "");
   const rawProvider = String(response.llm_provider ?? llm.provider ?? "").toLowerCase();
   const skipReason = String(llm.skip_reason ?? "");
   const warnings = [
@@ -766,6 +771,9 @@ export function friendlyLlmWarning(response: GatewayCheckResponse): string | nul
   }
   if (status === "completed_empty") return "AI reviewed the text but found no extra high-confidence suggestions.";
   if (status === "skipped") {
+    if (skipReason === "sign_in_required") return "Sign in with a paid account to use AI review. Local suggestions remain available.";
+    if (skipReason === "paid_access_required") return "AI review requires paid access. Local suggestions remain available.";
+    if (skipReason === "entitlement_unavailable" || skipReason === "auth_unavailable") return "AI review access could not be verified. Local suggestions remain available.";
     if (response.llm_requested === false || skipReason === "include_llm_false") {
       return "AI review was not requested. Showing local suggestions.";
     }

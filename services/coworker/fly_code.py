@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 from .agent_planning_model import DeepSeekAgentPlanner, PlannerFailure
 from .config import Settings
 from .errors import CoworkerError
+from .access_policy import require_work_access
 from .fly_code_schemas import FlyPatchGenerateRequest, FlyPatchModelOutput, FlyPatchReviewRequest
 from .fly_repository_tests import FlyRepositoryTestsMixin
 from .fly_workspace import canonical_json, canonical_sha256, validate_fly_path
@@ -313,6 +314,7 @@ class FlyCodeService(FlyRepositoryTestsMixin):
                 else:
                     raise CoworkerError("fly_proposal_replay", "This Fly proposal key already has a terminal or in-progress result. Use a new key to retry.", 409)
             else:
+                require_work_access(db, self.settings, owner, operation="fly.model_dispatch")
                 if repair_of_execution_id:
                     repair_root_proposal_id, repair_attempt = self._prepare_repair_admission(
                         db, owner, project_id, manifest, repair_of_execution_id, repair_context,
@@ -585,6 +587,8 @@ class FlyCodeService(FlyRepositoryTestsMixin):
                 if review.decision == payload.decision and review.review_sha256 == payload.review_sha256 and review.revoked_at is None:
                     return self._summary(proposal, review)
                 raise CoworkerError("fly_review_already_recorded", "A different review decision is already recorded for this patch.", 409)
+            if payload.decision == "approve":
+                require_work_access(db, self.settings, owner, operation="fly.approve")
             expires_at = min(aware(proposal.expires_at), now + timedelta(seconds=self.settings.fly_review_ttl_seconds))
             if review is None:
                 review = FlyPatchReview(
@@ -633,6 +637,7 @@ class FlyCodeService(FlyRepositoryTestsMixin):
                 preflight_applied = True
             review = db.get(FlyPatchReview, proposal_id) if not preflight_applied else None
             if not preflight_applied:
+                require_work_access(db, self.settings, owner, operation="fly.apply")
                 if review is None or review.decision != "approve" or review.revoked_at is not None:
                     raise CoworkerError("fly_patch_approval_required", "Approve the exact diff before applying it.", 403)
                 if review.review_sha256 != review_sha256 or proposal.review_sha256 != review_sha256:
@@ -718,6 +723,7 @@ class FlyCodeService(FlyRepositoryTestsMixin):
                     now = utcnow()
                     if aware(proposal.expires_at) <= now or aware(review.expires_at) <= now:
                         raise CoworkerError("fly_patch_approval_expired", "The patch approval expired during application.", 409)
+                    require_work_access(db, self.settings, owner, operation="fly.apply_commit")
                     current = {item["path"]: item for item in (manifest.files or [])}
                     planned_by_path = {item["path"]: item for item in planned_objects}
                     updated_files = dict(current)

@@ -1,0 +1,264 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import React from "react";
+import { act, create, type ReactTestRenderer } from "react-test-renderer";
+import CoworkerWorkspace from "./CoworkerWorkspace";
+import ConversationWorkspace from "./ConversationWorkspace";
+import ConversationReply from "./ConversationReply";
+import GoalWorkspace from "./GoalWorkspace";
+import { CoworkerClient, type ConversationMessageRecord, type WorkspaceManifest } from "./client";
+import { resolveWorkspaceAccess, WorkspaceAccessContext, type WorkspaceAccess, type WorkspaceAccessState } from "./workspaceAccess";
+
+const free: WorkspaceAccess = { enabled: true, status: "known", tier: "free", allowed_reply_modes: ["free"], default_reply_mode: "free", can_start_work: false };
+const paid: WorkspaceAccess = { ...free, tier: "paid", allowed_reply_modes: ["free", "premium"], default_reply_mode: "premium", can_start_work: true };
+function access(value: WorkspaceAccess | undefined): WorkspaceAccessState {
+  return { ...resolveWorkspaceAccess(value, true), accountId: "account-one" };
+}
+
+test("access projections fail closed and a free tier cannot grant Premium or Work", () => {
+  for (const value of [null, {}, { ...paid, status: "unknown" }, { ...paid, allowed_reply_modes: ["other"] }]) {
+    const result = resolveWorkspaceAccess(value, true);
+    assert.equal(result.canStartChat, false);
+    assert.equal(result.canStartWork, false);
+  }
+  assert.equal(resolveWorkspaceAccess(paid, false).canStartWork, false);
+  assert.equal(resolveWorkspaceAccess(undefined, true).enabled, false);
+  assert.equal(resolveWorkspaceAccess({ enabled: false }, true).canStartWork, true);
+  const maliciousFree = resolveWorkspaceAccess({ ...paid, tier: "free" }, true);
+  assert.deepEqual(maliciousFree.replyModes, ["free"]);
+  assert.equal(maliciousFree.defaultReplyMode, "free");
+  assert.equal(maliciousFree.canStartWork, false);
+});
+
+const stamp = "2026-12-25T00:00:00Z";
+const conversation = { id: "00000000-0000-4000-8000-000000000001", title: "Private chat", message_sequence: 1, created_at: stamp, updated_at: stamp };
+const savedMessage: ConversationMessageRecord = { id: "00000000-0000-4000-8000-000000000002", conversation_id: conversation.id, sequence: 1,
+  text: "Explain this in Bangla", intent: "chat", selected_sources: [], resource_links: [], created_at: stamp };
+const manifest: WorkspaceManifest = { schema_version: 1, workspace_id: "workspace", workspace_name: "Workspace", documents: [], artifacts: [], memory: [],
+  revision_sha256: "a".repeat(64), truncated: { documents: false, artifacts: false, memory: false } };
+
+function browser() {
+  const previous = globalThis.window;
+  globalThis.window = { location: { search: "", pathname: "/coworker", origin: "https://rukh.test" }, setInterval, clearInterval,
+    addEventListener() {}, removeEventListener() {}, sessionStorage: { getItem: () => null },
+  } as unknown as Window & typeof globalThis;
+  return () => { globalThis.window = previous; };
+}
+
+test("Free-only Chat bootstrap uses /me readiness without Work catalogs, files or memories", async () => {
+  const restore = browser();
+  let tree: ReactTestRenderer | undefined;
+  const unexpected: string[] = [];
+  const workRead = (name: string) => async () => { unexpected.push(name); throw new Error("Paid read should not bootstrap Free Chat"); };
+  const client = {
+    me: async () => ({ account_id: "account-one", workspace_name: "Workspace", access: free, preferences: {}, usage: { tasks_today: 0 }, limits: { daily_tasks: 10, upload_bytes: 1000 } }),
+    conversations: async () => ({ items: [] }),
+    runtimeManifest: async () => ({ capabilities: { conversation_replies: false, agent_runtime: true, runtime_v3: true }, editor_route_support: { conversation_task_briefs: true } }),
+    list: workRead("tasks"), documents: workRead("documents"), skills: workRead("skills"), workspaceManifest: workRead("sources"), memory: workRead("memory"),
+  } as unknown as CoworkerClient;
+  try {
+    await act(async () => { tree = create(<CoworkerWorkspace client={client} email="free@example.test" signOut={async () => undefined} />); });
+    assert.deepEqual(unexpected, []);
+    assert.equal(tree!.root.findByProps({ "aria-label": "Work" }).props.disabled, true);
+    assert.equal(tree!.root.findByProps({ "aria-label": "Attach files" }).props.disabled, true);
+    const mode = tree!.root.findByProps({ "aria-label": "Chat reply mode" });
+    assert.equal(mode.props.value, "free");
+    assert.deepEqual(mode.findAllByType("option").map(option => option.props.value), ["free"]);
+    await act(async () => tree!.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: "Hello" } }));
+    assert.equal(tree!.root.findByProps({ "aria-label": "Send message" }).props.disabled, false);
+  } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
+});
+
+test("submitted mode and intent stay fixed while a message append is pending", async () => {
+  const restore = browser();
+  let tree: ReactTestRenderer | undefined;
+  let finishAppend!: (message: ConversationMessageRecord) => void;
+  let history: ConversationMessageRecord[] = [];
+  let appendIntent: unknown;
+  let replyMode: unknown;
+  const client = {
+    conversations: async () => ({ items: [conversation] }), conversationHistory: async () => ({ items: history }),
+    conversationActivityHistory: async () => ({ items: [] }), workspaceManifest: async () => manifest, memory: async () => ({ enabled: false, facts: [] }),
+    runtimeManifest: async () => ({ capabilities: { conversation_replies: true } }),
+    appendConversationMessage: async (...args: unknown[]) => {
+      appendIntent = args[4];
+      return new Promise<ConversationMessageRecord>(resolve => { finishAppend = message => { history = [message]; resolve(message); }; });
+    },
+    replyToConversationMessageStream: async (...args: unknown[]) => { replyMode = args[6]; return { state: "completed", text: "Answer", reply_mode: args[6] }; },
+  } as unknown as CoworkerClient;
+  try {
+    await act(async () => { tree = create(<WorkspaceAccessContext.Provider value={access(paid)}><ConversationWorkspace client={client} openAgent={() => undefined} /></WorkspaceAccessContext.Provider>); });
+    await act(async () => tree!.root.findByProps({ "aria-label": "Chat reply mode" }).props.onChange({ target: { value: "free" } }));
+    await act(async () => tree!.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: savedMessage.text } }));
+    let submission!: Promise<void>;
+    await act(async () => { submission = tree!.root.findByProps({ "aria-label": "Message composer" }).props.onSubmit({ preventDefault() {} }); });
+    await act(async () => tree!.root.findByProps({ "aria-label": "Chat reply mode" }).props.onChange({ target: { value: "premium" } }));
+    await act(async () => { finishAppend(savedMessage); await submission; });
+    assert.equal(appendIntent, "chat");
+    assert.equal(replyMode, "free");
+    assert.equal(tree!.root.findByProps({ "aria-label": "Answer mode" }).children.join(""), "Free Chat");
+  } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
+});
+
+test("unknown access preserves saved Premium answer readback and sends no new reply", async () => {
+  const restore = browser();
+  let tree: ReactTestRenderer | undefined;
+  let calls = 0;
+  const message = { ...savedMessage, assistant_reply: { state: "completed" as const, text: "Saved premium answer", reply_mode: "premium" as const } };
+  const client = {
+    conversations: async () => ({ items: [conversation] }), conversationHistory: async () => ({ items: [message] }),
+    conversationActivityHistory: async () => ({ items: [] }), runtimeManifest: async () => ({ capabilities: { conversation_replies: true } }),
+    replyToConversationMessageStream: async () => { calls++; },
+  } as unknown as CoworkerClient;
+  try {
+    await act(async () => { tree = create(<WorkspaceAccessContext.Provider value={resolveWorkspaceAccess(null, false)}><ConversationWorkspace client={client} openAgent={() => undefined} /></WorkspaceAccessContext.Provider>); });
+    await act(async () => tree!.root.findByType(ConversationReply).props.retry());
+    assert.equal(calls, 0);
+    assert.equal(tree!.root.findByProps({ "aria-label": "Answer mode" }).children.join(""), "Premium Chat");
+    assert.ok(tree!.root.findAllByType("button").some(button => button.children.includes("Delete conversation") && !button.props.disabled));
+  } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
+});
+
+test("client serializes only intent and mode preferences and validates streamed modes", async () => {
+  const previous = globalThis.fetch;
+  const bodies: unknown[] = [];
+  globalThis.fetch = (async (_url, options) => {
+    bodies.push(JSON.parse(String(options?.body)));
+    return new Response(JSON.stringify({ state: "completed", text: "Answer", reply_mode: "free" }), { headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const client = new CoworkerClient("/backend", async () => "token");
+    await client.appendConversationMessage(conversation.id, savedMessage.text, "request-key", [], "chat");
+    await client.replyToConversationMessage(conversation.id, savedMessage.id, 1, undefined, undefined, "free");
+    assert.deepEqual(bodies, [{ text: savedMessage.text, client_request_key: "request-key", selected_resource_ids: [], intent: "chat" }, { expected_sequence: 1, reply_mode: "free" }]);
+    globalThis.fetch = (async () => new Response('event: final\ndata: {"state":"completed","text":"answer","reply_mode":"other"}\n\n', { headers: { "Content-Type": "text/event-stream" } })) as typeof fetch;
+    await assert.rejects(client.replyToConversationMessageStream(conversation.id, savedMessage.id, 1, () => undefined, undefined, undefined, "free"), /invalid reply/);
+  } finally { globalThis.fetch = previous; }
+});
+
+test("downgraded Work history keeps pause and cancel while blocking new work and resume", async () => {
+  const goal = { id: "goal-one", objective: "Saved goal", success_criteria: [], constraints: [], timezone: "UTC", revision: 1,
+    state: "active", milestones: [], budget: { max_runs: 10 }, authorized_resources: [], run_links: [], created_at: stamp, updated_at: stamp };
+  const transitions: string[] = [];
+  let runs = 0;
+  const client = {
+    goals: async () => ({ enabled: true, goals: [goal] }),
+    personalSuggestionPreferences: async () => ({ available: false }), personalSuggestions: async () => ({ suggestions: [] }),
+    transitionGoal: async (_id: string, _revision: number, action: string) => { transitions.push(action); return { ...goal, state: action === "pause" ? "paused" : "cancelled", revision: 2 }; },
+    runGoal: async () => { runs++; },
+  } as unknown as CoworkerClient;
+  const render = (value: WorkspaceAccess) => <WorkspaceAccessContext.Provider value={access(value)}><GoalWorkspace client={client} openAgent={() => undefined} openAutomations={() => undefined} /></WorkspaceAccessContext.Provider>;
+  let tree!: ReactTestRenderer;
+  const button = (label: string) => tree.root.findAllByType("button").find(node => node.children.includes(label))!;
+  try {
+    await act(async () => { tree = create(render(paid)); });
+    assert.equal(button("Run bounded work now").props.disabled, false);
+    await act(async () => tree.update(render(free)));
+    assert.equal(button("Run bounded work now").props.disabled, true);
+    assert.equal(button("Revise").props.disabled, true);
+    await act(async () => button("Run bounded work now").props.onClick());
+    assert.equal(runs, 0);
+    assert.equal(button("Pause").props.disabled, false);
+    await act(async () => button("Pause").props.onClick());
+    assert.equal(button("Resume").props.disabled, true);
+    await act(async () => button("Resume").props.onClick());
+    await act(async () => button("Cancel goal").props.onClick());
+    assert.deepEqual(transitions, ["pause", "cancel"]);
+  } finally { if (tree) await act(async () => tree.unmount()); }
+});
+
+test("paid Free Chat blocks selected file context without silently removing it", async () => {
+  const restore = browser();
+  let tree: ReactTestRenderer | undefined;
+  let appends = 0;
+  const sourceManifest = { ...manifest, documents: [{ document_id: "document-one", version_id: "version-one", name: "private.txt", version: 1, sha256: "b".repeat(64), available: true, trust: "untrusted_source" }] };
+  const client = {
+    conversations: async () => ({ items: [conversation] }), conversationHistory: async () => ({ items: [] }),
+    conversationActivityHistory: async () => ({ items: [] }), workspaceManifest: async () => sourceManifest, memory: async () => ({ enabled: false, facts: [] }),
+    runtimeManifest: async () => ({ capabilities: { conversation_replies: true, grounded_conversation_replies: true } }),
+    appendConversationMessage: async () => { appends++; return savedMessage; },
+  } as unknown as CoworkerClient;
+  try {
+    await act(async () => { tree = create(<WorkspaceAccessContext.Provider value={access(paid)}><ConversationWorkspace client={client} openAgent={() => undefined} /></WorkspaceAccessContext.Provider>); });
+    const source = tree!.root.findAllByType("input").find(node => node.props.type === "checkbox")!;
+    await act(async () => source.props.onChange({ target: { checked: true } }));
+    await act(async () => tree!.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: "Summarize this" } }));
+    await act(async () => tree!.root.findByProps({ "aria-label": "Chat reply mode" }).props.onChange({ target: { value: "free" } }));
+    assert.equal(tree!.root.findByProps({ "aria-label": "Send message" }).props.disabled, true);
+    assert.ok(tree!.root.findByProps({ "aria-label": "Remove private.txt" }));
+    await act(async () => tree!.root.findByProps({ "aria-label": "Message composer" }).props.onSubmit({ preventDefault() {} }));
+    assert.equal(appends, 0);
+    await act(async () => tree!.root.findByProps({ "aria-label": "Chat reply mode" }).props.onChange({ target: { value: "premium" } }));
+    assert.equal(tree!.root.findByProps({ "aria-label": "Send message" }).props.disabled, false);
+  } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
+});
+
+test("reply mode preference belongs to the authenticated account", async () => {
+  const restore = browser();
+  let tree: ReactTestRenderer | undefined;
+  const client = {
+    conversations: async () => ({ items: [] }), workspaceManifest: async () => manifest, memory: async () => ({ enabled: false, facts: [] }),
+    runtimeManifest: async () => ({ capabilities: { conversation_replies: true } }),
+  } as unknown as CoworkerClient;
+  const render = (accountId: string) => <WorkspaceAccessContext.Provider value={{ ...access(paid), accountId }}><ConversationWorkspace client={client} openAgent={() => undefined} /></WorkspaceAccessContext.Provider>;
+  try {
+    await act(async () => { tree = create(render("one")); });
+    await act(async () => tree!.root.findByProps({ "aria-label": "Chat reply mode" }).props.onChange({ target: { value: "free" } }));
+    await act(async () => tree!.update(render("two")));
+    assert.equal(tree!.root.findByProps({ "aria-label": "Chat reply mode" }).props.value, "premium");
+  } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
+});
+
+test("only entitlement errors notify access refresh listeners and a failure is never retried", async () => {
+  const previous = globalThis.fetch;
+  let calls = 0;
+  let refreshed = 0;
+  let code = "paid_access_required";
+  globalThis.fetch = (async () => { calls++; return new Response(JSON.stringify({ error: { code, message: "Denied" } }), { status: 403 }); }) as typeof fetch;
+  const client = new CoworkerClient("/backend", async () => "token");
+  const stop = client.onAccessDenied(() => { refreshed++; });
+  try {
+    await assert.rejects(client.replyToConversationMessage(conversation.id, savedMessage.id, 1));
+    assert.equal(calls, 1);
+    assert.equal(refreshed, 1);
+    code = "feature_disabled";
+    await assert.rejects(client.replyToConversationMessage(conversation.id, savedMessage.id, 1));
+    assert.equal(refreshed, 1);
+    stop();
+    code = "entitlement_unavailable";
+    await assert.rejects(client.replyToConversationMessage(conversation.id, savedMessage.id, 1));
+    assert.equal(refreshed, 1);
+  } finally { stop(); globalThis.fetch = previous; }
+});
+
+for (const rollback of [false, true]) {
+  test(`an explicit Free preference never becomes paid after ${rollback ? "flag-off rollback" : "Free route closure"}`, async () => {
+    const restore = browser();
+    let tree: ReactTestRenderer | undefined;
+    let appends = 0;
+    const client = {
+      conversations: async () => ({ items: [conversation] }), conversationHistory: async () => ({ items: [] }),
+      conversationActivityHistory: async () => ({ items: [] }), workspaceManifest: async () => manifest, memory: async () => ({ enabled: false, facts: [] }),
+      runtimeManifest: async () => ({ capabilities: { conversation_replies: true } }),
+      appendConversationMessage: async () => { appends++; return savedMessage; },
+    } as unknown as CoworkerClient;
+    const render = (value: WorkspaceAccess | undefined) => <WorkspaceAccessContext.Provider value={access(value)}><ConversationWorkspace client={client} openAgent={() => undefined} /></WorkspaceAccessContext.Provider>;
+    try {
+      await act(async () => { tree = create(render(paid)); });
+      await act(async () => tree!.root.findByProps({ "aria-label": "Chat reply mode" }).props.onChange({ target: { value: "free" } }));
+      await act(async () => tree!.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: "Keep this free" } }));
+      await act(async () => tree!.update(render(rollback ? undefined : { ...paid, allowed_reply_modes: ["premium"], default_reply_mode: "premium" })));
+      assert.equal(tree!.root.findByProps({ "aria-label": "Chat reply mode" }).props.value, "free");
+      assert.equal(tree!.root.findByProps({ "aria-label": "Send message" }).props.disabled, true);
+      await act(async () => tree!.root.findByProps({ "aria-label": "Message composer" }).props.onSubmit({ preventDefault() {} }));
+      assert.equal(appends, 0);
+      if (rollback) {
+        await act(async () => tree!.root.findAllByType("button").find(button => button.children.includes("Use standard Chat"))!.props.onClick());
+      } else {
+        await act(async () => tree!.root.findByProps({ "aria-label": "Chat reply mode" }).props.onChange({ target: { value: "premium" } }));
+      }
+      assert.equal(tree!.root.findByProps({ "aria-label": "Send message" }).props.disabled, false);
+      assert.equal(appends, 0, "a mode choice alone never starts a message or inference");
+    } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
+  });
+}

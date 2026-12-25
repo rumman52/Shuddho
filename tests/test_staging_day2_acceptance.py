@@ -26,7 +26,7 @@ def proofs():
                     'provider_policy_sha256': 'e' * 64,
                     'build_reference': 'sha256:immutable-staging-api-worker-build',
                     'deployment_reference': 'render-staging-change-ticket-123',
-                    'build_digest': '4' * 64, 'schema_revision': '0073_worker_runtime_identity',
+                    'build_digest': '4' * 64, 'schema_revision': gate.EXPECTED_SCHEMA_REVISION,
                     'model_provider': 'deepseek', 'model_id': 'deepseek-flash',
                     'task_queue': 'shuddho-documents-v1',
                     'runtime_identity_sha256': '5' * 64},
@@ -34,7 +34,7 @@ def proofs():
     run = {
         'status': 'passed', 'release_id': 'day2-001', 'source_revision': SHA,
         'runtime_manifest_sha256': DIGEST,
-        'build_digest': '4' * 64, 'schema_revision': '0073_worker_runtime_identity',
+        'build_digest': '4' * 64, 'schema_revision': gate.EXPECTED_SCHEMA_REVISION,
         'model_provider': 'deepseek', 'model_id': 'deepseek-flash',
         'task_queue': 'shuddho-documents-v1', 'runtime_identity_sha256': '5' * 64,
         'document_id': 'doc-a', 'document_version_id': 'ver-a', 'document_sha256': '1' * 64,
@@ -95,7 +95,7 @@ def proofs():
         'document_outbox': {'task_id': 'task-a', 'effect_count': 1,
                             'delivered': True, 'dispatch_attempts': 1},
         'worker': {'id': 'worker-a', 'task_queue': 'shuddho-documents-v1', 'source_revision': SHA,
-                   'build_digest': '4' * 64, 'schema_revision': '0073_worker_runtime_identity',
+                   'build_digest': '4' * 64, 'schema_revision': gate.EXPECTED_SCHEMA_REVISION,
                    'model_provider': 'deepseek', 'model_id': 'deepseek-flash',
                    'runtime_identity_sha256': '5' * 64,
                    'heartbeat_before': '2026-11-12T11:00:00+00:00',
@@ -140,7 +140,7 @@ def proofs():
     }
     restore['recovery_outbox'] = copy.deepcopy(recovery['recovery_outbox'])
     restore['archive_integrity'] = {
-        'status': 'verified', 'source_schema_revision': '0073_worker_runtime_identity',
+        'status': 'verified', 'source_schema_revision': gate.EXPECTED_SCHEMA_REVISION,
         'postgres_archive_sha256': '6' * 64, 'postgres_schema_sha256': 'd' * 64,
         'postgres_table_count': 84,
         'postgres_row_count': 1,

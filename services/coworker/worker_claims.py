@@ -28,6 +28,7 @@ def lock_running_worker(
     task_queue: str,
     now: datetime,
     heartbeat_ttl_seconds: int,
+    settings=None,
 ) -> WorkerInstance | None:
     """Lock and refresh a worker only if it is eligible to start a new claim."""
     if not worker_id:
@@ -45,6 +46,10 @@ def lock_running_worker(
         or _aware(worker.heartbeat_at) < now - timedelta(seconds=heartbeat_ttl_seconds)
     ):
         return None
+    if settings is not None and settings.access_policy_enabled:
+        from .access_qualification import work_access_sha256
+        if worker.access_policy_sha256 != work_access_sha256(settings):
+            return None
     worker.heartbeat_at = now
     return worker
 

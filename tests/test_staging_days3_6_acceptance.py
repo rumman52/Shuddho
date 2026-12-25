@@ -14,7 +14,7 @@ D2 = "c" * 64
 D3 = "d" * 64
 D4 = "e" * 64
 D5 = "f" * 64
-SOURCE_DATABASE_REVISION = "0073_worker_runtime_identity"
+SOURCE_DATABASE_REVISION = migration_graph()[1]
 T0 = "2026-11-18T00:00:00Z"
 T1 = "2026-11-18T01:00:00Z"
 T2 = "2026-11-18T02:00:00Z"
@@ -478,7 +478,7 @@ def _with_database_revision(revision):
     return receipts
 
 
-@pytest.mark.parametrize("revision", ["0070", "0072_merge_0071_heads", "missing_revision"])
+@pytest.mark.parametrize("revision", ["0070", "0072_merge_0071_heads", "0073_worker_runtime_identity", "missing_revision"])
 def test_days36_rejects_matching_non_head_schema(revision):
     with pytest.raises(gate.Days36EvidenceError, match="checked-out Alembic head"):
         validate(_with_database_revision(revision))

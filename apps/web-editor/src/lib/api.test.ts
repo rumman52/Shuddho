@@ -774,3 +774,10 @@ test("keeps the legacy Render URL in a development build", () => {
   });
   assert.equal(config.apiBaseUrl, "https://shuddho-api.onrender.com");
 });
+
+test("Writing access skips explain paid or unknown access without claiming an AI review", async () => {
+  const { friendlyLlmWarning } = await import("./api");
+  assert.match(friendlyLlmWarning({ llm_requested: true, llm_status: "skipped", llm: { skip_reason: "paid_access_required" } })!, /requires paid access/);
+  assert.match(friendlyLlmWarning({ llm_requested: true, llm_status: "skipped", llm: { skip_reason: "sign_in_required" } })!, /Sign in/);
+  assert.match(friendlyLlmWarning({ llm_requested: true, llm_status: "skipped", llm: { skip_reason: "entitlement_unavailable" } })!, /could not be verified/);
+});

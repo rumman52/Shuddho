@@ -27,7 +27,7 @@ TASK = "22222222-2222-4222-8222-222222222222"
 def _runtime():
     identity = {
         "schema_version": 3, "environment": "staging", "source_revision": SHA,
-        "build_digest": "b" * 64, "schema_revision": "0073_worker_runtime_identity",
+        "build_digest": "b" * 64, "schema_revision": freeze.EXPECTED_SCHEMA_REVISION,
         "model_provider": "deepseek", "model_id": "deepseek-flash",
         "task_queue": "shuddho-documents-v1",
         "capabilities": {key: key == "coworker" for key in freeze.API_RUNTIME_CAPABILITY_KEYS},

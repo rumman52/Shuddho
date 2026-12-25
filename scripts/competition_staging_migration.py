@@ -1,14 +1,15 @@
-"""One-time, guarded 0070 -> 0073 staging Alembic upgrade after a verified backup."""
+"""Guarded original-0070 staging upgrade to the reviewed head after a verified backup."""
 import argparse
 from hashlib import sha256
 import os
 from pathlib import Path
 import re
 from scripts.staging_prerequisite_preflight import PreflightFailure, STAGING_DB_USER, _validate_postgresql_url
+from scripts.staging_release_freeze import EXPECTED_SCHEMA_REVISION
 
 OWNER = "postgres." + STAGING_DB_USER.split(".",1)[1]
 SOURCE = "0070"
-TARGET = "0073_worker_runtime_identity"
+TARGET = EXPECTED_SCHEMA_REVISION
 
 
 class GuardError(RuntimeError):
@@ -64,7 +65,7 @@ def apply(root: Path, env):
 
     _, head=migration_graph()
     if head!=TARGET:
-        raise GuardError("Code migration head is not the reviewed 0073 revision.")
+        raise GuardError(f"Code migration head is not the reviewed {TARGET} revision.")
     receipt=root/"original-db"/"verification.json"
     archive=root/"original-db"/"coworker.dump"
     objects=root/"original-empty-objects"
@@ -111,7 +112,7 @@ def apply(root: Path, env):
             conn.close()
     finally:
         engine.dispose()
-    print("Verified 0070 -> 0073 using the staging runtime role.")
+    print(f"Verified {SOURCE} -> {TARGET} using the staging runtime role.")
 
 
 def main():

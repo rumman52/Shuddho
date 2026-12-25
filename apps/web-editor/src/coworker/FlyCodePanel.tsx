@@ -1,3 +1,4 @@
+import { useWorkspaceAccess } from "./workspaceAccess";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { CoworkerClient, FlyCodeStatus, FlyPatchProposal, FlyRepositoryTest, FlyStdioPlan, FlyTestOptions, FlyTestProfile, FlyWorkspaceManifest } from "./client";
 import "./fly-code-panel.css";
@@ -114,6 +115,7 @@ function reconcileTests(current: FlyRepositoryTest[], incoming: FlyRepositoryTes
 }
 
 export default function FlyCodePanel({ client, projectId, localChanges, parentBusy, editorManifestSha256, syncWorkspace, onWorkspaceApplied, onWorkspaceLoaded, onBusyChange }: FlyCodePanelProps) {
+  const { canStartWork } = useWorkspaceAccess();
   const [status, setStatus] = useState<FlyCodeStatus | null>(null);
   const [workspace, setWorkspace] = useState<FlyWorkspaceManifest | null>(null);
   const [proposals, setProposals] = useState<FlyPatchProposal[]>([]);
@@ -198,6 +200,7 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
   }, [client, projectId, pending]);
 
   async function perform(label: string, action: (current: () => boolean) => Promise<void>) {
+    if (!canStartWork && !["refresh", "load", "proposal", "cancel", "reject"].includes(label)) return;
     if (parentBusy || latest.current.parentBusy || operation.current || renderScope !== scope.current ||
       latest.current.client !== client || latest.current.projectId !== projectId) return;
     operation.current = true;
@@ -248,7 +251,7 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
   const reviewable = Boolean(status?.generation_enabled && selected?.state === "unreviewed" && matching && exactDiffs && unexpired(selected.expires_at));
   const approved = Boolean(reviewable && selected?.review?.decision === "approve" && !selected.review.revoked_at &&
     selected.review.review_sha256 === selected.review_sha256 && unexpired(selected.review.expires_at));
-  const mutable = Boolean(projectId && workspace && status?.generation_enabled && !busy);
+  const mutable = Boolean(canStartWork && projectId && workspace && status?.generation_enabled && !busy);
   const sameEditorSnapshot = Boolean(workspace?.revision && workspace.project_id === projectId && editorManifestSha256 === workspace.sha256 && !localChanges);
   const testEnabled = Boolean(status?.repository_execution_enabled && testProfiles?.includes(testProfile));
   const casePreview = functionalPreview(workspace, caseManifestPath);
@@ -256,7 +259,7 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
 
   function review(decision: "approve" | "reject") {
     if (!selected || !reviewable || !sameEditorSnapshot || (decision === "approve" && !reviewed)) return;
-    return perform("review", async current => {
+    return perform(decision === "reject" ? "reject" : "review", async current => {
       const updated = await client.reviewFlyPatch(projectId, selected.id, selected.review_sha256, decision);
       if (current()) { rememberProposal({ ...selected, ...updated }); setNotice(decision === "approve" ? "Approved. Apply separately to update your private workspace." : "Proposal rejected."); }
     });
@@ -407,9 +410,9 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
         <label><input type="checkbox" aria-label="I reviewed every file diff" checked={reviewed} disabled={!reviewable || Boolean(busy) || !sameEditorSnapshot}
           onChange={event => setReviewed(event.target.checked)} /> I reviewed every file diff and this exact digest.</label>
         <div className="rukh-fly-code-actions">
-          <button type="button" disabled={!reviewable || !reviewed || approved || Boolean(busy) || !sameEditorSnapshot} onClick={() => review("approve")}>Approve exact diff</button>
+          <button type="button" disabled={!canStartWork || !reviewable || !reviewed || approved || Boolean(busy) || !sameEditorSnapshot} onClick={() => review("approve")}>Approve exact diff</button>
           <button type="button" disabled={!reviewable || approved || Boolean(busy) || !sameEditorSnapshot} onClick={() => review("reject")}>Reject proposal</button>
-          <button type="button" disabled={!approved || Boolean(busy) || !sameEditorSnapshot} onClick={apply}>Apply to Fly workspace</button>
+          <button type="button" disabled={!canStartWork || !approved || Boolean(busy) || !sameEditorSnapshot} onClick={apply}>Apply to Fly workspace</button>
         </div>
         <p>Apply updates this private Fly workspace. It does not push changes to GitHub.</p>
       </section>}
@@ -437,7 +440,7 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
           </> : <p>Select a valid case file with 1–8 cases and a Python program in this workspace.</p>}
         </>}
         {!testEnabled && <p>Repository tests are unavailable in this environment.</p>}
-        <button type="button" disabled={!testEnabled || !caseSelectionReady || !sameEditorSnapshot || Boolean(busy) || pending} onClick={runTests}>
+        <button type="button" disabled={!canStartWork || !testEnabled || !caseSelectionReady || !sameEditorSnapshot || Boolean(busy) || pending} onClick={runTests}>
           {testProfile === "python_stdio_v1" ? "Run reviewed cases" : "Run repository tests"}</button>
         {testProfiles !== null && tests.map(item => <article key={item.id} className="rukh-fly-code-test-result">
           <header><strong>{flyTestState(item)}</strong><span>{admittedProfile(item) ?? "Unavailable profile"}</span></header>
@@ -452,7 +455,7 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
             const cancelled = await client.cancelFlyRepositoryTest(projectId, item.id);
             if (current()) setTests(items => items.map(value => value.id === item.id ? cancelled : value));
           })}>Cancel tests</button>}
-          {item.state === "failed" && <button type="button" disabled={!status?.automated_repair_enabled || Boolean(busy) || !sameEditorSnapshot ||
+          {item.state === "failed" && <button type="button" disabled={!canStartWork || !status?.automated_repair_enabled || Boolean(busy) || !sameEditorSnapshot ||
             item.fly_workspace_revision !== workspace?.revision || item.fly_manifest_sha256 !== workspace.sha256}
             onClick={() => repair(item)}>Generate repair proposal</button>}
           {(item.result.stdout || item.result.stderr) && <details><summary>Test diagnostics · untrusted output</summary><pre>{[item.result.stdout, item.result.stderr].filter(Boolean).join("\n")}</pre></details>}

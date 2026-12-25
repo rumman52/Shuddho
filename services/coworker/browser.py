@@ -13,6 +13,7 @@ from sqlalchemy import and_, func, or_, select
 from .action_security import TokenVault
 from .browser_schemas import BrowserFormPrepareCreate, BrowserNavigateCreate, BrowserSessionCreate, BrowserTakeoverInputCreate, BrowserTakeoverInteractionCreate
 from .errors import CoworkerError
+from .access_policy import require_work_access
 from .models import Account, AuditEvent, BrowserCommand, BrowserSession, Workspace, utcnow
 from .repository import aware, iso, not_found
 
@@ -696,6 +697,7 @@ class BrowserRepository:
                         409,
                     )
                 return self._dto(previous), False
+            require_work_access(db, self.settings, owner, operation="browser.create")
             active = db.scalar(select(func.count()).select_from(BrowserSession).where(
                 BrowserSession.owner_id == owner,
                 BrowserSession.state.in_(tuple(ACTIVE_BROWSER_STATES)),
@@ -883,6 +885,7 @@ class BrowserRepository:
             sequence = (db.scalar(select(func.max(BrowserCommand.sequence)).where(
                 BrowserCommand.session_id == session_id,
             )) or 0) + 1
+            require_work_access(db, self.settings, owner, operation="browser.command")
             command = BrowserCommand(
                 id=str(uuid4()),
                 session_id=session_id,
@@ -959,6 +962,7 @@ class BrowserRepository:
                 if len(commands) != 1 or commands[0].kind != "navigate" or commands[0].target_url != target_url:
                     raise CoworkerError("browser_agent_scope", "The Agent browser session changed.", 409)
                 return self._command_dto(commands[0])
+            require_work_access(db, self.settings, owner, operation="browser.command")
             command = BrowserCommand(
                 id=str(uuid4()), session_id=session_id, owner_id=owner,
                 sequence=1, kind="navigate", target_url=target_url,
@@ -1033,6 +1037,7 @@ class BrowserRepository:
             sequence = (db.scalar(select(func.max(BrowserCommand.sequence)).where(
                 BrowserCommand.session_id == session_id,
             )) or 0) + 1
+            require_work_access(db, self.settings, owner, operation="browser.command")
             command = BrowserCommand(
                 id=str(uuid4()),
                 session_id=session_id,
@@ -1154,6 +1159,7 @@ class BrowserRepository:
             sequence = (db.scalar(select(func.max(BrowserCommand.sequence)).where(
                 BrowserCommand.session_id == session_id,
             )) or 0) + 1
+            require_work_access(db, self.settings, owner, operation="browser.command")
             command = BrowserCommand(
                 id=str(uuid4()),
                 session_id=session_id,
@@ -1283,6 +1289,7 @@ class BrowserRepository:
                 "y": request.y,
                 "key": request.key,
             }
+            require_work_access(db, self.settings, owner, operation="browser.command")
             command = BrowserCommand(
                 id=str(uuid4()),
                 session_id=session_id,
@@ -1369,6 +1376,7 @@ class BrowserRepository:
             sequence = (db.scalar(select(func.max(BrowserCommand.sequence)).where(
                 BrowserCommand.session_id == session_id,
             )) or 0) + 1
+            require_work_access(db, self.settings, owner, operation="browser.command")
             command = BrowserCommand(
                 id=str(uuid4()),
                 session_id=session_id,
@@ -1431,6 +1439,7 @@ class BrowserRepository:
                 self._clear_storage_state(row)
                 self._clear_takeover_frame(row)
                 raise CoworkerError("browser_session_expired", "This browser session expired.", 410)
+            require_work_access(db, self.settings, owner, operation="browser.resume")
             row.state = "prepared"
             row.takeover_required = False
             row.takeover_reason = None
@@ -1628,6 +1637,23 @@ class BrowserRepository:
                 if earlier_pending:
                     continue
                 session = db.get(BrowserSession, command.session_id)
+                try:
+                    require_work_access(db, self.settings, command.owner_id, operation="browser.dispatch")
+                except CoworkerError as error:
+                    if error.code == "entitlement_unavailable":
+                        command.lease_until = now + timedelta(seconds=30)
+                        continue
+                    if error.code != "paid_access_required":
+                        raise
+                    command.state, command.error_code, command.finished_at = "failed", error.code, now
+                    command.lease_until = None
+                    command.claimed_by = None
+                    session.state, session.cancel_requested = "cancelled", True
+                    session.updated_at = now
+                    self._clear_takeover_affinity(session)
+                    self._clear_takeover_frame(session)
+                    self._clear_storage_state(session)
+                    continue
                 if self._revoke_disabled_agent_read(command, session, now):
                     continue
                 if command.kind in TAKEOVER_AFFINITY_KINDS:

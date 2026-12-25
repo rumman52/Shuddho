@@ -35,3 +35,6 @@ test-artifacts/
 
 apps/web-editor/.env.local
 apps/web-editor/.env.*.local
+
+# Transient frontend test bundles; never publish compiled fixtures.
+.test-dist/

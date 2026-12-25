@@ -723,15 +723,30 @@ jobs:
           name: writing-roundtrip
           path: /tmp/writing-roundtrip.xml
           if-no-files-found: warn
+      - name: Verify Chat access, paid Work and Writing boundaries without skips
+        run: |
+          uv run --extra coworker pytest tests/test_chat_access_policy.py tests/test_chat_tier_routing.py tests/test_groq_chat_adapter.py tests/test_work_access_policy.py tests/test_writing_paid_access.py tests/test_chat_access_qualification.py tests/test_chat_access_retention.py -q -rs --junitxml=/tmp/chat-access-policy.xml
+          for module in tests.test_chat_access_policy tests.test_chat_tier_routing tests.test_groq_chat_adapter tests.test_work_access_policy tests.test_writing_paid_access tests.test_chat_access_qualification tests.test_chat_access_retention; do
+            uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/chat-access-policy.xml --required-module "$module"
+          done
+      - name: Preserve Chat access boundary evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chat-access-policy-${{ github.sha }}
+          path: /tmp/chat-access-policy.xml
+          if-no-files-found: warn
       - name: Verify durable conversation ownership and PostgreSQL races
         run: |
-          uv run --extra coworker pytest tests/test_coworker_projects.py tests/test_conversations.py tests/test_conversation_replies.py tests/test_conversation_context.py tests/test_conversation_dispatch.py tests/test_coworker_postgres.py tests/test_coworker.py::test_simple_question_does_not_create_agent_run -q -rs --junitxml=/tmp/conversations.xml
+          uv run --extra coworker pytest tests/test_coworker_projects.py tests/test_conversations.py tests/test_conversation_replies.py tests/test_conversation_context.py tests/test_conversation_dispatch.py tests/test_coworker_postgres.py tests/test_chat_access_postgres.py tests/test_chat_routing_postgres.py tests/test_coworker.py::test_simple_question_does_not_create_agent_run -q -rs --junitxml=/tmp/conversations.xml
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/conversations.xml --required-module tests.test_coworker_projects
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/conversations.xml --required-module tests.test_conversations
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/conversations.xml --required-module tests.test_conversation_replies
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/conversations.xml --required-module tests.test_conversation_context
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/conversations.xml --required-module tests.test_conversation_dispatch
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/conversations.xml --required-module tests.test_coworker_postgres
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/conversations.xml --required-module tests.test_chat_access_postgres
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/conversations.xml --required-module tests.test_chat_routing_postgres
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/conversations.xml --required-module tests.test_coworker
       - name: Verify connected-read authorization and revocation without skips
         run: |
@@ -1054,6 +1069,8 @@ jobs:
         run: |
           uv run --extra coworker pytest \
             tests/test_coworker_postgres.py \
+            tests/test_chat_access_postgres.py \
+            tests/test_chat_routing_postgres.py \
             tests/test_goal_planner_budget_postgres.py \
             tests/test_cw11_registry.py \
             tests/test_cw11_registry_postgres.py \
@@ -1068,6 +1085,8 @@ jobs:
             -q -rs --junitxml=/tmp/priority4-postgres18.xml
           for module in \
             tests.test_coworker_postgres \
+            tests.test_chat_access_postgres \
+            tests.test_chat_routing_postgres \
             tests.test_goal_planner_budget_postgres \
             tests.test_cw11_registry \
             tests.test_cw11_registry_postgres \

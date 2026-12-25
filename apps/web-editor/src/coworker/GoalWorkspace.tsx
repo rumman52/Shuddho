@@ -1,3 +1,4 @@
+import { useWorkspaceAccess } from "./workspaceAccess";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { CoworkerClient, WorkspaceError, type PersonalGoal, type PersonalSuggestion, type PersonalSuggestionPreferences, type ProjectRecord, type ProjectDetail, type SourceDocument } from "./client";
 
@@ -8,6 +9,7 @@ function lines(value: string) {
 }
 
 export default function GoalWorkspace({ client, openAgent, openAutomations }: { client: CoworkerClient; openAgent: () => void; openAutomations: () => void }) {
+  const { canStartWork } = useWorkspaceAccess();
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [goals, setGoals] = useState<PersonalGoal[]>([]);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
@@ -109,6 +111,7 @@ export default function GoalWorkspace({ client, openAgent, openAutomations }: { 
 
   async function create(event: FormEvent) {
     event.preventDefault();
+    if (!canStartWork) return;
     if (busy) return;
     if (!createKey.current) createKey.current = crypto.randomUUID();
     setBusy("create"); setError(""); setNotice("");
@@ -134,6 +137,7 @@ export default function GoalWorkspace({ client, openAgent, openAutomations }: { 
   }
 
   async function transition(action: "pause" | "resume" | "cancel") {
+    if (!canStartWork && action === "resume") return;
     if (!current || busy) return;
     setBusy(action); setError(""); setNotice("");
     try { replaceGoal(await client.transitionGoal(current.id, current.revision, action)); }
@@ -142,6 +146,7 @@ export default function GoalWorkspace({ client, openAgent, openAutomations }: { 
   }
 
   async function runNow() {
+    if (!canStartWork) return;
     if (!current || current.state !== "active" || busy || runInFlight.current) return;
     const goalId = current.id;
     const goalRevision = current.revision;
@@ -165,6 +170,7 @@ export default function GoalWorkspace({ client, openAgent, openAutomations }: { 
   }
 
   async function setSuggestionsEnabled(next: boolean) {
+    if (!canStartWork && next) return;
     if (busy) return;
     setBusy("suggestion-preferences"); setError(""); setNotice("");
     try {
@@ -187,6 +193,7 @@ export default function GoalWorkspace({ client, openAgent, openAutomations }: { 
   }
 
   async function setSuggestionDeliveryEnabled(next: boolean) {
+    if (!canStartWork && next) return;
     if (busy || !suggestionPreferences?.enabled) return;
     setBusy("suggestion-delivery"); setError(""); setNotice("");
     try {
@@ -205,6 +212,7 @@ export default function GoalWorkspace({ client, openAgent, openAutomations }: { 
   }
 
   async function setSuggestionEventDeliveryEnabled(next: boolean) {
+    if (!canStartWork && next) return;
     if (busy || !suggestionPreferences?.enabled || !suggestionPreferences.delivery_enabled) return;
     setBusy("suggestion-event-delivery"); setError(""); setNotice("");
     try {
@@ -223,6 +231,7 @@ export default function GoalWorkspace({ client, openAgent, openAutomations }: { 
   }
 
   async function rankSuggestions() {
+    if (!canStartWork) return;
     if (busy || !suggestionPreferences?.model_relevance_available || suggestions.length < 2) return;
     setBusy("suggestion-ranking"); setError(""); setNotice("");
     try {
@@ -260,6 +269,7 @@ export default function GoalWorkspace({ client, openAgent, openAutomations }: { 
   }
 
   async function reviseObjective() {
+    if (!canStartWork) return;
     if (!current || busy) return;
     const revised = window.prompt("Revise the goal objective. Existing runs keep their accepted revision.", current.objective)?.trim();
     if (!revised || revised === current.objective) return;
@@ -320,7 +330,7 @@ export default function GoalWorkspace({ client, openAgent, openAutomations }: { 
                 I approve this exact goal and document read scope.</label>
             </>}
           </fieldset>
-          <button className="cw-primary" type="submit" disabled={Boolean(busy) || !objective.trim() || !documentsApproved}>{busy === "create" ? "Creating…" : "Create goal"}<span aria-hidden="true">↗</span></button>
+          <button className="cw-primary" type="submit" disabled={!canStartWork || Boolean(busy) || !objective.trim() || !documentsApproved}>{busy === "create" ? "Creating…" : "Create goal"}<span aria-hidden="true">↗</span></button>
           <p className="cw-fineprint">Creating a goal does not send email, mutate calendars, connect accounts or grant provider permissions.</p>
         </form>
       </section>
@@ -328,26 +338,26 @@ export default function GoalWorkspace({ client, openAgent, openAutomations }: { 
         {suggestionPreferences?.available && <section className="cw-agent-run" aria-label="Goal suggestions">
           <span className="cw-eyebrow">Personal agent · PA-10 preview</span>
           <h2>Quiet goal suggestions</h2>
-          <label><input type="checkbox" checked={suggestionPreferences.enabled} disabled={Boolean(busy)}
+          <label><input type="checkbox" checked={suggestionPreferences.enabled} disabled={Boolean(busy) || !canStartWork && !suggestionPreferences.enabled}
             onChange={event => void setSuggestionsEnabled(event.target.checked)} /> Show deterministic suggestions from my owned goal timing and authorized-resource metadata</label>
           <p className="cw-fineprint">Off by default. Previewing a suggestion does not start runs, create automations, contact providers, or grant delivery authority. No model call is used.</p>
           <label><input type="checkbox"
             checked={suggestionPreferences.delivery_enabled}
-            disabled={Boolean(busy) || !suggestionPreferences.enabled || !suggestionPreferences.delivery_available}
+            disabled={Boolean(busy) || !canStartWork && !suggestionPreferences.delivery_enabled || !suggestionPreferences.enabled || !suggestionPreferences.delivery_available}
             onChange={event => void setSuggestionDeliveryEnabled(event.target.checked)} /> Deliver eligible deterministic suggestions to my existing in-app Notifications inbox</label>
           <p className="cw-fineprint">{suggestionPreferences.delivery_available
             ? "Delivery has a separate opt-in, uses the goal timezone with 22:00–07:00 quiet hours, and never starts work by itself."
             : "In-app suggestion delivery is unavailable until the existing Automations/Notifications capability is enabled."}</p>
           <label><input type="checkbox"
             checked={suggestionPreferences.event_delivery_enabled}
-            disabled={Boolean(busy) || !suggestionPreferences.enabled || !suggestionPreferences.delivery_enabled || !suggestionPreferences.event_delivery_available}
+            disabled={Boolean(busy) || !canStartWork && !suggestionPreferences.event_delivery_enabled || !suggestionPreferences.enabled || !suggestionPreferences.delivery_enabled || !suggestionPreferences.event_delivery_available}
             onChange={event => void setSuggestionEventDeliveryEnabled(event.target.checked)} /> Notify me in Shuddho when a subscribed connected email or calendar source reports an update</label>
           <p className="cw-fineprint">{suggestionPreferences.event_delivery_available
             ? `Separate opt-in. Update notices are coalesced, use 22:00–07:00 quiet hours in ${suggestionPreferences.event_timezone || eventTimezone}, and never inspect connected message/calendar bodies for relevance or start work.`
             : "Connected-context update notices require the existing connected-reads capability."}</p>
           {suggestionPreferences.enabled && suggestions.length > 1 && <div className="cw-proposal-controls"><div>
             <button type="button" className="cw-secondary"
-              disabled={Boolean(busy) || !suggestionPreferences.model_relevance_available}
+              disabled={!canStartWork || Boolean(busy) || !suggestionPreferences.model_relevance_available}
               onClick={() => void rankSuggestions()}>
               {busy === "suggestion-ranking" ? "Ranking…" : "Rank these suggestions with AI"}
             </button>
@@ -381,10 +391,10 @@ export default function GoalWorkspace({ client, openAgent, openAutomations }: { 
             </p>}
             {current.success_criteria.length > 0 && <><strong>Success criteria</strong><ul>{current.success_criteria.map(item => <li key={item}>{item}</li>)}</ul></>}
             <div className="cw-proposal-controls"><div>
-              <button type="button" className="cw-primary" disabled={Boolean(busy) || current.state !== "active"} onClick={runNow}>{busy === "run" ? "Starting…" : "Run bounded work now"}</button>
-              <button type="button" className="cw-secondary" disabled={Boolean(busy) || ["cancelled", "archived"].includes(current.state)} onClick={reviseObjective}>Revise</button>
+              <button type="button" className="cw-primary" disabled={!canStartWork || Boolean(busy) || current.state !== "active"} onClick={runNow}>{busy === "run" ? "Starting…" : "Run bounded work now"}</button>
+              <button type="button" className="cw-secondary" disabled={!canStartWork || Boolean(busy) || ["cancelled", "archived"].includes(current.state)} onClick={reviseObjective}>Revise</button>
               {current.state === "active" && <button type="button" className="cw-secondary" disabled={Boolean(busy)} onClick={() => transition("pause")}>Pause</button>}
-              {current.state === "paused" && <button type="button" className="cw-secondary" disabled={Boolean(busy)} onClick={() => transition("resume")}>Resume</button>}
+              {current.state === "paused" && <button type="button" className="cw-secondary" disabled={!canStartWork || Boolean(busy)} onClick={() => transition("resume")}>Resume</button>}
               {!["cancelled", "completed", "archived"].includes(current.state) && <button type="button" className="cw-text-button" disabled={Boolean(busy)} onClick={() => transition("cancel")}>Cancel goal</button>}
             </div></div>
             {current.run_links.length > 0 && <div className="cw-proposals"><h3>Bounded run history</h3>{current.run_links.map(run => <p key={run.run_id}><code>{run.run_id.slice(0, 8)}</code> · goal revision {run.goal_revision} · {run.state}</p>)}</div>}

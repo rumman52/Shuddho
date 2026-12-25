@@ -37,10 +37,13 @@ class ModelCodeProposalService:
 
         # Reuse the existing global per-run/daily/provider-capacity ledger,
         # rather than creating a second unmetered model-call path.
+        result_binding = ({"result_purpose": "code_proposal", "result_key": "model-v1:" + request_key}
+                          if getattr(settings, "access_policy_enabled", False) else {})
         reservation = await run_in_threadpool(
             agent.reserve_planner,
             run_id,
             max(1, settings.agent_v3_planner_token_budget // settings.max_agent_v3_planner_calls),
+            **result_binding,
         )
         actual_tokens = None
         try:
@@ -78,6 +81,7 @@ class ModelCodeProposalService:
                 run_id,
                 envelope,
                 "model-v1:" + request_key,
+                **({"admitted_planner_call": reservation["call"]} if result_binding else {}),
             )
         except PlannerFailure as error:
             actual_tokens = error.total_tokens

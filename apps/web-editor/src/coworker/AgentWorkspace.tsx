@@ -1,3 +1,4 @@
+import { useWorkspaceAccess } from "./workspaceAccess";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import CodeProposalReview from "./CodeProposalReview";
 import {
@@ -70,6 +71,7 @@ export default function AgentWorkspace({
   openActions: () => void;
   focusRunId?: string | null;
 }) {
+  const { canStartWork } = useWorkspaceAccess();
   const [enabled, setEnabled] = useState(false);
   const [runs, setRuns] = useState<AgentRun[]>([]);
   const [run, setRun] = useState<AgentRun | null>(null);
@@ -164,6 +166,7 @@ export default function AgentWorkspace({
   }, [client, run?.id, run?.state]);
 
   async function perform(name: string, operation: () => Promise<void>) {
+    if (!canStartWork && !["cancel", "refresh", "open:", "read-revoke:", "memory-reject:", "dismiss:"].some(prefix => name === prefix || name.startsWith(prefix))) return;
     if (busy) return;
     setBusy(name);
     setError("");
@@ -174,6 +177,7 @@ export default function AgentWorkspace({
 
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if (!canStartWork) return;
     if (busy || !enabled || goal.trim().length < 3) return;
     const input = {
       goal,
@@ -199,6 +203,7 @@ export default function AgentWorkspace({
   }
 
   async function authorizeRead(connection: ConnectedAccount) {
+    if (!canStartWork) return;
     // React's busy state is not a synchronous lock against same-tick clicks.
     if (busy || readAuthorizationInFlight.current) return;
     readAuthorizationInFlight.current = true;
@@ -231,12 +236,14 @@ export default function AgentWorkspace({
   }
 
   async function syncRead(grant: ConnectorReadGrant) {
+    if (!canStartWork) return;
     await perform("read-sync:" + grant.id, async () => {
       await client.syncConnectorReadGrant(grant.id);
     });
   }
 
   async function enableReadUpdates(grant: ConnectorReadGrant) {
+    if (!canStartWork) return;
     await perform("read-subscribe:" + grant.id, async () => {
       await client.subscribeConnectorReadGrant(grant.id);
     });
@@ -272,6 +279,7 @@ export default function AgentWorkspace({
   }
 
   async function promote(proposal: AgentActionProposal, connectionId: string) {
+    if (!canStartWork) return;
     await perform("promote:" + proposal.id, async () => {
       const action = await client.promoteActionProposal(
         run!.id,
@@ -317,16 +325,16 @@ export default function AgentWorkspace({
               return <div className="cw-connection" key={connection.id}><div><strong>{label}</strong><small>{connection.email} · provider content is untrusted data</small></div>
                 {grant ? <div>
                   <label><input type="checkbox" checked={selectedReadGrants.includes(grant.id)} disabled={!selectedReadGrants.includes(grant.id) && selectedReadGrants.length >= 4} onChange={event => setSelectedReadGrants(previous => event.target.checked ? [...previous, grant.id] : previous.filter(id => id !== grant.id))} /> Use in this run</label>
-                  <button type="button" className="cw-text-button" disabled={Boolean(busy)} onClick={() => void syncRead(grant)}>Sync</button>
-                  <button type="button" className="cw-text-button" disabled={Boolean(busy)} onClick={() => void enableReadUpdates(grant)}>Enable automatic updates</button>
+                  <button type="button" className="cw-text-button" disabled={!canStartWork || Boolean(busy)} onClick={() => void syncRead(grant)}>Sync</button>
+                  <button type="button" className="cw-text-button" disabled={!canStartWork || Boolean(busy)} onClick={() => void enableReadUpdates(grant)}>Enable automatic updates</button>
                   <button type="button" className="cw-text-button" disabled={Boolean(busy)} onClick={() => void revokeRead(grant)}>Revoke Agent access</button>
-                </div> : <button type="button" className="cw-secondary" disabled={Boolean(busy)} onClick={() => void authorizeRead(connection)}>Allow Agent context for 7 days</button>}
+                </div> : <button type="button" className="cw-secondary" disabled={!canStartWork || Boolean(busy)} onClick={() => void authorizeRead(connection)}>Allow Agent context for 7 days</button>}
               </div>;
             })}
             <small>OAuth consent connects the account. A separate, revocable read grant controls whether synchronized data may enter Agent context.</small>
           </fieldset> : <p className="cw-fineprint">To use connected email or calendar context, connect a Google or Microsoft read source in Actions first.</p>}
           <label>Output language<input value={language} onChange={event => setLanguage(event.target.value)} pattern="(auto|[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*)" maxLength={35} required /></label>
-          <button className="cw-primary" disabled={!enabled || Boolean(busy) || goal.trim().length < 3}>{busy === "create" ? "Starting Agent…" : "Start bounded Agent run"}<span aria-hidden="true">↗</span></button>
+          <button className="cw-primary" disabled={!canStartWork || !enabled || Boolean(busy) || goal.trim().length < 3}>{busy === "create" ? "Starting Agent…" : "Start bounded Agent run"}<span aria-hidden="true">↗</span></button>
           <p className="cw-fineprint">Starting a run does not approve or execute an external action.</p>
         </form>
       </section>
@@ -336,7 +344,7 @@ export default function AgentWorkspace({
           <p role="status"><span className={`cw-status cw-status-${run.state}`}>{runStateLabel(run)}</span> {run.message}</p>
           <div className="cw-agent-meta"><span>Runtime: v{run.runtime_version || "legacy"}</span><span>Planner: {run.planner_mode ?? "pending"}</span><span>Calls: {run.planner_calls}</span><span>Reserved tokens: {run.planner_tokens}</span><span>Actual tokens: {run.planner_actual_tokens}</span>{run.planner_cost_microusd > 0 && <span>Planner cost: {(run.planner_cost_microusd / 1_000_000).toFixed(4)} USD</span>}</div>
           {context?.enabled && <details className="cw-agent-decisions"><summary>Authorized context ({context.items.length})</summary>{context.items.length > 0 ? <ul>{context.items.map(item => <li key={item.source_id}><strong>{item.label}</strong><small> {item.source_id} · {item.provenance.version_id ? `version ${item.provenance.version_id.slice(0, 8)}…` : `${item.provenance.provider ?? "connected"} · synchronized snapshot`}</small></li>)}</ul> : <p>No active document context was retrieved.</p>}{context.invalidated.length > 0 && <p>{context.invalidated.length} attached source{context.invalidated.length === 1 ? "" : "s"} invalidated by deletion or source state.</p>}</details>}
-          {memoryProposals.filter(item => item.run_id === run.id && item.state === "proposed").length > 0 && <section className="cw-proposals" aria-label="Memory proposals"><div><span className="cw-eyebrow">Memory review</span><h3>Nothing is remembered until you accept it.</h3><p>These proposals are inert context suggestions. They do not grant permission or approve actions.</p></div>{memoryProposals.filter(item => item.run_id === run.id && item.state === "proposed").map(proposal => <article className="cw-proposal-card" key={proposal.id}><div className="cw-proposal-heading"><div><strong>{proposal.namespace}.{proposal.key}</strong><small>Proposed memory · {proposal.source_refs.map(item => item.source_id).join(", ")}</small></div></div><p dir="auto">{proposal.value}</p><div className="cw-proposal-controls"><button className="cw-primary" type="button" disabled={Boolean(busy)} onClick={() => void perform("memory-accept:" + proposal.id, async () => { const result = await client.acceptMemoryProposal(proposal.id); setMemoryProposals(previous => previous.map(item => item.id === proposal.id ? result.proposal : item)); if (result.fact) setMemoryFacts(previous => [result.fact!, ...previous.filter(item => item.id !== result.fact!.id)]); })}>Accept memory</button><button className="cw-text-button" type="button" disabled={Boolean(busy)} onClick={() => void perform("memory-reject:" + proposal.id, async () => { const rejected = await client.rejectMemoryProposal(proposal.id); setMemoryProposals(previous => previous.map(item => item.id === proposal.id ? rejected : item)); })}>Reject</button></div></article>)}</section>}
+          {memoryProposals.filter(item => item.run_id === run.id && item.state === "proposed").length > 0 && <section className="cw-proposals" aria-label="Memory proposals"><div><span className="cw-eyebrow">Memory review</span><h3>Nothing is remembered until you accept it.</h3><p>These proposals are inert context suggestions. They do not grant permission or approve actions.</p></div>{memoryProposals.filter(item => item.run_id === run.id && item.state === "proposed").map(proposal => <article className="cw-proposal-card" key={proposal.id}><div className="cw-proposal-heading"><div><strong>{proposal.namespace}.{proposal.key}</strong><small>Proposed memory · {proposal.source_refs.map(item => item.source_id).join(", ")}</small></div></div><p dir="auto">{proposal.value}</p><div className="cw-proposal-controls"><button className="cw-primary" type="button" disabled={!canStartWork || Boolean(busy)} onClick={() => void perform("memory-accept:" + proposal.id, async () => { const result = await client.acceptMemoryProposal(proposal.id); setMemoryProposals(previous => previous.map(item => item.id === proposal.id ? result.proposal : item)); if (result.fact) setMemoryFacts(previous => [result.fact!, ...previous.filter(item => item.id !== result.fact!.id)]); })}>Accept memory</button><button className="cw-text-button" type="button" disabled={Boolean(busy)} onClick={() => void perform("memory-reject:" + proposal.id, async () => { const rejected = await client.rejectMemoryProposal(proposal.id); setMemoryProposals(previous => previous.map(item => item.id === proposal.id ? rejected : item)); })}>Reject</button></div></article>)}</section>}
           {run.decisions.length > 0 && <details className="cw-agent-decisions"><summary>Planner decisions ({run.decisions.length})</summary><ol>{run.decisions.map(item => <li key={item.sequence}><strong>{item.decision}</strong><small> call {item.planner_call} · {item.observation_count} verified observation{item.observation_count === 1 ? "" : "s"} · prompt {item.prompt_sha256.slice(0, 10)}…</small></li>)}</ol></details>}
           {run.steps.length > 0 && <ol className="cw-agent-steps">{run.steps.map(step => <li key={step.id}><span>{step.ordinal}</span><div><strong>{step.tool ?? "Planning"}</strong><small>{step.state}{step.depends_on.length ? ` · after ${step.depends_on.join(", ")}` : ""}</small></div></li>)}</ol>}
           <CodeProposalReview key={run.id} client={client} runId={run.id} />
@@ -382,10 +390,11 @@ function ProposalControls({
   promote: (proposal: AgentActionProposal, connectionId: string) => Promise<void>;
   dismiss: (proposal: AgentActionProposal) => Promise<void>;
 }) {
+  const { canStartWork } = useWorkspaceAccess();
   const [connectionId, setConnectionId] = useState("");
   return <div className="cw-proposal-controls">
     <label>Connected account<select aria-label={`Account for ${proposalTitle(proposal)}`} value={connectionId} onChange={event => setConnectionId(event.target.value)} disabled={Boolean(busy)}><option value="" disabled>Choose an account</option>{accounts.map(account => <option value={account.id} key={account.id}>{account.email} · {account.provider}</option>)}</select></label>
     <p className="cw-fineprint">The model did not choose this account. Promotion creates a separate immutable preview and still does not approve it.</p>
-    <div><button className="cw-primary" type="button" disabled={!connectionId || Boolean(busy)} onClick={() => void promote(proposal, connectionId)}>{busy === "promote:" + proposal.id ? "Promoting…" : "Promote exact proposal"}</button><button className="cw-text-button" type="button" disabled={Boolean(busy)} onClick={() => void dismiss(proposal)}>Dismiss suggestion</button></div>
+    <div><button className="cw-primary" type="button" disabled={!canStartWork || !connectionId || Boolean(busy)} onClick={() => void promote(proposal, connectionId)}>{busy === "promote:" + proposal.id ? "Promoting…" : "Promote exact proposal"}</button><button className="cw-text-button" type="button" disabled={Boolean(busy)} onClick={() => void dismiss(proposal)}>Dismiss suggestion</button></div>
   </div>;
 }
