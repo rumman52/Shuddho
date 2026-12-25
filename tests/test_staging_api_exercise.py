@@ -607,3 +607,223 @@ def test_remaining_owner_isolation_fails_if_bob_can_enumerate_action():
         exercise.remaining_owner_isolation(
             LeakyActionClient(), "token-a", "token-b", ids
         )
+
+
+def test_release_owner_isolation_binds_exact_authenticated_account_before_writes():
+    from contextlib import contextmanager
+
+    class BoundClient(FakeClient):
+        @contextmanager
+        def stream(self, method, path, headers):
+            assert method == "GET"
+            yield self.get(path, headers=headers)
+
+    client = BoundClient()
+    with pytest.raises(exercise.ExerciseFailure, match="expected synthetic owner"):
+        exercise.owner_isolation(client, "token-a", "token-b", expected_owner_ids=("wrong", "b"))
+    assert not any(call[0] in {"POST", "PUT", "DELETE"} for call in client.calls)
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_release_exercise_receipts_require_exact_runtime_before_and_after(monkeypatch, drift):
+    from datetime import datetime, timezone
+    from test_staging_restored_api_access import _token
+    from scripts.staging_prerequisite_preflight import EXPECTED_AUTH_ISSUER
+
+    token_a, token_b = _token("synthetic-a"), _token("synthetic-b")
+    owner_a = hashlib.sha256(json.dumps([EXPECTED_AUTH_ISSUER, "synthetic-a"]).encode()).hexdigest()
+    owner_b = hashlib.sha256(json.dumps([EXPECTED_AUTH_ISSUER, "synthetic-b"]).encode()).hexdigest()
+    context = {"release_id": "candidate", "source_revision": "a" * 40,
+               "rollout_manifest_sha256": "b" * 64,
+               "exercise_started_at": datetime.now(timezone.utc).isoformat()}
+    calls = []
+    def runtime(client, token, rollout, supplied, digest):
+        calls.append("runtime")
+        assert token == token_a and supplied == context and digest == "c" * 64
+        return {"runtime_manifest_sha256": "d" * 64 if drift and calls.count("runtime") == 2 else digest,
+                "worker_inventory_sha256": "e" * 64}
+    def identity(client, a, b, *, expected_owner_ids):
+        calls.append("identity")
+        assert (a, b) == (token_a, token_b)
+        assert expected_owner_ids == (owner_a, owner_b)
+        return {"status": "passed", "evidence": "synthetic identity", "document_bytes": 27}
+    def storage(*_args):
+        calls.append("storage")
+        return {"status": "passed", "evidence": "synthetic storage"}
+    monkeypatch.setattr(exercise, "verify_release_runtime", runtime)
+    monkeypatch.setattr(exercise, "owner_isolation", identity)
+    monkeypatch.setattr(exercise, "artifact_authorization", storage)
+    if drift:
+        with pytest.raises(exercise.ExerciseFailure, match="runtime changed"):
+            exercise.qualify_release_exercises(object(), token_a, token_b, {}, context, "c" * 64, artifact=True)
+    else:
+        receipts = exercise.qualify_release_exercises(object(), token_a, token_b, {}, context, "c" * 64, artifact=True)
+        assert set(receipts) == {"identity", "storage"}
+        for row in receipts.values():
+            assert row["status"] == "passed"
+            assert all(row[key] == context[key] for key in context)
+            assert row["runtime_manifest_sha256"] == "c" * 64
+            assert row["worker_inventory_sha256"] == "e" * 64
+        assert receipts["identity"]["document_bytes"] == 27
+    assert calls == ["runtime", "identity", "storage", "runtime"]
+
+
+def test_release_exercise_rejects_invalid_second_token_before_any_call(monkeypatch):
+    from test_staging_restored_api_access import _token
+    monkeypatch.setattr(exercise, "verify_release_runtime",
+                        lambda *_: pytest.fail("both tokens must be checked before any request"))
+    with pytest.raises(exercise.ExerciseFailure, match="synthetic owner"):
+        exercise.qualify_release_exercises(object(), _token("owner-a"), "invalid-token", {}, {}, "c" * 64)
+
+
+@pytest.mark.parametrize("bad", [None, "revision", "digest", "fleet", "cohort", "flags"])
+def test_release_runtime_verifier_checks_real_manifest_contract(bad):
+    from copy import deepcopy
+    from test_staging_restored_api_access import _runtime
+    from services.coworker.runtime_identity import WORKER_IDENTITY_KEYS, canonical_sha256
+    from scripts.staging_release_freeze import RUNTIME_CAPABILITY_KEYS
+
+    runtime = _runtime()
+    runtime["cohort"]["max_users"] = 5
+    fleet_keys = {"runtime_identity_sha256", "worker_fleet_ready", "blocked_worker_count",
+                  "worker_inventory", "worker_inventory_sha256"}
+    def recompute():
+        identity = {key: value for key, value in runtime.items() if key not in fleet_keys}
+        runtime["runtime_identity_sha256"] = canonical_sha256(identity)
+        runtime["worker_inventory"] = [{key: runtime[key] for key in WORKER_IDENTITY_KEYS}]
+        runtime["worker_inventory_sha256"] = canonical_sha256(runtime["worker_inventory"])
+    recompute()
+    rollout = {"cohort": {"max_users": 5}, "capabilities": {
+        key: runtime["capabilities"][key] for key in RUNTIME_CAPABILITY_KEYS}, "action_providers": []}
+    expected = canonical_sha256(runtime)
+    context = {"source_revision": runtime["source_revision"]}
+    if bad == "revision":
+        context["source_revision"] = "d" * 40
+    if bad == "digest":
+        expected = "e" * 64
+    if bad == "fleet":
+        runtime["worker_fleet_ready"] = False
+        expected = canonical_sha256(runtime)
+    if bad == "cohort":
+        runtime["cohort"]["configured_members"] = True
+        recompute()
+        expected = canonical_sha256(runtime)
+    if bad == "flags":
+        rollout["capabilities"]["coworker"] = False
+    def handler(request):
+        assert request.url.path == "/api/v1/runtime-manifest/v3"
+        return httpx.Response(200, json=runtime)
+    with httpx.Client(base_url="https://staging.example.test", transport=httpx.MockTransport(handler)) as client:
+        if bad is not None:
+            with pytest.raises(exercise.ExerciseFailure):
+                exercise.verify_release_runtime(client, "synthetic", rollout, context, expected)
+        else:
+            result = exercise.verify_release_runtime(client, "synthetic", rollout, context, expected)
+            assert result["runtime_manifest_sha256"] == expected
+
+
+@pytest.mark.parametrize("bad", [None, "origin", "exercise", "synthetic", "model"])
+def test_release_guard_requires_staging_and_explicit_operator_authorization(monkeypatch, bad):
+    from scripts.staging_day2_execution import EXPECTED_STAGING_API_ORIGIN
+    monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_API_EXERCISE", "false" if bad == "exercise" else "true")
+    monkeypatch.setenv("SHUDDHO_STAGING_SYNTHETIC_ACCOUNT", "false" if bad == "synthetic" else "true")
+    monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_MODEL_EXERCISE", "false" if bad == "model" else "true")
+    origin = "https://other.example.test" if bad == "origin" else EXPECTED_STAGING_API_ORIGIN
+    if bad is not None:
+        with pytest.raises(exercise.ExerciseFailure):
+            exercise.require_release_exercise_guard(origin)
+    else:
+        exercise.require_release_exercise_guard(origin)
+
+
+def test_release_exercise_uses_original_rollout_bytes(tmp_path):
+    from test_cohort_release_gate import rollout
+    from scripts.staging_release_freeze import RUNTIME_CAPABILITY_KEYS
+    candidate = rollout(users=5)
+    for key in RUNTIME_CAPABILITY_KEYS:
+        candidate["capabilities"].setdefault(key, False)
+    raw = json.dumps(candidate, indent=4).encode()
+    path = tmp_path / "rollout.json"
+    path.write_bytes(raw)
+    actual, context = exercise.read_release_exercise_inputs(path, "a" * 40, "b" * 64)
+    assert actual == candidate
+    assert context["rollout_manifest_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert context["source_revision"] == "a" * 40
+    with pytest.raises(exercise.ExerciseFailure):
+        exercise.read_release_exercise_inputs(path, "a" * 40, "wrong")
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_release_cli_only_publishes_fresh_private_passing_receipts(tmp_path, monkeypatch, fail):
+    import stat
+    import sys
+    from contextlib import nullcontext
+
+    output = tmp_path / "new.json"
+    base = tmp_path / "old.json"
+    base.write_text('{"database":{"status":"passed","evidence":"archival"}}')
+    monkeypatch.setenv("SHUDDHO_STAGING_API_BASE_URL", "https://staging.example.test")
+    monkeypatch.setenv("SHUDDHO_STAGING_TOKEN_A", "token-a")
+    monkeypatch.setenv("SHUDDHO_STAGING_TOKEN_B", "token-b")
+    monkeypatch.setattr(exercise, "require_release_exercise_guard", lambda _: None)
+    monkeypatch.setattr(exercise, "read_release_exercise_inputs", lambda *_: ({}, {}))
+    calls = []
+    def client(**kwargs):
+        assert kwargs["follow_redirects"] is False and kwargs["trust_env"] is False
+        return nullcontext(object())
+    monkeypatch.setattr(exercise.httpx, "Client", client)
+    def qualify(*_args, **_kwargs):
+        calls.append("qualify")
+        if fail:
+            raise exercise.ExerciseFailure("synthetic drift")
+        return {"identity": {"status": "passed", "evidence": "fresh"}}
+    monkeypatch.setattr(exercise, "qualify_release_exercises", qualify)
+    monkeypatch.setattr(sys, "argv", ["exercise", "--rollout", str(tmp_path / "rollout.json"),
+        "--source-revision", "a" * 40, "--runtime-manifest-sha256", "b" * 64,
+        "--base-evidence", str(base), "--output", str(output)])
+    if fail:
+        with pytest.raises(SystemExit):
+            exercise.main()
+        assert not output.exists()
+    else:
+        exercise.main()
+        assert stat.S_IMODE(output.stat().st_mode) == 0o600
+        result = json.loads(output.read_text())
+        assert result == {"identity": {"status": "passed", "evidence": "fresh"},
+                          "database": {"status": "passed", "evidence": "archival"}}
+        original = output.read_bytes()
+        with pytest.raises(SystemExit):
+            exercise.main()
+        assert output.read_bytes() == original
+    assert calls == ["qualify"]
+    assert base.read_text() == '{"database":{"status":"passed","evidence":"archival"}}'
+
+
+@pytest.mark.parametrize("defect", [None, "wrong_task", "not_cancelled", "foreign_read"])
+def test_release_owner_isolation_requires_exact_task_cleanup_and_attempts_it_on_failure(defect):
+    from contextlib import contextmanager
+
+    class BoundClient(FakeClient):
+        @contextmanager
+        def stream(self, method, path, headers):
+            assert method == "GET"
+            yield self.get(path, headers=headers)
+
+        def get(self, path, headers=None):
+            if defect == "foreign_read" and path == "/api/v1/tasks/task-1" and headers == exercise.auth("token-b"):
+                return response(200, {"id": "task-1"})
+            return super().get(path, headers=headers)
+
+        def post(self, path, headers=None, json=None):
+            result = super().post(path, headers=headers, json=json)
+            if path == "/api/v1/tasks/task-1/cancel" and headers == exercise.auth("token-a"):
+                return response(200, {"id": "other" if defect == "wrong_task" else "task-1",
+                                      "state": "completed" if defect == "not_cancelled" else "cancelled"})
+            return result
+    client = BoundClient()
+    if defect is None:
+        assert exercise.owner_isolation(client, "token-a", "token-b", expected_owner_ids=("a", "b"))["status"] == "passed"
+    else:
+        with pytest.raises(exercise.ExerciseFailure):
+            exercise.owner_isolation(client, "token-a", "token-b", expected_owner_ids=("a", "b"))
+    assert any(call[:3] == ("POST", "/api/v1/tasks/task-1/cancel", exercise.auth("token-a")) for call in client.calls)
