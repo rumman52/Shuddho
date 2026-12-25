@@ -1862,6 +1862,7 @@ def bind_sli_provenance(
     request_observations: dict | None = None, request_observations_sha256: str | None = None,
     admitted_observations: dict | None = None, admitted_observations_sha256: str | None = None,
     admitted_policy: dict | None = None, admitted_policy_sha256: str | None = None,
+    scheduled_observations: dict | None = None, scheduled_observations_sha256: str | None = None,
 ) -> dict:
     """Link observed counts to the reviewed definition and original receipt bytes.
 
@@ -1950,9 +1951,17 @@ def bind_sli_provenance(
             raise ValueError("SLI admission snapshot and workflow policy must bind the reviewed receipt")
         admitted_fields = {"admitted_observations_sha256": admitted_observations_sha256,
                            "admitted_policy_sha256": admitted_policy_sha256}
+    scheduled_source_fields = {}
+    if ("scheduled_observations_sha256" in receipt or scheduled_observations is not None
+            or scheduled_observations_sha256 is not None):
+        if (version != 2 or not _day8_digest(scheduled_observations_sha256)
+                or receipt.get("scheduled_observations_sha256") != scheduled_observations_sha256):
+            raise ValueError("SLI scheduled snapshot is not bound to the reviewed receipt")
+        scheduled_source_fields = {"scheduled_observations_sha256": scheduled_observations_sha256}
     if (set(receipt) != base | {
             "definition_sha256", "window_start", "window_end", "aggregate_sha256",
             "source_ref", "verified_at", "independently_verified", *ingress_fields, *admitted_fields,
+            *scheduled_source_fields,
         }
             or receipt["definition_sha256"] != definition_sha256
             or receipt["window_start"] != value["window_start"]
@@ -2000,10 +2009,30 @@ def bind_sli_provenance(
                        for row in admitted_observations["observed"])
                 or _sha256_json(reduced["admitted_run_completion"]) != _sha256_json(value["admitted_run_completion"])):
             raise ValueError("SLI admitted completion differs from original admission and review evidence")
+    if scheduled_source_fields:
+        # The independently reviewed source must match the original expected
+        # occurrences, durable observations and coverage counters, not just
+        # a recomputed aggregate. The existing reducer remains authoritative.
+        binding = {"release_id": release, "revision": value["revision"],
+                   "rollout_manifest_sha256": rollout_sha256,
+                   "definition_sha256": definition_sha256,
+                   "window_start": value["window_start"], "window_end": value["window_end"]}
+        if (not isinstance(scheduled_observations, dict)
+                or set(scheduled_observations) != {"schema_version", *binding, "inventory", "coverage"}
+                or type(scheduled_observations["schema_version"]) is not int
+                or scheduled_observations["schema_version"] != 1
+                or any(scheduled_observations[key] != val for key, val in binding.items())
+                or _sha256_json(scheduled_observations["inventory"]) != _sha256_json(value["scheduled_inventory"])
+                or _sha256_json(scheduled_observations["coverage"]) != _sha256_json({
+                    key: value["scheduled_timeliness"][key]
+                    for key in ("missing_collection_intervals", "incidents")})):
+            raise ValueError("SLI schedule inventory or coverage differs from the reviewed original observations")
+        reconcile_scheduled_inventory(scheduled_observations["inventory"], value["scheduled_timeliness"],
+                                      start=timestamp(value["window_start"]), end=timestamp(value["window_end"]))
     # Do not copy private evidence references into the summary.
     return {
         "status": "MATCHED_REVIEWED_RECEIPTS",
-        **ingress_fields, **admitted_fields,
+        **ingress_fields, **admitted_fields, **scheduled_source_fields,
         "release_id": release,
         "route_deadlines_ms": deadlines,
         "rollout_manifest_sha256": rollout_sha256,
@@ -2150,6 +2179,7 @@ def main() -> int:
     parser.add_argument("--sli-ingress-source", type=Path)
     parser.add_argument("--sli-admitted-source", type=Path)
     parser.add_argument("--sli-admitted-policy", type=Path)
+    parser.add_argument("--sli-scheduled-source", type=Path)
     parser.add_argument("--sli-request-observations", type=Path)
     parser.add_argument("--sli-request-counts", type=Path)
     args = parser.parse_args()
@@ -2157,7 +2187,7 @@ def main() -> int:
         if (not args.sli_request_observations or not args.sli_request_counts or not args.sli_definition
                 or any((args.sli_input, args.sli_report, args.sli_rollout, args.sli_source_receipt,
                         args.sli_candidate_manifest, args.sli_ingress_source,
-                        args.sli_admitted_source, args.sli_admitted_policy, args.day8_baseline, args.day8_candidate,
+                        args.sli_admitted_source, args.sli_admitted_policy, args.sli_scheduled_source, args.day8_baseline, args.day8_candidate,
                         args.day8_report, args.json_output, args.prom_output))):
             parser.error("Ingress counts mode requires original observations, reviewed definition and count output only")
         from scripts.ruke_pilot_eval import _read_evidence_bytes, strict_json_loads
@@ -2179,7 +2209,8 @@ def main() -> int:
         print(json.dumps({"qualification": "REPORT_ONLY", "request_counts": str(args.sli_request_counts)}))
         return 0
     provenance_paths = (args.sli_rollout, args.sli_definition, args.sli_source_receipt)
-    source_paths = (args.sli_ingress_source, args.sli_admitted_source, args.sli_admitted_policy)
+    source_paths = (args.sli_ingress_source, args.sli_admitted_source, args.sli_admitted_policy,
+                    args.sli_scheduled_source)
     if args.sli_input or args.sli_report or any(provenance_paths) or args.sli_candidate_manifest or any(source_paths):
         if not args.sli_input or not args.sli_report or any((
             args.day8_baseline, args.day8_candidate, args.day8_report,
@@ -2221,6 +2252,9 @@ def main() -> int:
                 policy, policy_digest = (
                     read_snapshot(args.sli_admitted_policy) if args.sli_admitted_policy else (None, None)
                 )
+                scheduled, scheduled_digest = (
+                    read_snapshot(args.sli_scheduled_source) if args.sli_scheduled_source else (None, None)
+                )
                 report["provenance"] = bind_sli_provenance(
                     counts, rollout=rollout, definition=definition, receipt=receipt,
                     rollout_sha256=rollout_digest, definition_sha256=definition_digest,
@@ -2229,6 +2263,7 @@ def main() -> int:
                     request_observations=ingress, request_observations_sha256=ingress_digest,
                     admitted_observations=admitted, admitted_observations_sha256=admitted_digest,
                     admitted_policy=policy, admitted_policy_sha256=policy_digest,
+                    scheduled_observations=scheduled, scheduled_observations_sha256=scheduled_digest,
                 )
         except (ValueError, OSError, OverflowError):
             parser.error("Invalid SLI evidence; verify the bounded aggregate input schema and window")
