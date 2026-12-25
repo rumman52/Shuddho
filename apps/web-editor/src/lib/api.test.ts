@@ -20,6 +20,24 @@ import {
   setApiBaseUrlOverride,
 } from "./api";
 import { DEFAULT_PREFERENCES } from "./preferences";
+import { apiCredentials } from "./apiCredentials";
+
+test("hosting cookies are restricted to the exact application origin", () => {
+  const origin = "https://preview.example.test:8443";
+  for (const url of ["/backend/api/check", "/api/v1/me", `${origin}/backend/api/check`]) {
+    assert.equal(apiCredentials(url, origin), "same-origin", url);
+  }
+  for (const url of [
+    "https://api.example.test/api/check", "https://preview.example.test/api/check",
+    "http://preview.example.test:8443/api/check", "https://preview.example.test.attacker.test/api/check",
+    "//preview.example.test:8443/api/check", "/\\attacker.test/api/check",
+    "https://user:password@preview.example.test:8443/api/check", "data:text/plain,test", "invalid",
+  ]) {
+    assert.equal(apiCredentials(url, origin), "omit", url);
+  }
+  assert.equal(apiCredentials("/backend/api/check", undefined), "same-origin");
+  assert.equal(apiCredentials(`${origin}/api/check`, undefined), "omit");
+});
 
 test("deriveApiConfiguration defaults to the Vite proxy for the Python service started by npm run dev", () => {
   const localConfig = deriveApiConfiguration({
@@ -213,6 +231,31 @@ test("analyzeText sends Deep AI Review candidate options", async () => {
     llmMode: "review_candidates",
     mode: "smart",
   });
+});
+
+test("Writing keeps the authenticated hosting session on the same-origin backend proxy", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: RequestInit[] = [];
+  setApiBaseUrlOverride("/backend");
+  globalThis.fetch = (async (url, init) => {
+    assert.equal(String(url), "/backend/api/check");
+    requests.push(init!);
+    if (init?.credentials !== "same-origin") {
+      return new Response(JSON.stringify({ error: "Protected deployment" }), { status: 401 });
+    }
+    return new Response(JSON.stringify({ requestId: "protected-preview", language: "bn",
+      normalizedText: "আমি ভাত খাই।", suggestions: [], warnings: [], llm_attempted: false,
+    }), { headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    await analyzeText({ text: "আমি ভাত খাই।", mode: "standard", personal_dictionary: [], user_id: "test" });
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].redirect, "error");
+    assert.equal(requests[0].cache, "no-store");
+  } finally {
+    globalThis.fetch = originalFetch;
+    setApiBaseUrlOverride("");
+  }
 });
 
 

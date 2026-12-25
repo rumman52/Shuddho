@@ -16,6 +16,7 @@ import {
 import { approximateSentenceCount, normalizeAnalyzeResponse } from "./analysis";
 import { normalizeGatewaySuggestions } from "./suggestionAdapter";
 import { writingAuthHeaders } from "./writingAuthHeaders";
+import { apiCredentials } from "./apiCredentials";
 import {
   AI_REVIEW_TIMEOUT_MS,
   DEFAULT_REQUEST_TIMEOUT_MS,
@@ -255,7 +256,8 @@ async function request<TResponse>(
       {
         ...init,
         headers,
-        ...(headers.has("Authorization") ? { credentials: "omit" as const, redirect: "error" as const, cache: "no-store" as const } : {}),
+        credentials: apiCredentials(url),
+        ...(headers.has("Authorization") ? { redirect: "error" as const, cache: "no-store" as const } : {}),
       },
       timeoutMs,
     );
@@ -360,7 +362,7 @@ export async function analyzeText(
         method: "POST",
         signal: options.signal,
         headers: await writingAuthHeaders(getApiBaseUrl(), apiConfiguration.source, { Accept: "application/json", "Content-Type": "application/json" }),
-        credentials: "omit", redirect: "error", cache: "no-store",
+        credentials: apiCredentials(url), redirect: "error", cache: "no-store",
         body: JSON.stringify(body),
       },
       options.includeLLM ? AI_REVIEW_TIMEOUT_MS : GRAMMAR_CHECK_TIMEOUT_MS,

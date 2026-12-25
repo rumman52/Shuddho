@@ -73,6 +73,17 @@ class Repository(DocumentLifecycleRepository):
         self.sessions = sessions
         self.settings = settings
 
+    def _require_task_execution_enabled(self) -> None:
+        # The legacy report_email service remains available independently of
+        # WORK_SERVICES. Explicitly disabling the provider must still close new
+        # Task execution without closing private documents or retained history.
+        if self.settings.chat_provider == "disabled":
+            raise CoworkerError(
+                "task_execution_disabled",
+                "AI task execution is disabled for this workspace.",
+                409,
+            )
+
     def _lock_worker_queue_membership(self, db, *, task_queue: str) -> None:
         """Serialize queue membership changes with reviewed-skill fleet controls.
 
@@ -1602,6 +1613,7 @@ class Repository(DocumentLifecycleRepository):
                     self._reviewed_research_worker_task(db, previous)
                 return self._task_dto(db, previous), False
             require_work_access(db, self.settings, owner, operation="task.create")
+            self._require_task_execution_enabled()
             enabled = service_enabled(request.skill_id, self.settings.work_services_enabled,
                                       self.settings.artifact_services_enabled, self.settings.research_services_enabled)
             if not enabled:
@@ -2016,6 +2028,7 @@ class Repository(DocumentLifecycleRepository):
                 return completed.output
             if phase in {"extract", "research", "draft"}:
                 require_work_access(db, self.settings, task.owner_id, operation="task." + phase)
+                self._require_task_execution_enabled()
             if phase in {"research", "draft", "export", "complete"}:
                 self._require_task_memory_pins(db, task)
             if task.phase != phase or task.state != "running":
@@ -2088,6 +2101,7 @@ class Repository(DocumentLifecycleRepository):
             if db.get(Step, (task_id, "search_attempt")):
                 raise CoworkerError("search_outcome_unknown", "The previous search could not be recovered. Create a new task to search again.", 409)
             require_work_access(db, self.settings, task.owner_id, operation="research.dispatch")
+            self._require_task_execution_enabled()
             self._require_task_memory_pins(db, task)
             db.add(Step(task_id=task_id, phase="search_attempt", output={
                 "provider": self.settings.search_provider, "state": "reserved", "reserved_credits": 1,
@@ -2131,6 +2145,7 @@ class Repository(DocumentLifecycleRepository):
             task = db.scalar(select(Task).where(Task.id == task_id).with_for_update())
             self._check_live(task)
             require_work_access(db, self.settings, owner, operation="task.model_dispatch")
+            self._require_task_execution_enabled()
             self._require_task_memory_pins(db, task)
             if (
                 task.workflow_version == REVIEWED_RESEARCH_WORKFLOW_VERSION
@@ -2280,7 +2295,8 @@ class Repository(DocumentLifecycleRepository):
 
     def claim_outbox(self, limit=10, *, worker_id: str | None = None):
         # Dispatch without a registered worker identity is never authorized.
-        if worker_id is None:
+        # Leave queued work untouched while execution is explicitly disabled.
+        if worker_id is None or self.settings.chat_provider == "disabled":
             return []
         with self.sessions.begin() as db:
             now = utcnow()
@@ -2340,6 +2356,7 @@ class Repository(DocumentLifecycleRepository):
 
     def require_task_dispatch_access(self, task_id):
         """Recheck a queued dispatch without changing prior provider results."""
+        self._require_task_execution_enabled()
         if not getattr(self.settings, "access_policy_enabled", False):
             return
         with self.sessions() as db:

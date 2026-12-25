@@ -156,7 +156,7 @@ test("notification digest client uses authenticated bounded inbox routes and exa
     assert.deepEqual(JSON.parse(String(seen[1].options?.body)), { notification_ids: members });
     assert.equal(new Headers(seen[1].options?.headers).get("Authorization"), "Bearer digest-test-token");
     assert.equal(new Headers(seen[1].options?.headers).get("Content-Type"), "application/json");
-    assert.equal(seen[1].options?.credentials, "omit");
+    assert.equal(seen[1].options?.credentials, "same-origin");
     assert.equal(seen[1].options?.redirect, "error");
     assert.throws(() => client.readNotificationDigest("../another-owner", members));
     assert.equal(seen.length, 2);
@@ -268,7 +268,7 @@ test("Writing metadata reads use direct owned endpoints and preserve precise pro
     for (const request of seen) {
       assert.equal(new Headers(request.options?.headers).get("Authorization"), "Bearer metadata-owner-token");
       assert.equal(request.options?.redirect, "error");
-      assert.equal(request.options?.credentials, "omit");
+      assert.equal(request.options?.credentials, "same-origin");
     }
     assert.throws(() => client.artifact("../foreign-artifact"));
     await assert.rejects(client.linkProjectResource(id, "conversation", id, 7), error =>
@@ -339,7 +339,7 @@ for (const [filename, kind, body] of [
       assert.equal(requests.length, 1);
       assert.equal(requests[0].url, `/backend/api/v1/documents/${id}/content`);
       assert.equal(new Headers(requests[0].options?.headers).get("Authorization"), "Bearer owner-download-token");
-      assert.equal(requests[0].options?.credentials, "omit");
+      assert.equal(requests[0].options?.credentials, "same-origin");
       assert.equal(requests[0].options?.redirect, "error");
       assert.equal(requests[0].options?.cache, "no-store");
       assert.equal(blobs.length, 1);
@@ -467,7 +467,7 @@ test("conversation rename uses an authenticated PATCH and the exact optimistic r
       title: "Renamed", expected_updated_at: "2026-11-04T00:00:00Z",
     });
     assert.equal(new Headers(seen[0].options?.headers).get("Authorization"), "Bearer rename-owner-token");
-    assert.equal(seen[0].options?.credentials, "omit");
+    assert.equal(seen[0].options?.credentials, "same-origin");
     assert.equal(seen[0].options?.redirect, "error");
     assert.throws(() => client.renameConversation("../another-owner", "Foreign", "revision"));
     assert.equal(seen.length, 1);
@@ -593,7 +593,7 @@ test("CW-10 code review client uses owner-authenticated exact identity without e
     assert.equal(seen[3].url, `/backend/api/v1/agent-runs/${run}/code-proposals/${proposal}/revoke`);
     assert.deepEqual(JSON.parse(String(seen[3].options?.body)), { review_sha256: digest });
     assert.ok(seen.every(item => new Headers(item.options?.headers).get("Authorization") === "Bearer code-review-bearer"));
-    assert.ok(seen.every(item => item.options?.credentials === "omit"));
+    assert.ok(seen.every(item => item.options?.credentials === "same-origin"));
     assert.ok(seen.every(item => !item.url.includes("/executions")));
     assert.throws(() => client.codeProposal(run, "../other-owner"));
     assert.equal(seen.length, 4);
@@ -618,7 +618,7 @@ test("CW-10 model source drafts are explicit owner requests, not sandbox dispatc
     assert.equal(seen[0].options?.method, "POST");
     assert.equal(new Headers(seen[0].options?.headers).get("Authorization"), "Bearer owner-token");
     assert.equal(new Headers(seen[0].options?.headers).get("Idempotency-Key"), "model-review-key-01");
-    assert.equal(seen[0].options?.credentials, "omit");
+    assert.equal(seen[0].options?.credentials, "same-origin");
     assert.ok(!seen[0].url.includes("/dispatch"));
     assert.ok(!seen[0].url.includes("/sandbox"));
     assert.equal(seen[0].options?.body, undefined);
@@ -682,7 +682,7 @@ test("text artifact reader fetches only the authenticated owner-bound content ro
     assert.equal(seen[1].url, `/backend/api/v1/artifacts/${id}/content`);
     for (const request of seen) {
       assert.equal(new Headers(request.options?.headers).get("Authorization"), "Bearer owner-artifact-token");
-      assert.equal(request.options?.credentials, "omit");
+      assert.equal(request.options?.credentials, "same-origin");
       assert.equal(request.options?.redirect, "error");
     }
   } finally { globalThis.fetch = original; }
@@ -799,7 +799,7 @@ test("conversation reply stream uses authenticated fetch and publishes partial r
     assert.equal(headers.get("Authorization"), "Bearer stream-test-token");
     assert.equal(headers.get("Accept"), "text/event-stream");
     assert.equal(headers.get("Content-Type"), "application/json");
-    assert.equal(seen[0].options?.credentials, "omit");
+    assert.equal(seen[0].options?.credentials, "same-origin");
     assert.equal(seen[0].options?.redirect, "error");
     assert.equal(seen[0].options?.cache, "no-store");
     assert.deepEqual(JSON.parse(String(seen[0].options?.body)), {
@@ -895,7 +895,7 @@ test("source text documents are read through the owner-authenticated content rou
     assert.equal(seen.length, 1);
     assert.equal(seen[0].url, `/backend/api/v1/documents/${id}/content`);
     assert.equal(new Headers(seen[0].options?.headers).get("Authorization"), "Bearer owner-document-token");
-    assert.equal(seen[0].options?.credentials, "omit");
+    assert.equal(seen[0].options?.credentials, "same-origin");
     assert.equal(seen[0].options?.redirect, "error");
   } finally {
     globalThis.fetch = original;

@@ -1,4 +1,5 @@
 import { consumeWithTimeout, fetchWithTimeout } from "../lib/fetchWithTimeout";
+import { apiCredentials } from "../lib/apiCredentials";
 
 export type TaskState = "queued" | "running" | "cancelling" | "completed" | "needs_input" | "failed" | "cancelled";
 export type CoworkerView = "drafts" | "goals" | "automations" | "browser" | "sandbox" | "transactions" | "negotiations" | "actions" | "agent" | "conversations" | "projects" | "library" | "settings";
@@ -616,7 +617,7 @@ export class CoworkerClient {
   private async response(path: string, options: RequestInit = {}, timeout = 20000) {
     if (!path.startsWith("/api/v1/") || path.includes("..") || path.includes("\\")) throw new WorkspaceError("Invalid workspace route.");
     const response = await fetchWithTimeout(this.base + path, {
-      ...options, headers: await this.headers(options.headers), credentials: "omit", redirect: "error", cache: "no-store",
+      ...options, headers: await this.headers(options.headers), credentials: apiCredentials(this.base + path), redirect: "error", cache: "no-store",
     }, timeout);
     return this.checkedResponse(response);
   }
@@ -656,7 +657,7 @@ export class CoworkerClient {
   ): Promise<AssistantReply> {
     const path = `/api/v1/conversations/${identifier(id)}/messages/${identifier(messageId)}/reply/stream`;
     return consumeWithTimeout(this.base + path, {
-      method: "POST", signal, credentials: "omit", redirect: "error", cache: "no-store",
+      method: "POST", signal, credentials: apiCredentials(this.base + path), redirect: "error", cache: "no-store",
       headers: await this.headers({ "Content-Type": "application/json", Accept: "text/event-stream" }),
       body: JSON.stringify({ expected_sequence: sequence, ...(projectId ? { project_id: identifier(projectId) } : {}), ...(replyMode ? { reply_mode: replyMode } : {}) }),
     }, 75000, async (response, active) => {
@@ -1665,9 +1666,10 @@ export class CoworkerClient {
     const timer = setTimeout(abort, 30000);
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
-      const response = await fetch(`${this.base}/api/v1/tasks/${identifier(id)}/events?stream=true&after=${after}`, {
+      const url = `${this.base}/api/v1/tasks/${identifier(id)}/events?stream=true&after=${after}`;
+      const response = await fetch(url, {
         headers: await this.headers({ Accept: "text/event-stream" }), signal: controller.signal,
-        credentials: "omit", redirect: "error", cache: "no-store",
+        credentials: apiCredentials(url), redirect: "error", cache: "no-store",
       });
       if (!response.ok || !response.headers.get("Content-Type")?.includes("text/event-stream") || !response.body) {
         throw new WorkspaceError("Reconnecting to your task…", response.status);
