@@ -654,3 +654,171 @@ def test_s3_inventory_valid_empty_and_zero_byte_objects():
     assert [(item.key, item.byte_size) for item in store.inventory(prefix="owner/")] == [
         ("owner/safe.txt", 0),
     ]
+
+
+def test_staging_verify_refuses_unbound_owner_before_container_creation(tmp_path, monkeypatch):
+    import json
+    import uuid
+    from scripts import staging_retention_deletion as exercise
+    subject = "retention-probe-" + uuid.uuid4().hex
+    state = {"subject": subject, "owner_id": "a" * 64, "document_id": str(uuid.uuid4()),
+             "task_id": str(uuid.uuid4()), "source_key": "not-owned", "artifact_key": "not-owned",
+             "orphan_key": "not-owned", "prepared_at": time.time() - 4000}
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(state))
+    monkeypatch.setattr(exercise, "require_guard", lambda *_: None)
+    monkeypatch.setattr(exercise.Container, "create", lambda *_: pytest.fail("invalid state must not connect"))
+    with pytest.raises(exercise.DeletionFailure, match="synthetic owner"):
+        exercise.verify(Settings(database_url="sqlite:///unused", auth_issuer=ISSUER, environment="development"),
+                        path, tmp_path / "out.json", None, 3600,
+                        state_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+
+def test_retention_cleanup_refuses_changed_expected_candidate_set(container):
+    account_id = owner(container, "exact-orphan-test")
+    key = f"{account_id}/outputs/orphan/probe.bin"
+    extra = key + ".extra"
+    for object_key in (key, extra):
+        container.storage.put(object_key, b"synthetic", "application/octet-stream")
+        old = time.time() - 7200
+        os.utime(container.storage.path(object_key), (old, old))
+    from services.coworker.errors import CoworkerError
+    with pytest.raises(CoworkerError, match="candidate"):
+        container.retention.cleanup_orphans(prefix=key, min_age_seconds=3600, dry_run=False,
+                                           expected_keys=frozenset({key}))
+    assert container.storage.get(key, 1024) == b"synthetic"
+    assert container.storage.get(extra, 1024) == b"synthetic"
+
+
+@pytest.mark.parametrize("code,status,absent", [("NoSuchKey", 404, True), ("AccessDenied", 403, False)])
+def test_staging_missing_object_requires_typed_provider_absence(code, status, absent):
+    from types import SimpleNamespace
+    from botocore.exceptions import ClientError
+    from scripts import staging_retention_deletion as exercise
+    def missing(*_):
+        raise ClientError({"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}, "GetObject")
+    storage = SimpleNamespace(get=missing, inventory=lambda *_: [])
+    if absent:
+        exercise.require_absent_object(storage, "synthetic/key")
+    else:
+        with pytest.raises(exercise.DeletionFailure):
+            exercise.require_absent_object(storage, "synthetic/key")
+
+
+@pytest.mark.parametrize("wrong", ["environment", "synthetic", "bucket", "db", "issuer"])
+def test_staging_deletion_guard_rejects_wrong_targets(monkeypatch, wrong):
+    from types import SimpleNamespace
+    from scripts import staging_retention_deletion as exercise
+    from scripts.staging_prerequisite_preflight import STAGING_DB_HOST, STAGING_DB_USER
+    host = "other.example.test" if wrong == "db" else STAGING_DB_HOST
+    url = (f"postgresql://{STAGING_DB_USER}:synthetic@{host}:5432/postgres"
+           "?sslmode=verify-full&sslrootcert=infra/supabase-root-2021.pem")
+    monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_DELETION_EXERCISE", "true")
+    monkeypatch.setenv("SHUDDHO_STAGING_SYNTHETIC_ACCOUNT", "false" if wrong == "synthetic" else "true")
+    monkeypatch.setenv("SHUDDHO_COWORKER_DATABASE_URL", url)
+    config = SimpleNamespace(environment="production" if wrong == "environment" else "staging",
+        auth_issuer="https://other.example.test" if wrong == "issuer" else exercise.EXPECTED_AUTH_ISSUER,
+        auth_audience=exercise.EXPECTED_AUTH_AUDIENCE, storage_backend="s3",
+        storage_bucket="other" if wrong == "bucket" else exercise.EXPECTED_BUCKET,
+        storage_region=exercise.EXPECTED_REGION, storage_endpoint=exercise.EXPECTED_S3_ENDPOINT,
+        database_url=url)
+    with pytest.raises((exercise.DeletionFailure, exercise.PreflightFailure)):
+        exercise.require_guard(config)
+
+
+def test_staging_retention_qualification_uses_exact_prepared_synthetic_state(container, tmp_path, monkeypatch):
+    import json
+    import stat
+    from dataclasses import replace
+    from scripts import staging_retention_deletion as exercise
+    from scripts.staging_release_freeze import RUNTIME_CAPABILITY_KEYS
+    from test_cohort_release_gate import rollout
+
+    # This test deliberately uses only the fixture's SQLite and temporary
+    # LocalObjectStore; the real staging guard is tested separately.
+    monkeypatch.setattr(exercise, "require_guard", lambda _: None)
+    monkeypatch.setattr(exercise.Container, "create", lambda _: container)
+    config = replace(container.settings, source_revision="a" * 40)
+    reviewed = rollout(users=5)
+    for key in RUNTIME_CAPABILITY_KEYS:
+        reviewed["capabilities"].setdefault(key, False)
+    rollout_path = tmp_path / "rollout.json"
+    rollout_path.write_text(json.dumps(reviewed, indent=2))
+    state_path, output = tmp_path / "state.json", tmp_path / "receipt.json"
+    base = tmp_path / "base.json"
+    base.write_text('{"database":{"status":"passed","evidence":"archival"}}')
+    prepared = exercise.prepare(config, state_path, rollout_path=rollout_path)
+    raw = state_path.read_bytes()
+    state = json.loads(raw)
+    assert prepared["state_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
+
+    # Independently age the fixture's state clock and orphan mtime.
+    real_time = time.time()
+    old = real_time - 7200
+    monkeypatch.setattr(exercise.time, "time", lambda: real_time + 3601)
+    # An apparently old state cannot substitute for the actual object age.
+    from services.coworker.errors import CoworkerError
+    with pytest.raises(CoworkerError, match="candidate"):
+        exercise.verify(config, state_path, output, base, 3600, state_sha256=prepared["state_sha256"],
+                        rollout_path=rollout_path)
+    with container.repository.sessions() as db:
+        assert db.get(Task, state["task_id"]) is not None
+    os.utime(container.storage.path(state["orphan_key"]), (old, old))
+
+    # A different digest fails before erasure; the exact prepared account
+    # and all three objects still exist even after this invalid invocation.
+    with pytest.raises(exercise.DeletionFailure, match="reviewed prepared state"):
+        exercise.verify(config, state_path, output, base, 3600, state_sha256="f" * 64,
+                        rollout_path=rollout_path)
+    assert len(container.storage.inventory(state["owner_id"] + "/")) == 3
+
+    # Additional inventory must be rejected before deleting the task/account.
+    unexpected = state["orphan_key"] + ".extra"
+    container.storage.put(unexpected, b"extra synthetic object", "application/octet-stream")
+    with pytest.raises(exercise.DeletionFailure, match="storage inventory"):
+        exercise.verify(config, state_path, output, base, 3600, state_sha256=prepared["state_sha256"],
+                        rollout_path=rollout_path)
+    assert len(container.storage.inventory(state["owner_id"] + "/")) == 4
+    with container.repository.sessions() as db:
+        assert db.get(Account, state["owner_id"]) is not None
+        assert db.get(Task, state["task_id"]) is not None
+    container.storage.delete(unexpected)
+
+    result = exercise.verify(config, state_path, output, base, 3600,
+                             state_sha256=prepared["state_sha256"], rollout_path=rollout_path)
+    assert result["checks"] == {"deletion": "passed"}
+    evidence = json.loads(output.read_bytes())
+    assert evidence["deletion"]["prepared_state_sha256"] == prepared["state_sha256"]
+    assert evidence["deletion"]["rollout_manifest_sha256"] == hashlib.sha256(rollout_path.read_bytes()).hexdigest()
+    assert evidence["deletion"]["source_revision"] == config.source_revision
+    assert evidence["deletion"]["status"] == "passed"
+    assert evidence["database"]["evidence"] == "archival"
+    assert stat.S_IMODE(output.stat().st_mode) == 0o600
+    assert state_path.read_bytes() == raw
+    assert base.read_text() == '{"database":{"status":"passed","evidence":"archival"}}'
+    assert not container.storage.inventory(state["owner_id"] + "/")
+    with container.repository.sessions() as db:
+        assert db.get(Account, state["owner_id"]) is None
+        assert db.get(Task, state["task_id"]) is None
+
+
+def test_scoped_erasure_refuses_unreviewed_object_set_before_database_mutation(container):
+    from services.coworker.errors import CoworkerError
+    account = owner(container, "synthetic-scope-guard")
+    task, _ = container.repository.create_task(account,
+        TaskCreate(instruction="Synthetic retention scope test.", notes="synthetic", output_language="en"),
+        "retention-scope-task")
+    body = b"synthetic-data"
+    object_key = f"{account}/outputs/{task['id']}/retention.txt"
+    container.storage.put(object_key, body, "text/plain")
+    container.repository.complete(task["id"], [{"filename": "retention.txt", "content_type": "text/plain",
+        "object_key": object_key, "byte_size": len(body), "sha256": hashlib.sha256(body).hexdigest()}])
+    with pytest.raises(CoworkerError, match="reviewed erasure scope"):
+        container.retention.erase_task(account, task["id"], expected_object_keys=frozenset())
+    with pytest.raises(CoworkerError, match="reviewed erasure scope"):
+        container.retention.erase_account(account, expected_object_keys=frozenset())
+    with container.repository.sessions() as db:
+        assert db.get(Account, account) is not None
+        assert db.get(Task, task["id"]) is not None
+    assert container.storage.get(object_key, 1024) == body
