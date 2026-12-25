@@ -21,7 +21,7 @@ import {
 } from "./api";
 import { DEFAULT_PREFERENCES } from "./preferences";
 
-test("deriveApiConfiguration defaults local development to the TypeScript gateway", () => {
+test("deriveApiConfiguration defaults to the Vite proxy for the Python service started by npm run dev", () => {
   const localConfig = deriveApiConfiguration({
     browserHostname: "localhost",
     configuredBaseUrl: null,
@@ -29,7 +29,12 @@ test("deriveApiConfiguration defaults local development to the TypeScript gatewa
   });
 
   assert.equal(localConfig.backendAllowed, true);
-  assert.equal(localConfig.apiBaseUrl, "http://127.0.0.1:4000");
+  assert.equal(localConfig.apiBaseUrl, "/backend");
+  assert.equal(localConfig.source, "same_origin_proxy");
+  const legacy = deriveApiConfiguration({
+    browserHostname: "localhost", configuredBaseUrl: "http://127.0.0.1:4000", storedBaseUrl: null,
+  });
+  assert.equal(legacy.apiBaseUrl, "http://127.0.0.1:4000");
   assert.equal(localConfig.localFallbackEnabled, false);
 });
 

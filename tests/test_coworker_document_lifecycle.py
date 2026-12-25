@@ -5,7 +5,7 @@ import hashlib
 import shutil
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import timedelta
+from datetime import timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -543,3 +543,15 @@ def test_additive_migration_preserves_old_version_and_permanent_tombstone(tmp_pa
         assert version.published_at is not None
         assert version.operation_fingerprint is None
     engine.dispose()
+
+
+def test_trash_receipt_survives_timezone_change(container, monkeypatch):
+    enable(container)
+    owner, first = upload(container)
+    # A new ORM row carries the writer's offset, while database readback may
+    # return the same instant in the session timezone.
+    local_now = utcnow().astimezone(timezone(timedelta(hours=6)))
+    monkeypatch.setattr("services.coworker.document_lifecycle.utcnow", lambda: local_now)
+    change = container.repository.transition_document
+    result = change(owner, first["id"], transition(first), "trash-offset")
+    assert result["trashed_at"] == local_now.astimezone(timezone.utc).isoformat()

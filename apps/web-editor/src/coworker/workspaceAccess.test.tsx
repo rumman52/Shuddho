@@ -262,3 +262,25 @@ for (const rollback of [false, true]) {
     } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
   });
 }
+
+test("workspace retry reloads the failed account read and restores Free Chat", async () => {
+  const restore = browser();
+  let tree: ReactTestRenderer | undefined;
+  let attempts = 0;
+  const client = {
+    me: async () => {
+      if (++attempts === 1) throw new Error("Temporarily unavailable");
+      return { account_id: "account-one", workspace_name: "Workspace", access: free, preferences: {}, usage: { tasks_today: 0 }, limits: { daily_tasks: 10, upload_bytes: 1000 } };
+    },
+    conversations: async () => ({ items: [] }),
+    runtimeManifest: async () => ({ capabilities: {} }),
+  } as unknown as CoworkerClient;
+  try {
+    await act(async () => { tree = create(<CoworkerWorkspace client={client} email="free@example.test" signOut={async () => undefined} />); });
+    const retry = tree!.root.findAllByType("button").find(b => b.children.join("") === "Try again");
+    assert.ok(retry);
+    await act(async () => retry.props.onClick());
+    assert.equal(attempts, 2);
+    assert.equal(tree!.root.findByProps({ "aria-label": "Chat reply mode" }).props.value, "free");
+  } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
+});

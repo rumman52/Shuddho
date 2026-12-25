@@ -385,7 +385,7 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
         </div>
       </details>
     </header>
-    {error && <div className="cw-error cw-banner" role="alert">{error} {!workspace && <button className="cw-text-button" onClick={() => setReload(value => value + 1)}>Try again</button>}</div>}
+    {error && <div className="cw-error cw-banner" role="alert">{error} {!workspace && <button className="cw-text-button" onClick={refreshAccess}>Try again</button>}</div>}
     {notice && <p className="cw-notice cw-banner" role="status">{notice}</p>}
     <div className={"rukh-cw-shell" + (view === "conversations" ? " rukh-cw-shell-chat" : "")}>
       {view !== "conversations" && <>

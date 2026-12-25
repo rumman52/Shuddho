@@ -1,4 +1,4 @@
-import { fetchWithTimeout } from "../lib/fetchWithTimeout";
+import { consumeWithTimeout, fetchWithTimeout } from "../lib/fetchWithTimeout";
 
 export type TaskState = "queued" | "running" | "cancelling" | "completed" | "needs_input" | "failed" | "cancelled";
 export type CoworkerView = "drafts" | "goals" | "automations" | "browser" | "sandbox" | "transactions" | "negotiations" | "actions" | "agent" | "conversations" | "projects" | "library" | "settings";
@@ -618,6 +618,10 @@ export class CoworkerClient {
     const response = await fetchWithTimeout(this.base + path, {
       ...options, headers: await this.headers(options.headers), credentials: "omit", redirect: "error", cache: "no-store",
     }, timeout);
+    return this.checkedResponse(response);
+  }
+
+  private async checkedResponse(response: Response) {
     if (!response.ok) {
       const body = await response.json().catch(() => null);
       if (["paid_access_required", "entitlement_unavailable"].includes(body?.error?.code)) {
@@ -650,21 +654,25 @@ export class CoworkerClient {
     onUpdate: (reply: AssistantReply) => void, signal?: AbortSignal, projectId?: string,
     replyMode?: import("./workspaceAccess").ReplyMode,
   ): Promise<AssistantReply> {
-    const response = await this.response(
-      `/api/v1/conversations/${identifier(id)}/messages/${identifier(messageId)}/reply/stream`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "Accept": "text/event-stream" },
-        signal,
-        body: JSON.stringify({ expected_sequence: sequence, ...(projectId ? { project_id: identifier(projectId) } : {}), ...(replyMode ? { reply_mode: replyMode } : {}) }),
-      },
-      75000,
-    );
+    const path = `/api/v1/conversations/${identifier(id)}/messages/${identifier(messageId)}/reply/stream`;
+    return consumeWithTimeout(this.base + path, {
+      method: "POST", signal, credentials: "omit", redirect: "error", cache: "no-store",
+      headers: await this.headers({ "Content-Type": "application/json", Accept: "text/event-stream" }),
+      body: JSON.stringify({ expected_sequence: sequence, ...(projectId ? { project_id: identifier(projectId) } : {}), ...(replyMode ? { reply_mode: replyMode } : {}) }),
+    }, 75000, async (response, active) => {
+      await this.checkedResponse(response);
+      return this.readReplyStream(response, onUpdate, active);
+    });
+  }
+
+  private async readReplyStream(response: Response, onUpdate: (reply: AssistantReply) => void, signal: AbortSignal): Promise<AssistantReply> {
     if (!response.headers.get("content-type")?.toLowerCase().includes("text/event-stream") || !response.body) {
       throw new WorkspaceError("The AI reply stream is unavailable. Check the reply again.");
     }
     const reader = response.body.getReader();
-    const decoder = new TextDecoder();
+    const stop = () => { void reader.cancel().catch(() => undefined); };
+    signal.addEventListener("abort", stop, { once: true });
+    const decoder = new TextDecoder("utf-8", { fatal: true });
     let buffer = "";
     let current: AssistantReply | null = null;
     let final: AssistantReply | null = null;
@@ -730,8 +738,10 @@ export class CoworkerClient {
     };
 
     try {
+      signal.throwIfAborted();
       for (;;) {
         const { value, done } = await reader.read();
+        signal.throwIfAborted();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         buffer = buffer.replace(/\r\n/g, "\n");
@@ -740,6 +750,8 @@ export class CoworkerClient {
           const frame = buffer.slice(0, boundary);
           if (frame.length > 65536) throw new WorkspaceError("The AI reply stream event was too large.");
           processFrame(frame);
+          signal.throwIfAborted();
+          if (final) return final;
           buffer = buffer.slice(boundary + 2);
         }
         if (buffer.length > 65536) throw new WorkspaceError("The AI reply stream event was too large.");
@@ -749,7 +761,8 @@ export class CoworkerClient {
       if (!current) throw new WorkspaceError("The AI reply stream ended without a reply.");
       return final ?? current;
     } finally {
-      try { await reader.cancel(); } catch { /* The stream may already be closed. */ }
+      signal.removeEventListener("abort", stop);
+      stop();
       reader.releaseLock();
     }
   }
@@ -1014,7 +1027,25 @@ export class CoworkerClient {
   savePreferences(value: { language: string; writing_goal: string; tone_goal: string; personal_dictionary: string[] }) {
     return this.json<{ language: string; writing_goal: string; tone_goal: string; personal_dictionary: string[] }>("/api/v1/preferences", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value) });
   }
-  me(signal?: AbortSignal) { return this.json<Workspace>("/api/v1/me", { signal }); }
+  async me(signal?: AbortSignal): Promise<Workspace> {
+    const unavailable = () => new WorkspaceError(
+      "The workspace service is unavailable. Try again or continue with local Writing.",
+      503, "workspace_unavailable",
+    );
+    try {
+      const profile = await this.json<Workspace>("/api/v1/me", { signal });
+      // Only a real legacy profile may use the flag-off fallback. A 200 from
+      // the SPA shell or an unrelated JSON response must never enable Work.
+      if (typeof profile?.account_id !== "string" || !profile.account_id.trim() ||
+          typeof profile.workspace_name !== "string" || !profile.preferences ||
+          !Number.isFinite(profile.usage?.tasks_today) || !Number.isFinite(profile.limits?.daily_tasks) ||
+          !Number.isFinite(profile.limits?.upload_bytes)) throw unavailable();
+      return profile;
+    } catch (cause) {
+      if (cause instanceof SyntaxError || (cause instanceof WorkspaceError && cause.status === 404)) throw unavailable();
+      throw cause;
+    }
+  }
   skills(signal?: AbortSignal) { return this.json<{ skills: WorkSkill[]; upload_formats?: string[] }>("/api/v1/skills", { signal }); }
   list(signal?: AbortSignal) { return this.json<{ tasks: CoworkerTask[] }>("/api/v1/tasks", { signal }); }
   documents(signal?: AbortSignal) { return this.json<{ documents: SourceDocument[] }>("/api/v1/documents", { signal }); }

@@ -1276,11 +1276,16 @@ class Repository(DocumentLifecycleRepository):
             return self._document_dto(document, version)
 
     def _document_dto(self, document, version):
+        # A fresh write and a replay may use different PostgreSQL session
+        # offsets. Emit one canonical representation for each instant.
+        def timestamp(value):
+            return aware(value).astimezone(timezone.utc).isoformat()
+
         return {"id": document.id, "version_id": version.id, "filename": document.filename,
                 "kind": version.kind, "byte_size": version.byte_size, "sha256": version.sha256,
-                "state": version.state, "created_at": iso(version.created_at or document.created_at), "expires_at": iso(version.expires_at),
+                "state": version.state, "created_at": timestamp(version.created_at or document.created_at), "expires_at": timestamp(version.expires_at),
                 "version": version.version, "revision": document.lifecycle_revision,
-                "trashed_at": iso(document.trashed_at) if document.trashed_at else None,
+                "trashed_at": timestamp(document.trashed_at) if document.trashed_at else None,
                 "restorable": version.state == "uploaded" and aware(version.expires_at) > utcnow()}
 
     def get_upload(self, owner, document_id, version_id=None):

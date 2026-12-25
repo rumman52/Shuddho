@@ -113,3 +113,28 @@ test("rollout manifest matches Vite file precedence and the runtime's exact flag
     assert.deepEqual(readManifest({ VITE_COWORKER_ENABLED: "FALSE", VITE_MICROSOFT_ACTIONS_ENABLED: "TRUE" }), [true, false]);
   });
 });
+
+test("staging builds require the isolated identity project and same-origin API routes", () => {
+  const directory = mkdtempSync(join(tmpdir(), "rukh-stage-"));
+  try {
+    const run = overrides => spawnSync(process.execPath, [authCheck, "--staging"], {
+      cwd: directory, encoding: "utf8", env: isolatedEnvironment({
+        VERCEL_ENV: "preview", VITE_SUPABASE_URL: "https://bsmbvjenpvcyfjzwtuax.supabase.co",
+        VITE_SUPABASE_PUBLISHABLE_KEY: publicKey, VERCEL_GIT_COMMIT_SHA: "a".repeat(40), ...overrides,
+      }),
+    });
+    assert.equal(run({}).status, 0);
+    for (const invalid of [
+      { VERCEL_ENV: "production" }, { VITE_COWORKER_ENABLED: "false" }, { VITE_SUPABASE_URL: publicUrl },
+      { VITE_API_BASE_URL: "https://shuddho-api.onrender.com" }, { VITE_COWORKER_API_BASE_URL: "" },
+      { VITE_SUPABASE_PUBLISHABLE_KEY: "" }, { VITE_USE_GATEWAY: "false" }, { VERCEL_GIT_COMMIT_SHA: "" },
+      { VITE_EDITOR_APP_URL: "https://outside.example" },
+    ]) assert.equal(run(invalid).status, 1);
+    const config = JSON.parse(readFileSync(join(repositoryRoot, "vercel.staging.json"), "utf8"));
+    assert.deepEqual(config.rewrites, [
+      { source: "/backend/:path*", destination: "https://shuddho-api-staging.onrender.com/:path*" },
+      { source: "/(.*)", destination: "/index.html" },
+    ]);
+    assert.match(config.buildCommand, /check-auth-config\.mjs --staging && npm run build/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});

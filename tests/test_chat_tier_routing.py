@@ -602,3 +602,48 @@ def test_unpaid_work_intent_is_denied_without_denying_plain_save(container):
     saved = append(container, owner, conversation, intent="save")
     assert saved["intent"] == "save" and saved["assistant_reply"] is None
     assert not calls["free"] and not calls["premium"]
+
+
+def test_private_provisioning_updates_existing_profile_without_exposing_a_public_grant(container, signed_client):
+    from services.coworker.provisioning import ingest_receipt
+
+    client, headers = signed_client
+    settings = replace(container.settings, access_policy_enabled=True, chat_tier_routing_enabled=True,
+                       entitlement_source="fixture-authority", entitlement_source_version="v1",
+                       conversations_enabled=True, conversation_replies_enabled=True, deepseek_api_key="fixture")
+    container.settings = settings
+
+    def access():
+        response = client.get("/api/v1/me", headers=headers())
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        return response.json()["access"]
+
+    sessions = container.repository.sessions
+    assert access()["status"] == "unknown"
+    now = utcnow()
+    original = dict(issuer=ISSUER, subject="alice", tier="PAID", source="fixture-authority", source_version="v1",
+                    revision="one", sequence=1, observed_at=now.isoformat(), expires_at=(now + timedelta(seconds=120)).isoformat())
+
+    def publish_record(**changes):
+        ingest_receipt(sessions, settings, json.dumps(original | changes).encode())
+
+    for invalid in ({"subject": "missing"}, {"issuer": "https://different.example"}, {"source": "browser"},
+                    {"source_version": "v2"}, {"tier": "TRIAL"}, {"sequence": True}, {"owner": "alice"},
+                    {"observed_at": now.replace(tzinfo=None).isoformat()},
+                    {"expires_at": (now + timedelta(seconds=301)).isoformat()}):
+        with pytest.raises(ValueError):
+            publish_record(**invalid)
+    with pytest.raises(ValueError):
+        ingest_receipt(sessions, settings, b'{"tier":"FREE",' + json.dumps(original).encode()[1:])
+    assert access()["status"] == "unknown"
+    publish_record()
+    publish_record()
+    assert access()["can_start_work"] and "premium" in access()["allowed_reply_modes"]
+    with sessions() as db:
+        assert len(db.scalars(select(AuditEvent).where(AuditEvent.action == "access.entitlement_published")).all()) == 1
+    publish_record(tier="FREE", revision="two", sequence=2)
+    with pytest.raises(ValueError):
+        publish_record()
+    assert access()["tier"] == "free" and not access()["can_start_work"]
+    publish_record(tier="UNKNOWN", revision="three", sequence=3)
+    assert access()["status"] == "unknown"

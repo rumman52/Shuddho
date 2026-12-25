@@ -996,3 +996,53 @@ test("a source download aborted during body read never creates a private downloa
     filename: "private.txt", kind: "txt", state: "uploaded", byte_size: 7 }, controller.signal), { name: "AbortError" });
   assert.equal(created, 0);
 });
+
+test("stream renders a split Bangla delta before EOF and stops receiving without replay", async () => {
+  const previous = globalThis.fetch;
+  const stop = new AbortController();
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  let dispatched = 0;
+  let cancelled = false;
+  const live = new ReadableStream<Uint8Array>({
+    start(controller) { stream = controller; },
+    cancel() { cancelled = true; },
+  });
+  globalThis.fetch = async () => {
+    dispatched++;
+    return new Response(live, { headers: { "Content-Type": "text/event-stream" } });
+  };
+  const text: string[] = [];
+  const client = new CoworkerClient("/backend", async () => "fixture");
+  const answer = client.replyToConversationMessageStream(
+    "00000001-0000-4000-8000-000000000000", "00000002-0000-4000-8000-000000000000", 1,
+    reply => text.push(reply.text), stop.signal,
+  );
+  try {
+    const bytes = new TextEncoder().encode('event: snapshot\ndata: {"state":"generating","text":""}\n\nevent: delta\ndata: {"delta":"বাংলা"}\n\n');
+    const split = bytes.findIndex(byte => byte >= 128) + 1;
+    stream.enqueue(bytes.slice(0, split));
+    stream.enqueue(bytes.slice(split));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(text, ["", "বাংলা"]);
+    stop.abort();
+    await assert.rejects(answer, { name: "AbortError" });
+    assert.equal(cancelled, true);
+    assert.equal(dispatched, 1);
+  } finally {
+    if (!cancelled) stream.close();
+    await answer.catch(() => undefined);
+    globalThis.fetch = previous;
+  }
+});
+
+test("missing router, SPA fallback and invalid profiles cannot enable legacy access", async () => {
+  const previous = globalThis.fetch;
+  const client = new CoworkerClient("/backend", async () => "fixture");
+  try {
+    for (const response of [new Response("missing", { status: 404 }), new Response("<html>Rukh</html>"),
+      Response.json({}), Response.json({ account_id: "account-one", workspace_name: "Test" })]) {
+      globalThis.fetch = async () => response;
+      await assert.rejects(client.me(), error => error instanceof WorkspaceError && error.code === "workspace_unavailable");
+    }
+  } finally { globalThis.fetch = previous; }
+});

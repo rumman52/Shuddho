@@ -27,11 +27,9 @@ import {
 
 export { fetchWithTimeout } from "./fetchWithTimeout";
 
-const DEFAULT_LOCAL_API_BASE_URL = "http://127.0.0.1:4000";
-// Vercel rewrites this same-origin prefix to the Render API.  Keeping a
-// production-safe default means a missing build-time VITE_API_BASE_URL no
-// longer disables the editor, and browser CORS policy is avoided entirely.
-const DEFAULT_PRODUCTION_API_BASE_URL = "/backend";
+// Both Vite and Vercel route /backend to FastAPI. The optional Node
+// gateway is still available through an explicit VITE_API_BASE_URL.
+const DEFAULT_API_BASE_URL = "/backend";
 const API_BASE_URL_STORAGE_KEY = "shuddho-api-base-url";
 
 export interface ApiConfigurationState {
@@ -199,16 +197,9 @@ export function deriveApiConfiguration(args: {
     normalizeApiBaseUrl(configuredValue) === "https://shuddho-api.onrender.com",
   );
   
-  const rawBaseUrl = storedValueCanOverride
-    ? storedValue!
-    : (useRukhLegacyProxy ? DEFAULT_PRODUCTION_API_BASE_URL : (configuredValue ?? (isProd ? DEFAULT_PRODUCTION_API_BASE_URL : DEFAULT_LOCAL_API_BASE_URL)));
-  const source = storedValueCanOverride
-    ? "override"
-    : configuredValue
-      ? (useRukhLegacyProxy ? "same_origin_proxy" : "environment")
-      : isProd
-        ? "same_origin_proxy"
-        : "default_local";
+  const useProxy = useRukhLegacyProxy || !configuredValue;
+  const rawBaseUrl = storedValueCanOverride ? storedValue! : useProxy ? DEFAULT_API_BASE_URL : configuredValue;
+  const source = storedValueCanOverride ? "override" : useProxy ? "same_origin_proxy" : "environment";
   const apiBaseUrl = normalizeApiBaseUrl(rawBaseUrl);
   const targetsLocalhost = isLocalApiBaseUrl(apiBaseUrl);
   const localFallbackEnabled = Boolean(enableLocalFallback);
