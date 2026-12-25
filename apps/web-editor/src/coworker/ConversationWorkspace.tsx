@@ -500,16 +500,18 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       polling = true;
       const revision = refreshOrder.current.start();
       try {
-        const [chat, projection, latestList] = await Promise.all([
+        const [chat, projection, latestList] = await Promise.allSettled([
           client.conversationHistory(selected, controller.signal),
           client.conversationActivityHistory(selected, controller.signal),
           client.conversations(controller.signal),
         ]);
         if (!controller.signal.aborted && selectedRef.current === selected
             && refreshOrder.current.isCurrent(revision)) {
-          setMessages(chat.items);
-          setActivity(projection.items);
-          setConversations(latestList.items);
+          if (chat.status === "fulfilled") setMessages(chat.value.items);
+          if (projection.status === "fulfilled") setActivity(projection.value.items);
+          if (latestList.status === "fulfilled") setConversations(latestList.value.items);
+          const failure = [chat, projection, latestList].find((result) => result.status === "rejected");
+          if (failure?.status === "rejected") throw failure.reason;
         }
       } catch (cause) {
         if (!controller.signal.aborted && refreshOrder.current.isCurrent(revision))
