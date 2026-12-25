@@ -503,13 +503,13 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       const revision = refreshOrder.current.start();
       try {
         const [chat, projection, latestList] = await Promise.allSettled([
-          client.conversationHistory(selected, controller.signal),
+          client.conversationHistory(selected, controller.signal).then(chat => { if (!controller.signal.aborted && selectedRef.current === selected && refreshOrder.current.isCurrent(revision)) setMessages(chat.items); return chat; }),
           client.conversationActivityHistory(selected, controller.signal),
           client.conversations(controller.signal),
         ]);
         if (!controller.signal.aborted && selectedRef.current === selected
             && refreshOrder.current.isCurrent(revision)) {
-          if (chat.status === "fulfilled") setMessages(chat.value.items);
+          
           if (projection.status === "fulfilled") setActivity(projection.value.items);
           if (latestList.status === "fulfilled") setConversations(latestList.value.items);
           const failure = [chat, projection, latestList].find((result) => result.status === "rejected");
