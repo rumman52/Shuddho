@@ -1312,6 +1312,15 @@ def day8_measured_freeze_ok(
             or evidence.get("freeze_sha256") != frozen.get("freeze_sha256")
             or evidence.get("selected_profile") != result.get("selected_least_cost_qualified_profile")):
         return False
+    # The comparator now preserves every original execution interval. A
+    # correctly recomputed digest still cannot show the review covered a
+    # first attempt or retry that had not finished when it was signed.
+    # The comparator has already validated all rows and both retry lists.
+    for arm in (evidence["baseline"], evidence["candidate"]):
+        for attempt in (*arm["results"], *arm["reruns"]):
+            finished_at = timestamp(attempt.get("attempt_finished_at"))
+            if finished_at is None or finished_at > verified_at:
+                return False
     config = frozen["configuration"]
     return (config["provider"] == identity.get("provider_id")
             and config["model"] == identity.get("model_id"))
@@ -1420,7 +1429,7 @@ def recompute_sli_evidence(
     """Reproduce the existing report from original, digest-bound private inputs."""
     paths = (args.sli_report, args.sli_input, args.sli_definition,
              args.sli_source_receipt, args.sli_candidate_manifest, args.sli_ingress_source,
-             args.sli_admitted_source, args.sli_admitted_policy)
+             args.sli_admitted_source, args.sli_admitted_policy, args.sli_scheduled_source)
     if not any(path is not None for path in paths):
         return None, None
     if not all(path is not None for path in paths):
@@ -1436,6 +1445,7 @@ def recompute_sli_evidence(
         ingress, ingress_digest = read_json_with_sha(args.sli_ingress_source)
         admitted, admitted_digest = read_json_with_sha(args.sli_admitted_source)
         policy, policy_digest = read_json_with_sha(args.sli_admitted_policy)
+        scheduled, scheduled_digest = read_json_with_sha(args.sli_scheduled_source)
         report = summarize_sli_evidence(counts)
         report["provenance"] = bind_sli_provenance(
             counts, rollout=rollout, definition=definition, receipt=receipt,
@@ -1445,6 +1455,7 @@ def recompute_sli_evidence(
             request_observations=ingress, request_observations_sha256=ingress_digest,
             admitted_observations=admitted, admitted_observations_sha256=admitted_digest,
             admitted_policy=policy, admitted_policy_sha256=policy_digest,
+            scheduled_observations=scheduled, scheduled_observations_sha256=scheduled_digest,
         )
         report["input_sha256"] = input_digest
         if canonical_sha256(report) != canonical_sha256(original):
@@ -1474,7 +1485,7 @@ def reviewed_sli_ok(
             or provenance.get("release_id") != release
             or not all(isinstance(provenance.get(field), str) and DIGEST.fullmatch(provenance[field])
                        for field in ("request_observations_sha256", "admitted_observations_sha256",
-                                     "admitted_policy_sha256"))
+                                     "admitted_policy_sha256", "scheduled_observations_sha256"))
             or provenance.get("rollout_manifest_sha256") != rollout_hash
             or provenance.get("definition_sha256") != report["definition_sha256"]
             or provenance.get("source_receipt_sha256") != report["source_evidence_sha256"]
@@ -1796,6 +1807,8 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
                 sli["report"]["provenance"]["admitted_observations_sha256"] if sli_qualified else None),
             "sli_admitted_policy_sha256": (
                 sli["report"]["provenance"]["admitted_policy_sha256"] if sli_qualified else None),
+            "sli_scheduled_observations_sha256": (
+                sli["report"]["provenance"]["scheduled_observations_sha256"] if sli_qualified else None),
             "pre_pilot_capacity": ({
                 "decision": capacity["decision"], "generated_at": capacity["generated_at"],
                 "required_test_concurrency": capacity["required_test_concurrency"],
@@ -1840,7 +1853,7 @@ def main(argv: list[str] | None = None) -> int:
                  "capacity_simulated_measurements", "capacity_live_measurements"):
         parser.add_argument("--" + name.replace("_", "-"), type=Path)
     for name in ("sli_report", "sli_input", "sli_definition", "sli_source_receipt", "sli_candidate_manifest",
-                 "sli_ingress_source", "sli_admitted_source", "sli_admitted_policy"):
+                 "sli_ingress_source", "sli_admitted_source", "sli_admitted_policy", "sli_scheduled_source"):
         parser.add_argument("--" + name.replace("_", "-"), type=Path)
     for name in ("pause_day7", "pause_day8", "pause_original"):
         parser.add_argument("--" + name.replace("_", "-"), type=Path)
