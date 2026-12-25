@@ -1300,3 +1300,42 @@ test("reconnect preserves message identity and mode after a lost response", asyn
     assert.equal(data.calls.messages.length, 1);
   }, data);
 });
+
+test("a history poll cannot erase an in-flight delta and resumes after the reply closes", async context => {
+  context.mock.timers.enable({ apis: ["setInterval"] });
+  const data = fixture([record]);
+  const message = { id: "saved-message", conversation_id: record.id, sequence: 1, text: "Hello",
+    selected_sources: [], resource_links: [], created_at: timestamp };
+  const complete = { state: "completed" as const, text: "Delta_44বাংলা উত্তর" };
+  let finish!: () => void;
+  let settled = false;
+  let reads = 0;
+  data.client.conversationHistory = async () => {
+    reads++;
+    return { items: [{ ...message, assistant_reply: settled ? complete : undefined }] };
+  };
+  data.client.appendConversationMessage = async () => message;
+  Object.assign(data.client, {
+    runtimeManifest: async () => ({ capabilities: { conversation_replies: true } }),
+    replyToConversationMessageStream: async (_id: string, _mid: string, _seq: number,
+      update: (reply: { state: "generating"; text: string }) => void) => {
+      update({ state: "generating", text: "Delta_44বাংলা" });
+      await new Promise<void>(resolve => { finish = resolve; });
+      settled = true;
+      return complete;
+    },
+  });
+  await mount(async tree => {
+    await act(async () => { tree.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: message.text } }); });
+    await act(async () => { void tree.root.findByProps({ "aria-label": "Message composer" }).props.onSubmit({ preventDefault() {} }); });
+    try {
+      assert.match(JSON.stringify(tree.toJSON()), /Delta_44বাংলা/);
+      await act(async () => { context.mock.timers.tick(5000); });
+      assert.match(JSON.stringify(tree.toJSON()), /Delta_44বাংলা/);
+    } finally { await act(async () => { finish(); }); }
+    const before = reads;
+    await act(async () => { context.mock.timers.tick(5000); });
+    assert.ok(reads > before);
+    assert.match(JSON.stringify(tree.toJSON()), /Delta_44বাংলা উত্তর/);
+  }, data);
+});

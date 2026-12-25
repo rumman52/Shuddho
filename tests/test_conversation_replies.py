@@ -1333,6 +1333,7 @@ def test_cancelled_provider_persists_interrupted_reply_without_readmission(conta
 
     asyncio.run(exercise())
 
+
 @pytest.mark.parametrize("first,second", [("ordinary", "stream"), ("stream", "ordinary")])
 def test_reply_replays_across_protocols_when_mode_parameter_changes(container, first, second):
     service, model, owner, conversation, message = setup(container)
@@ -1354,4 +1355,3 @@ def test_reply_replays_across_protocols_when_mode_parameter_changes(container, f
     assert original["state"] == "completed"
     assert replay == original
     assert model.calls == 1
-    

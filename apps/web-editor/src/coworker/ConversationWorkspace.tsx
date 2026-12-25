@@ -428,7 +428,10 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       if (!controller.signal.aborted && selectedRef.current === id)
         setReplyErrors(current => ({ ...current, [item.id]: cause instanceof Error ? cause.message : "Could not load the AI reply." }));
     } finally {
-      if (replyController.current === controller) setReplyingId("");
+      if (replyController.current === controller) {
+        replyController.current = null;
+        setReplyingId("");
+      }
     }
   }
 
@@ -477,10 +480,14 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     if (selectedRef.current !== id) return;
     const revision = refreshOrder.current.start();
     const [messagesResponse, activityResponse, listResponse] = await Promise.allSettled([
-      client.conversationHistory(id).then(messages => { if (selectedRef.current === id && refreshOrder.current.isCurrent(revision)) setMessages(messages.items); return messages; }), client.conversationActivityHistory(id), client.conversations(),
+      client.conversationHistory(id).then(messages => {
+        if (selectedRef.current === id && refreshOrder.current.isCurrent(revision)) setMessages(messages.items);
+      }),
+      client.conversationActivityHistory(id),
+      client.conversations(),
     ]);
     if (selectedRef.current !== id || !refreshOrder.current.isCurrent(revision)) return;
-    
+
     if (activityResponse.status === "fulfilled") setActivity(activityResponse.value.items);
     if (listResponse.status === "fulfilled") setConversations(listResponse.value.items);
     const failed = [messagesResponse, activityResponse, listResponse].find(result => result.status === "rejected");
@@ -503,13 +510,18 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       const revision = refreshOrder.current.start();
       try {
         const [chat, projection, latestList] = await Promise.allSettled([
-          client.conversationHistory(selected, controller.signal).then(chat => { if (!controller.signal.aborted && selectedRef.current === selected && refreshOrder.current.isCurrent(revision)) setMessages(chat.items); return chat; }),
+          client.conversationHistory(selected, controller.signal).then(chat => {
+            if (controller.signal.aborted || selectedRef.current !== selected || !refreshOrder.current.isCurrent(revision)) return;
+            // Stored history can still have an empty generating snapshot while
+            // live tokens arrive. Keep the live view until this reader settles.
+            if (replyController.current && !replyController.current.signal.aborted) return;
+            setMessages(chat.items);
+          }),
           client.conversationActivityHistory(selected, controller.signal),
           client.conversations(controller.signal),
         ]);
         if (!controller.signal.aborted && selectedRef.current === selected
             && refreshOrder.current.isCurrent(revision)) {
-          
           if (projection.status === "fulfilled") setActivity(projection.value.items);
           if (latestList.status === "fulfilled") setConversations(latestList.value.items);
           const failure = [chat, projection, latestList].find((result) => result.status === "rejected");

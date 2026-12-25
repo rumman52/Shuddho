@@ -10,7 +10,7 @@
 
 | Failure observed | Fix and regression |
 | --- | --- |
-| SSE callbacks waited for EOF because the JSON timeout helper consumed a cloned response. | Keep a shared deadline but pass the stream directly to the consumer. A split Bangla delta arrives while the socket stays open. Abort terminates the reader with one dispatch. Server generation can continue. |
+| SSE callbacks waited for EOF because the JSON timeout helper consumed a cloned response. | Keep a shared deadline but pass the stream directly to the consumer. A split Bangla delta arrives while the socket stays open. A slow history poll cannot erase it before finalization. Abort terminates the reader with one dispatch. Server generation can continue. |
 | An API 404, SPA fallback or unrelated JSON could produce the wrong account behavior. The retry button refreshed the task list instead of the profile. | Validate the profile before legacy access, report unavailable service, and retry /me. See client and workspaceAccess tests. |
 | A failing skills response hid successful task reads. | Load tasks, documents and available formats independently. Block new draft uploads and creation until a supported catalog is ready. Keep retained tasks visible and retry data reads. |
 | The local default pointed to port 4000 even though the root dev command starts FastAPI on 8000. The ordinary Vercel proxy points at production. | Use the Vite /backend proxy, preserve explicit gateway configuration, supply a dedicated staging Vercel config and enforce isolated preview settings. |
@@ -22,7 +22,7 @@
 | Level | Result |
 | --- | --- |
 | Implemented | Code, tests, config, runbook and local smoke harness in the same PR. No additional schema after 0075. |
-| Local verification | Clean locked install. JavaScript test runners reported 652 passing tests plus the standalone assertion scripts. The database and lifecycle run passed 126 tests. All 38 Temporal tests passed with the test server. |
+| Local verification | Clean locked install. The JavaScript workspace tests and standalone assertion scripts passed. See the PR for final totals. The database and lifecycle run passed 126 tests. All 38 Temporal tests passed with the test server. |
 | Integration | The real FastAPI app on migrated disposable PostgreSQL returned JSON via Vite for health, deep health and version, 401 for signed-out /me, and a Bangla suggestion with LLM disabled. The separate proxy harness used signed fixture identities, a test model and a Temporal test worker. It verified duplicate append, SSE, history, project linking, file transfer, private artifact access and Bangla DOCX parsing. |
 | Repository verification | See current PR checks. Local Chromium launcher lacked the executable. Browser qualification requires the hosted CI run for the final commit. |
 | Staging and production | Blocked. No authorized hosted test identities, entitlement publisher mapping, approved live provider budget, matching preview or hosted deployment evidence. No production change, real provider transaction, customer grant, purchase or external action was made. |
