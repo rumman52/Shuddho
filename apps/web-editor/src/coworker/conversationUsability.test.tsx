@@ -1137,3 +1137,14 @@ for (const available of [true, false]) {
     }, data);
   });
 }
+
+
+test("history remains visible when activity refresh fails", async () => {
+  const data = fixture([{ ...record, message_sequence: 1 }]);
+  data.client.conversationHistory = async () => ({ items: [{ id: "message-1", conversation_id: record.id, sequence: 1, text: "Recovered message", selected_sources: [], resource_links: [], created_at: timestamp }] });
+  data.client.conversationActivityHistory = async () => { throw new Error("Activity unavailable"); };
+  await mount(async tree => {
+    assert.match(JSON.stringify(tree.toJSON()), /Recovered message/);
+    assert.match(JSON.stringify(tree.toJSON()), /Activity unavailable/);
+  }, data);
+});
