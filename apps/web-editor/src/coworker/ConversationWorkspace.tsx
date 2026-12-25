@@ -476,13 +476,15 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   async function reloadConversation(id: string) {
     if (selectedRef.current !== id) return;
     const revision = refreshOrder.current.start();
-    const [messagesResponse, activityResponse, listResponse] = await Promise.all([
+    const [messagesResponse, activityResponse, listResponse] = await Promise.allSettled([
       client.conversationHistory(id), client.conversationActivityHistory(id), client.conversations(),
     ]);
     if (selectedRef.current !== id || !refreshOrder.current.isCurrent(revision)) return;
-    setMessages(messagesResponse.items);
-    setActivity(activityResponse.items);
-    setConversations(listResponse.items);
+    if (messagesResponse.status === "fulfilled") setMessages(messagesResponse.value.items);
+    if (activityResponse.status === "fulfilled") setActivity(activityResponse.value.items);
+    if (listResponse.status === "fulfilled") setConversations(listResponse.value.items);
+    const failed = [messagesResponse, activityResponse, listResponse].find(result => result.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
   }
 
   useEffect(() => {
