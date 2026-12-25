@@ -1,0 +1,8 @@
+# CW-18 deployed editor build revision smoke
+
+- Rukh-05 Pass B.2 requires reconciling the deployed editor with the exact integrated backend candidate. The existing pinned `--via-frontend` smoke checked the proxy and backend revisions, not the frontend build itself, so stale or missing editor metadata could pass.
+- Base `2640026234963b7208cc2617187d49a6a3501ff0`; branch `work/rukh05-editor-smoke-revision`.
+- Reuse the existing web-editor build manifest, request it without cached results or redirects and compare the full revision with both backend observations. Validate the exact manifest shape and boolean UI flags, retain only safe allowlisted summary fields. Fail before any optional synthetic/provider requests on mismatch or missing evidence. Default read-only backend smoke and pinned target boundaries unchanged.
+- Tests: 11 expected RED failures (existing positive test missing new evidence and ten real fail-closed cases). All 43 smoke tests pass after implementation; root test command subsequently run with frozen npm lock dependencies.
+- This is source-level smoke verification, not authenticated operated frontend/API/worker evidence or release clearance. No live provider call, staging/production mutation, deploy, authorization or activation.
+- Repository checks: after `npm ci`, root `npm test` passed (548 countable Node tests, zero failures/skips, plus the shared/local-rule script checks), and `npm run build --workspace @shuddho/web-editor` passed. A pre-install Vite security test could not resolve Vite; the frozen install resolved it and both Vite checks passed in the root run. No dependency or lockfile changes.

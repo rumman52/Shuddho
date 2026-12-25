@@ -88,14 +88,28 @@ def _require_release_decision_snapshot(
     # authenticate the original evidence and the independent approvals.
     scorecard = decision.get("scorecard")
     profile = scorecard.get("day8_selected_profile") if isinstance(scorecard, dict) else None
+    evidence_digest = scorecard.get("qualification_evidence_sha256") if isinstance(scorecard, dict) else None
+    if not isinstance(evidence_digest, str) or not DIGEST.fullmatch(evidence_digest):
+        raise PilotVerificationFailure("Day 10 approval evidence scorecard is absent or invalid.")
+    if not isinstance(scorecard, dict) or not all(
+        isinstance(scorecard.get(field), str) and DIGEST.fullmatch(scorecard[field])
+        for field in ("pilot_capacity_artifact_sha256", "capacity_simulated_measurements_sha256",
+                      "capacity_live_measurements_sha256")
+    ):
+        raise PilotVerificationFailure("Day 10 original capacity scorecard is absent or invalid.")
     if (type(decision.get("schema_version")) is not int or decision["schema_version"] != 1
             or not isinstance(profile, str) or profile not in DAY8_PROFILES
             or not all(isinstance(scorecard.get(field), str) and DIGEST.fullmatch(scorecard[field])
                        for field in ("day8_freeze_sha256", "day8_development_artifact_sha256",
                                      "day9_first_run_artifact_sha256",
                                      "final_runtime_readbacks_artifact_sha256",
+                                     "editor_readback_sha256",
                                      "sli_report_artifact_sha256"))):
         raise PilotVerificationFailure("Day 10 measured release scorecard is absent or invalid.")
+    if not all(isinstance(scorecard.get(field), str) and DIGEST.fullmatch(scorecard[field])
+               for field in ("sli_request_observations_sha256", "sli_admitted_observations_sha256",
+                             "sli_admitted_policy_sha256")):
+        raise PilotVerificationFailure("Day 10 original SLI source scorecard is absent or invalid.")
     return rollout, digest, claim, skill_digest, decision_digest
 
 

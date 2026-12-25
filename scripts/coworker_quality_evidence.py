@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 from scripts import _live_evaluation_evidence as measured
@@ -31,14 +31,9 @@ def sha256_file(path: Path) -> str:
 
 def parse_time(value: str, label: str = "generated_at") -> datetime:
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        raise QualityEvidenceError(
-            f"{label} must be an ISO-8601 timestamp."
-        ) from None
-    if parsed.tzinfo is None:
-        raise QualityEvidenceError(f"{label} must include a timezone.")
-    return parsed.astimezone(timezone.utc)
+        return measured.generation_timestamp(value, label)
+    except ValueError as error:
+        raise QualityEvidenceError(str(error)) from None
 
 
 def _ratio(value, label: str) -> float:
