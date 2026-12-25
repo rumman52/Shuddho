@@ -12,6 +12,35 @@
 Existing `scripts/cohort_release_gate.py` remains the **canonical** `GO_CONTROLLED_COHORT` decision and keeps its existing 100% live planner pass-rate and 100% live curated-quality pass-rate/fact-recall thresholds (plus all previously defined infrastructure, feature, capability and rollback gates). `scripts/day10_release_decision.py` **adds** exact-release, operations and owner-signoff requirements; it never weakens or bypasses the canonical gate and never activates a pilot.
 
 1. Freeze one immutable rollout manifest and its literal SHA-256; record a 40-character API source revision, worker source revision, image/build and deploy receipts, schema/migration readback and **all 43 runtime-v2 boolean capability keys (including disabled ones)**. The reviewed rollout and authenticated API manifest must both declare exactly `scripts/staging_release_freeze.py::RUNTIME_CAPABILITY_KEYS` with identical boolean values; omitted or extra false flags are not an acceptable runtime freeze. The v2 runtime manifest is read from authenticated staging/protected API; a source config is not a runtime receipt. For PA-10 staging use the existing `scripts/staging_release_freeze.py prepare` and `verify` contract, including its provider-policy plan, before relying on staging claims. A new source commit invalidates any earlier exact-head receipt. Keep the separate canonical-only `suggestion_model_relevance` setting explicitly disabled for this pilot: the API and worker must each report `canonical_only_capabilities: {"suggestion_model_relevance": false}` outside the original 43-key map. Match the original and fresh composite readbacks including this field. Neither omission nor numeric zero qualifies; this does not change the generic capability's separate activation contract.
+
+For a fresh canonical staging `ci` row,
+use the read-only native collector against the specific successful **current
+protected-main push** run, not a PR, earlier commit, partial rerun, or manually
+constructed check map:
+
+```bash
+uv run --extra coworker python -m scripts.staging_release_ci_evidence \
+  --rollout /secure/path/day10-rollout.json \
+  --source-revision <reviewed-full-source-sha> \
+  --run-id <exact-main-ci-run-id> \
+  --base-evidence /secure/path/staging-evidence.json \
+  --output /secure/path/new-staging-ci-evidence.json \
+  --ci-output /secure/path/new-main-ci-receipt.json
+```
+
+Provide a private read-only `GITHUB_TOKEN` with Actions and branch-contents
+read access. The collector reads the branch and canonical workflow, binds all
+seven required successful jobs to one complete run attempt, checks actual
+job/gate chronology and re-reads main/run identity before creating new private
+evidence. A truncated list, stale revision, missing/skipped required job or
+changed rerun fails closed. The original non-secret projected observations
+and their SHA-256 remain in the receipt. Independent native ruleset controls,
+reviewer/operator identity, and release approvals are not proven by this
+collector; the optional `--ci-output` explicitly lacks that separate native
+governance proof. The operator must independently verify the source evidence
+and complete the separate final CI/governance artifact before Day 10 GO.
+See [GitHub's attempt-specific jobs API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt).
+
 2. Close defects and obtain actual GitHub final-head `test-and-build`, `frontend`, `coworker`, `browser-qualification`, `postgres-18-qualification`, `governance-audit` and `ci-merge-gate` success without skipped required checks. Confirm protected-main policy via native GitHub governance controls and independent review. Source test execution alone is not CI qualification.
 3. Produce authenticated live `scripts/agent_eval.py --live --runtime-v3 --release-id ... --rollout ...` and `scripts/coworker_quality_eval.py --live --release-id ... --rollout ...` reports against the exact release/provider model; do not substitute offline calibration. Day 10 additionally requires the exact complete checked-in `tests/fixtures/agent_eval_cases.jsonl` and `tests/fixtures/coworker_quality_eval_cases.jsonl` suites: original fixture digest, all unique original case IDs, languages, planner expectations (including no-tool decisions), quality skill/task type and required-fact denominators. Custom or reduced suites are supplemental, never a substitute for these canonical reports. A matching digest and complete rows establish consistency, not authenticated live generation. The canonical gate consumes the resulting JSON, plus `scripts/staging_api_exercise.py` and the other existing required staging collectors/receipts for this rollout. Where `artifact_services=true`, require the existing `--artifact-quality-eval` report.
 4. On that exact API/worker/schema/model release, actually demonstrate global/agent flag rollback, cancellation/no late side effects, paused schedule/no execution and two-owner isolation; preserve individual operated receipts. The `rollback` receipt must name the actual toggle and return-to-safe-state procedure. Run the integrated multi-turn golden case against the **final candidate**, not a nearby preview or source-only test. Record provider outcome, failures, latency/tokens/cost and the unmodified first-run Day 9 results in **different** artifacts/run IDs; the post-fix rerun must never overwrite the first run.
