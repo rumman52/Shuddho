@@ -33,6 +33,10 @@
 - Residual risks: Hosted authentication/provider activation, live policy destinations and current Figma canvas verification remain external prerequisites. Notion and Slack have no server-side integrations; their UI truthfully offers manual Files input. Production configuration and live sessions have not been changed by this PR.
 - Next exact action: Complete exact-head CI on this same PR, then review it for release. Merging, hosted migration and production activation are separate actions.
 
+### CI compatibility follow-up
+
+The first published implementation passed the frontend job and real Chromium qualification: Writing 10/10, authentication 8/8, delayed-auth mobile navigation 2/2 and the browser-worker boundary 3/3. The core Python run found two existing context/memory revocation tests failing because the shared idle guard had unintentionally extended permanent DELETE's historical Task-only restriction to active Agent runs. The follow-up preserves the original Task-only permanent-delete boundary and keeps the stricter Task-and-Agent guard on the new Trash transition. Existing source-invalidation tests are unchanged. The complete lifecycle suite, both original failing context tests and the original active-Task delete guard passed together: 31/31. The final-head CI result remains recorded on PR #1227.
+
 ## User-visible changes
 
 ### Account access

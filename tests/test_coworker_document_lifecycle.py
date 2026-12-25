@@ -222,7 +222,7 @@ def test_trash_active_task_guard_and_new_task_pins_latest(container):
         assert db.get(Task, next_task["id"]).input_versions == [second["version_id"]]
 
 
-def test_active_agent_prevents_trash_and_permanent_delete(container):
+def test_active_agent_blocks_trash_but_permanent_delete_preserves_revocation(container):
     enable(container)
     owner, first = upload(container)
     run_id = str(uuid4())
@@ -235,9 +235,12 @@ def test_active_agent_prevents_trash_and_permanent_delete(container):
     with pytest.raises(CoworkerError) as busy:
         container.repository.transition_document(owner, first["id"], transition(first), "trash-active-agent")
     assert busy.value.code == "document_in_use"
-    with pytest.raises(CoworkerError) as busy_delete:
-        container.repository.delete_document(owner, first["id"])
-    assert busy_delete.value.code == "document_in_use"
+    assert container.repository.delete_document(owner, first["id"])["state"] == "deleted"
+    with pytest.raises(CoworkerError) as revoked:
+        container.repository.get_upload(owner, first["id"])
+    assert revoked.value.status_code == 404
+    with container.repository.sessions() as db:
+        assert db.get(AgentRun, run_id).state == "queued"
 
 
 def test_entitlement_checked_for_new_versions_but_owned_trash_restore_still_available(container):

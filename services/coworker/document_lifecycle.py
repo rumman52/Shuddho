@@ -60,12 +60,15 @@ class DocumentLifecycleRepository:
             raise unavailable()
         return document
 
-    def _require_document_idle(self, db: Session, owner: str, document_id: str) -> None:
+    def _require_document_idle(self, db: Session, owner: str, document_id: str, *, include_agents: bool = True) -> None:
         ids = set(db.scalars(select(DocumentVersion.id).where(
             DocumentVersion.document_id == document_id, DocumentVersion.owner_id == owner,
         )))
         terminal = {"completed", "failed", "cancelled", "needs_input"}
-        for model, finished in ((Task, terminal), (AgentRun, terminal | {"blocked"})):
+        readers = [(Task, terminal)]
+        if include_agents:
+            readers.append((AgentRun, terminal | {"blocked"}))
+        for model, finished in readers:
             active = db.scalars(select(model).where(model.owner_id == owner, model.state.not_in(finished)))
             if any(ids.intersection(row.input_versions or ()) for row in active):
                 raise CoworkerError("document_in_use", "This source is used by active work. Finish or cancel that work before removing it.", 409)

@@ -1381,7 +1381,9 @@ class Repository(DocumentLifecycleRepository):
             if document is None:
                 raise not_found()
             versions = db.scalars(select(DocumentVersion).where(DocumentVersion.document_id == document_id)).all()
-            self._require_document_idle(db, owner, document_id)
+            # Preserve permanent deletion's existing Task-only protection.
+            # Agent context must still observe immediate source revocation.
+            self._require_document_idle(db, owner, document_id, include_agents=False)
             if not document.deleted or document.trashed_at is not None:
                 document.deleted = True
                 document.trashed_at = None
