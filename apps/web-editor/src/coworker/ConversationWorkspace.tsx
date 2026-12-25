@@ -477,10 +477,10 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     if (selectedRef.current !== id) return;
     const revision = refreshOrder.current.start();
     const [messagesResponse, activityResponse, listResponse] = await Promise.allSettled([
-      client.conversationHistory(id), client.conversationActivityHistory(id), client.conversations(),
+      client.conversationHistory(id).then(messages => { if (selectedRef.current === id && refreshOrder.current.isCurrent(revision)) setMessages(messages.items); return messages; }), client.conversationActivityHistory(id), client.conversations(),
     ]);
     if (selectedRef.current !== id || !refreshOrder.current.isCurrent(revision)) return;
-    if (messagesResponse.status === "fulfilled") setMessages(messagesResponse.value.items);
+    
     if (activityResponse.status === "fulfilled") setActivity(activityResponse.value.items);
     if (listResponse.status === "fulfilled") setConversations(listResponse.value.items);
     const failed = [messagesResponse, activityResponse, listResponse].find(result => result.status === "rejected");
