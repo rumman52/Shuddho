@@ -63,6 +63,37 @@ A pass requires:
 
 Only then is `cohort_admission` staging evidence promoted to `passed`.
 
+### Exact-release admission evidence
+
+The historical invocation above produces a legacy gate summary, not a current
+release-bound receipt. For Day 10, obtain operator-reviewed staging v3 runtime
+manifest SHA-256 and the reviewed Day 10 rollout first. The operator must verify
+the actual staging deployment-to-database binding and approve both synthetic
+identities; the command does not authorize admission or change flags.
+
+```bash
+SHUDDHO_STAGING_ALLOW_COHORT_ADMISSION=true \
+SHUDDHO_STAGING_SYNTHETIC_ACCOUNT=true \
+uv run --extra coworker python scripts/staging_cohort_admission.py \
+  --rollout /secure/path/day10-rollout.json \
+  --runtime-manifest-sha256 <approved-staging-v3-manifest-digest> \
+  --base-evidence /secure/path/staging-evidence.json \
+  --output /secure/path/new-staging-evidence.cohort.json
+```
+
+Use the approved Render staging origin, staging Supabase issuer/audience and
+runtime-role session-pooler URL with verified TLS. Set the resolved runtime
+source revision (for example, `SHUDDHO_SOURCE_REVISION`) to the exact reviewed
+40-character candidate SHA. Both runtime readbacks must
+match the approved digest, source revision, rollout flags/providers, healthy
+matching worker fleet and cohort controls. The invited response must identify
+the expected synthetic Coworker account; the fresh nonmember must receive the
+typed denial and remain absent before and after. The new private file preserves
+the base evidence and records the actual exercise start, verification time,
+release ID, source and rollout hash. Never overwrite an existing artifact or
+retroactively label archived evidence. This exercise proves only the single
+invited/nonmember boundary in staging, not full-pilot access or release approval.
+
 ## Rollback
 
 To stop all new Coworker access, use the global kill switch:
