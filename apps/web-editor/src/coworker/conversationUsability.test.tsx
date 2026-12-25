@@ -1217,3 +1217,24 @@ test("admitted cancellation is acknowledged when refresh fails", async () => {
     assert.match(JSON.stringify(tree.toJSON()), /Activity unavailable/);
   }, data, {}, "?conversation=conversation-1");
 });
+
+
+test("stop control states that only receiving stops", async () => {
+  const data = fixture([record]);
+  const message = { id: "saved-message", conversation_id: record.id, sequence: 1, text: "Explain recursion", assistant_reply: null, selected_sources: [], resource_links: [], created_at: timestamp };
+  let streaming = false;
+  let stopped = false;
+  data.client.conversationHistory = async () => ({ items: [message] });
+  data.client.appendConversationMessage = async () => message;
+  Object.assign(data.client, { runtimeManifest: async () => ({ capabilities: { conversation_replies: true } }), replyToConversationMessageStream: async (_id: string, _messageId: string, _sequence: number, _onUpdate: unknown, signal: AbortSignal) => { streaming = true; await new Promise<void>(resolve => signal.addEventListener("abort", () => { stopped = true; resolve(); }, { once: true })); return { state: "generating", text: "" }; } });
+  await mount(async tree => {
+    await act(async () => { tree.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: "Explain recursion" } }); });
+    await act(async () => { void tree.root.findByProps({ "aria-label": "Message composer" }).props.onSubmit({ preventDefault() {} }); });
+    assert.equal(streaming, true);
+    const button = tree.root.findAllByType("button").find(node => node.children.join("") === "Stop receiving");
+    assert.ok(button);
+    await act(async () => { button.props.onClick(); });
+    assert.equal(stopped, true);
+    assert.match(JSON.stringify(tree.toJSON()), /Stopped receiving the response/);
+  }, data);
+});
