@@ -1148,3 +1148,26 @@ test("history remains visible when activity refresh fails", async () => {
     assert.match(JSON.stringify(tree.toJSON()), /Activity unavailable/);
   }, data);
 });
+
+
+test("post-send reload preserves history when activity fails", async () => {
+  const { data, items } = handoffFixture();
+  const append = data.client.appendConversationMessage;
+  let activityFails = false;
+  data.client.appendConversationMessage = async (id, value, key) => {
+    const saved = await append(id, value, key);
+    items.push({ ...items[0], id: "late", sequence: 4, text: "Recovered on reload" });
+    activityFails = true;
+    return saved;
+  };
+  data.client.conversationActivityHistory = async () => {
+    if (activityFails) throw new Error("Activity unavailable");
+    return { items: [] };
+  };
+  Object.assign(data.client, { replyToConversationMessage: async () => { throw new Error("Lost stream"); } });
+  await mount(async tree => {
+    await send(tree, "Hello");
+    assert.match(JSON.stringify(tree.toJSON()), /Recovered on reload/);
+    assert.match(JSON.stringify(tree.toJSON()), /Reconnecting to conversation history/);
+  }, data);
+});
