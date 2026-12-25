@@ -190,6 +190,9 @@ class Document(Base):
     filename: Mapped[str] = mapped_column(String(160))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     deleted: Mapped[bool] = mapped_column(Boolean, default=False)
+    # A trash marker is distinct from a permanent deletion tombstone.
+    trashed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lifecycle_revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
 
 
 class DocumentVersion(Base):
@@ -204,7 +207,24 @@ class DocumentVersion(Base):
     object_key: Mapped[str] = mapped_column(String(512))
     state: Mapped[str] = mapped_column(String(30), default="awaiting_upload")
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=utcnow)
+    base_version_id: Mapped[str | None] = mapped_column(String(36))
+    restored_from_version_id: Mapped[str | None] = mapped_column(String(36))
+    operation_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     __table_args__ = (UniqueConstraint("document_id", "version"),)
+
+
+class DocumentLifecycleReceipt(Base):
+    """Immutable idempotency binding; the Document remains authoritative."""
+    __tablename__ = "cw_document_lifecycle_receipts"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    document_id: Mapped[str] = mapped_column(ForeignKey("cw_documents.id"), index=True)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("cw_accounts.id"), index=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    operation: Mapped[str] = mapped_column(String(20))
+    revision: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class Task(Base):

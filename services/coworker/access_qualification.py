@@ -5,7 +5,7 @@ from .access_policy import ACCESS_POLICY_VERSION
 from .conversation_reply_contract import FREE_CONTEXT_POLICY
 from .runtime_identity import build_runtime_identity, canonical_sha256, qualify_worker_inventory
 
-ACCESS_SCHEMA_REVISION = "0074_chat_access_and_capacity"
+ACCESS_SCHEMA_REVISION = "0075_document_lifecycle"
 
 
 def work_access_identity(settings) -> dict:

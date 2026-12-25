@@ -8,6 +8,7 @@ from services.coworker.config import Settings
 from services.coworker.conversation_reply_contract import FREE_CONTEXT_POLICY
 from services.coworker.runtime_identity import canonical_sha256
 from scripts.chat_access_qualification import EVIDENCE, qualify
+from scripts.staging_migration_alignment import migration_graph
 
 
 def settings():
@@ -22,13 +23,18 @@ def worker(config):
         "runtime_identity_sha256": "d"*64, "active_claim_count": 0}
 
 
+def test_access_qualification_requires_the_current_single_schema_head():
+    assert ACCESS_SCHEMA_REVISION == migration_graph()[1] == "0075_document_lifecycle"
+
+
 def test_access_fleet_rejects_missing_stale_or_mixed_policy():
     config = settings()
     good = worker(config)
     assert qualify_access_workers(config, [good])["worker_access_ready"]
     assert not qualify_access_workers(config, [])["worker_access_ready"]
     for change in ({"access_policy_sha256": None}, {"heartbeat_fresh": False}, {"state": "starting"},
-                   {"schema_revision": "0073_worker_runtime_identity"}, {"source_revision": "b"*40}):
+                   {"schema_revision": "0073_worker_runtime_identity"},
+                   {"schema_revision": "0074_chat_access_and_capacity"}, {"source_revision": "b"*40}):
         assert not qualify_access_workers(config, [good, {**good, **change}])["worker_access_ready"]
 
 
@@ -60,6 +66,7 @@ def test_qualified_bundle_is_bound_but_never_activates():
 
 
 @pytest.mark.parametrize("change", [{"schema_revision": "0073_worker_runtime_identity"},
+    {"schema_revision": "0074_chat_access_and_capacity"},
     {"worker_fleet_ready": False}, {"worker_access_ready": False}, {"blocked_access_workers": 1},
     {"entitlement_source_configured": False}, {"free_route_configured": False}, {"source_revision": "short"}])
 def test_unqualified_runtime_is_rejected(change):

@@ -54,6 +54,7 @@ class Settings:
     work_services_enabled: bool = False
     artifact_services_enabled: bool = False
     research_services_enabled: bool = False
+    document_lifecycle_enabled: bool = False
     # Opt-in reviewed Agent research gate; independent of standalone research.
     agent_reviewed_research_skill_enabled: bool = False
     actions_enabled: bool = False
@@ -291,6 +292,7 @@ class Settings:
             work_services_enabled=os.getenv("SHUDDHO_WORK_SERVICES_ENABLED", "false").lower() == "true",
             artifact_services_enabled=os.getenv("SHUDDHO_ARTIFACT_SERVICES_ENABLED", "false").lower() == "true",
             research_services_enabled=os.getenv("SHUDDHO_RESEARCH_SERVICES_ENABLED", "false").lower() == "true",
+            document_lifecycle_enabled=os.getenv("SHUDDHO_DOCUMENT_LIFECYCLE_ENABLED", "false").lower() == "true",
             agent_reviewed_research_skill_enabled=os.getenv("SHUDDHO_AGENT_REVIEWED_RESEARCH_SKILL_ENABLED", "false").lower() == "true",
             actions_enabled=os.getenv("SHUDDHO_ACTIONS_ENABLED", "false").lower() == "true",
             connector_trust_boundary_enabled=os.getenv("SHUDDHO_CONNECTOR_TRUST_BOUNDARY_ENABLED", "false").lower() == "true",

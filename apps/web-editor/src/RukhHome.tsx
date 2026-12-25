@@ -36,6 +36,8 @@ export default function RukhHome({ coworkerEnabled }: RukhHomeProps) {
           <a href="/coworker">AI Coworker</a>
           <a href="/fly">Fly</a>
           <a href="/writing">Writing Assistant</a>
+          <a href="/login?returnTo=%2Fworkspaces">Sign in</a>
+          <a href="/signup?returnTo=%2Fcoworker">Create account</a>
         </nav>
         <ThemeToggle />
         <a className="rukh-home-header-action" href="/coworker">Open AI Coworker <ArrowIcon /></a>
@@ -96,7 +98,7 @@ export default function RukhHome({ coworkerEnabled }: RukhHomeProps) {
             </div>
             <div className="rukh-home-product-copy">
               <h2>Fly</h2>
-              <p>A dedicated coding workspace for multi-file source drafts, private file saving, isolated HTML previews and Rukh code review. Python 3.11 execution is available only when the isolated sandbox is enabled; other language runtimes and Git repository access are not connected yet.</p>
+              <p>A dedicated coding workspace for multi-file source drafts, private file saving, isolated HTML previews and Rukh code review. Python execution and GitHub repository imports depend on the services enabled for your workspace.</p>
             </div>
             <div className="rukh-home-code-preview" aria-label="Fly code workspace preview">
               <div><span>main.py</span><small>PYTHON SOURCE</small></div>
@@ -135,6 +137,7 @@ export default function RukhHome({ coworkerEnabled }: RukhHomeProps) {
           <span className="rukh-home-footer-brand">Rukh AI</span>
           <p>Thoughtful writing. Work that moves forward.</p>
           <span className="rukh-home-footer-note">A workspace built around your next step.</span>
+          <nav aria-label="Policies"><a href="/terms">Terms</a><a href="/privacy">Privacy Policy</a></nav>
         </footer>
       </main>
     </div>

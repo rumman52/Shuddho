@@ -4,6 +4,7 @@ import type { ConversationActivityRecord, ConversationMessageRecord, Conversatio
 import ConversationRunStatus from "./ConversationRunStatus";
 import FlyRepositoryPanel from "./FlyRepositoryPanel";
 import FlyCodePanel from "./FlyCodePanel";
+import { readGitHubSetup } from "./pluginNavigation";
 import "./fly-workspace.css";
 
 type FlyLanguage = "python" | "javascript" | "typescript" | "html" | "css" | "json" | "markdown" | "text" | "sql" | "shell";
@@ -204,6 +205,10 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   const [runtimeError, setRuntimeError] = useState("");
   const [projects, setProjects] = useState<Array<{ id: string; name: string }>>([]);
   const [projectsError, setProjectsError] = useState("");
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
+  const [githubSetup] = useState(() => readGitHubSetup(typeof window === "undefined" ? "" : window.location.search));
+  const [githubSetupReady, setGitHubSetupReady] = useState(!githubSetup.projectId);
+  const projectIntentOwner = useRef<string | null>(null);
   const [selectedProject, setSelectedProject] = useState("");
   const [repositoryName, setRepositoryName] = useState("");
   const [session, setSession] = useState<SandboxSession | null>(null);
@@ -249,6 +254,18 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
     setSavedSnapshots(Object.fromEntries(next.files.filter(file => file.saved).map(file => [file.id, file.content])));
     reviewAttempt.current = null;
   }, []);
+  useEffect(() => {
+    if (!githubSetup.projectId || !projectsLoaded || draftOwner !== accountId || busy || projectIntentOwner.current === accountId) return;
+    projectIntentOwner.current = accountId;
+    // A URL carries navigation intent only. Match it against this account's
+    // fetched project list before loading any project-scoped repository data.
+    // A project already selected by the user or OAuth callback takes precedence.
+    if (!selectedProject && !projectsError) {
+      if (projects.some(project => project.id === githubSetup.projectId)) changeProject(githubSetup.projectId);
+      else setProjectsError("The requested project is not available in this account. Choose a project to continue GitHub setup.");
+    }
+    setGitHubSetupReady(true);
+  }, [accountId, busy, changeProject, draftOwner, githubSetup.projectId, projects, projectsError, projectsLoaded, selectedProject]);
   const onFlyBusyChange = useCallback((value: boolean) => {
     setFlyBusy(value);
   }, []);
@@ -352,6 +369,10 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
 
   useEffect(() => {
     const controller = new AbortController();
+    setProjectsLoaded(false);
+    setProjectsError("");
+    setProjects([]);
+    setGitHubSetupReady(!githubSetup.projectId || projectIntentOwner.current === accountId);
     client.sandboxSessions(controller.signal).then(async value => {
       if (controller.signal.aborted) return;
       setRuntimeEnabled(value.enabled);
@@ -368,9 +389,10 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
     }).finally(() => { if (!controller.signal.aborted) setRuntimeLoading(false); });
     client.projects(controller.signal).then(value => {
       if (!controller.signal.aborted) setProjects(value.items.map(item => ({ id: item.id, name: item.name })));
-    }).catch(failure => { if (!controller.signal.aborted) setProjectsError(errorMessage(failure)); });
+    }).catch(failure => { if (!controller.signal.aborted) setProjectsError(errorMessage(failure)); })
+      .finally(() => { if (!controller.signal.aborted) setProjectsLoaded(true); });
     return () => controller.abort();
-  }, [client]);
+  }, [client, accountId, githubSetup.projectId]);
 
   useEffect(() => {
     if (!session || !runningExecutionId) return;
@@ -951,6 +973,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
         <FlyRepositoryPanel
           client={client}
           projectId={selectedProject}
+          focusOnEntry={githubSetup.requested && githubSetupReady}
           onProjectChange={changeProject}
           onBindingChange={onRepositoryBindingChange}
           onImportFiles={importRepositoryFiles}

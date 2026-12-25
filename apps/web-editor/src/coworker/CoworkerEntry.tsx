@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 
 import CoworkerWelcome, { RukhCompanionMark } from "./CoworkerWelcome";
 import NavigationIcon from "./WorkspaceNavigationIcon";
 import ThemeToggle from "../components/ThemeToggle";
+import { safeAuthReturnTo } from "./authNavigation";
 
 type CoworkerEntryProps = {
   authConfigured: boolean;
@@ -11,10 +12,11 @@ type CoworkerEntryProps = {
   onDraftChange: (value: string) => void;
   onSubmit: () => void;
   onOpenSignIn: () => void;
+  onOpenSignUp?: () => void;
   workspaceIntent?: "coworker" | "fly" | "projects";
 };
 
-export default function CoworkerEntry({ authConfigured, loading, draft, error, onDraftChange, onSubmit, onOpenSignIn, workspaceIntent = "coworker" }: CoworkerEntryProps) {
+export default function CoworkerEntry({ authConfigured, loading, draft, error, onDraftChange, onSubmit, onOpenSignIn, onOpenSignUp = onOpenSignIn, workspaceIntent = "coworker" }: CoworkerEntryProps) {
   const flyIntent = workspaceIntent === "fly";
   const projectsIntent = workspaceIntent === "projects";
   const formRef = useRef<HTMLFormElement>(null);
@@ -53,13 +55,12 @@ export default function CoworkerEntry({ authConfigured, loading, draft, error, o
     }
   }
   function newChat() { onDraftChange(""); setNavigationOpen(false); composerRef.current?.focus(); }
-  function accountAccess() { setNavigationOpen(false); onOpenSignIn(); }
-  function projectsAccess() {
+  function accountAccess(view?: string) {
     setNavigationOpen(false);
-    if (typeof window !== "undefined" && window.history?.replaceState) {
-      const destination = new URL("/coworker", window.location.origin);
-      destination.searchParams.set("view", "projects");
-      window.history.replaceState({}, "", destination.pathname + destination.search);
+    if (view && typeof window !== "undefined" && window.history?.replaceState) {
+      const destination = new URL("/coworker" + window.location.search, window.location.origin);
+      destination.searchParams.set("view", view);
+      window.history.replaceState({}, "", safeAuthReturnTo(destination.href, window.location.origin));
     }
     onOpenSignIn();
   }
@@ -75,22 +76,23 @@ export default function CoworkerEntry({ authConfigured, loading, draft, error, o
         <a href="/coworker" className={"rukh-design-nav-link" + (!flyIntent && !projectsIntent ? " is-active" : "")} aria-current={!flyIntent && !projectsIntent ? "page" : undefined}><NavigationIcon name="chat" />Coworker</a>
         <a href="/fly" className={"rukh-design-nav-link" + (flyIntent ? " is-active" : "")} aria-current={flyIntent ? "page" : undefined}><NavigationIcon name="terminal" />Fly</a>
         <a href="/writing" className="rukh-design-nav-link"><NavigationIcon name="file-text" />Writing Assistant</a>
-        <button type="button" className={"rukh-design-nav-link" + (projectsIntent ? " is-active" : "")} aria-current={projectsIntent ? "page" : undefined} onClick={projectsAccess} disabled={loading} title="Sign in to open Projects"><NavigationIcon name="folder" />Projects</button>
-        <button type="button" className="rukh-design-nav-link" onClick={accountAccess}><NavigationIcon name="grid" />Plugins</button>
+        <button type="button" className={"rukh-design-nav-link" + (projectsIntent ? " is-active" : "")} aria-current={projectsIntent ? "page" : undefined} onClick={() => accountAccess("projects")} disabled={loading} title="Sign in to open Projects"><NavigationIcon name="folder" />Projects</button>
+        <button type="button" className="rukh-design-nav-link" onClick={() => accountAccess("actions")} disabled={loading}><NavigationIcon name="grid" />Plugins</button>
       </nav>
       <nav className="rukh-design-workspace-links" aria-label="Workspace tools">
         <span className="rukh-design-section-label">WORKSPACE</span>
-        {[["file-text", "Files"], ["target", "Goals"], ["clock", "Automations"]].map(([icon, label]) => <button key={label} type="button" className="rukh-design-nav-link" onClick={accountAccess}><NavigationIcon name={icon} />{label}</button>)}
+        {[["file-text", "Files", "library"], ["target", "Goals", "goals"], ["clock", "Automations", "automations"]].map(([icon, label, view]) => <button key={label} type="button" className="rukh-design-nav-link" onClick={() => accountAccess(view)} disabled={loading}><NavigationIcon name={icon} />{label}</button>)}
       </nav>
       <a className="rukh-design-directory" href="/workspaces">All workspaces</a>
       <section className="rukh-design-history" aria-label="Recent chats"><span className="rukh-design-section-label">RECENT CHATS</span><p>Sign in to see your conversations.</p></section>
-      <div className="rukh-design-account"><button type="button" aria-label="Sign in" onClick={accountAccess} disabled={loading}><span className="rukh-design-account-avatar">R</span><span><strong>Sign in</strong><small>Your personal workspace</small></span></button><ThemeToggle /></div>
+      <div className="rukh-design-account"><button type="button" aria-label="Sign in" onClick={() => accountAccess()} disabled={loading}><span className="rukh-design-account-avatar">R</span><span><strong>Sign in</strong><small>Your personal workspace</small></span></button><ThemeToggle /></div>
     </aside>
     <section className="rukh-design-main" aria-hidden={navigationOpen ? true : undefined}>
       <header className="rukh-design-header">
         <button ref={menuRef} type="button" className="rukh-design-menu" aria-label="Open navigation" aria-controls="rukh-entry-navigation" aria-expanded={navigationOpen} onClick={() => setNavigationOpen(true)}><NavigationIcon name="menu" /></button>
         <strong>{flyIntent ? "Fly" : projectsIntent ? "Projects" : "Coworker"}</strong>
-        <button type="button" className="rukh-design-context" onClick={onOpenSignIn} aria-label="Activity and context"><span>Activity &amp; context</span><NavigationIcon name="sliders" /></button>
+        <button type="button" className="rukh-design-context" onClick={onOpenSignIn} aria-label="Activity and context" disabled={loading}><span>Activity &amp; context</span><NavigationIcon name="sliders" /></button>
+        <button type="button" className="rukh-entry-signup" onClick={onOpenSignUp} disabled={loading}>Sign up</button>
       </header>
       <div className="rukh-entry-inner">
         {flyIntent ? <section className="rukh-fly-entry-welcome" aria-labelledby="rukh-fly-entry-title">

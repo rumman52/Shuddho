@@ -6,6 +6,7 @@ import React from "react";
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
 import Editor from "../src/App";
 import { CoworkerClient, WorkspaceError } from "../../web-editor/src/coworker/client";
+import "./document-lifecycle.cases";
 
 const projectId = "00000000-0000-4000-8000-000000000002";
 const conversationId = "00000000-0000-4000-8000-000000000003";
@@ -28,7 +29,7 @@ function visibleAlertText(tree: ReactTestRenderer): string {
   }).flatMap(node => node.children).join(" ");
 }
 
-async function withEditor(options: { accessTier?: "free" | "unknown"; search?: string; existing?: boolean; loseMessage?: boolean; loseUpload?: boolean; loseCreate?: boolean; loseLink?: "conversation" | "document"; pauseUpload?: boolean; stale?: "unrelated" | "changed"; unavailableArtifact?: boolean; staleMetadata?: boolean; listedBinaryArtifact?: boolean; listedSourceFile?: boolean; pauseDownload?: boolean; binaryArtifactDetail?: boolean } = {}, run: (fixture: any) => Promise<void>) {
+async function withEditor(options: { delayInitialSession?: boolean; accessTier?: "free" | "unknown"; search?: string; existing?: boolean; loseMessage?: boolean; loseUpload?: boolean; loseCreate?: boolean; loseLink?: "conversation" | "document"; pauseUpload?: boolean; stale?: "unrelated" | "changed"; unavailableArtifact?: boolean; staleMetadata?: boolean; listedBinaryArtifact?: boolean; listedSourceFile?: boolean; pauseDownload?: boolean; binaryArtifactDetail?: boolean; lifecycle?: boolean; listedTextSource?: boolean; loseVersion?: boolean; pauseVersion?: boolean } = {}, run: (fixture: any) => Promise<void>) {
   const originals = { window: globalThis.window, fetch: globalThis.fetch };
   const proto = CoworkerClient.prototype as unknown as Record<string, unknown>;
   const originalsByMethod = new Map<string, unknown>();
@@ -43,9 +44,17 @@ async function withEditor(options: { accessTier?: "free" | "unknown"; search?: s
   } as unknown as Window & typeof globalThis;
   globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, preferences: {}, suggestions: [], warnings: [] }), { status: 200, headers: { "content-type": "application/json" } });
   let session = { user: { id: "owner-a" }, access_token: "test-owner-token" };
+  let initialSessionRequested = false;
   const authListeners = new Set<(event: string, next: typeof session) => void>();
   (globalThis as any).__writingTestAuth = { auth: {
-    getSession: async () => ({ data: { session }, error: null }),
+    getSession: async () => {
+      if (options.delayInitialSession && !initialSessionRequested) {
+        initialSessionRequested = true;
+        const initial = session;
+        return new Promise(resolve => { state.releaseInitialSession = () => resolve({ data: { session: initial }, error: null }); });
+      }
+      return { data: { session }, error: null };
+    },
     onAuthStateChange: (callback: (event: string, next: typeof session) => void) => {
       authListeners.add(callback);
       return { data: { subscription: { unsubscribe() { authListeners.delete(callback); } } } };
@@ -58,11 +67,19 @@ async function withEditor(options: { accessTier?: "free" | "unknown"; search?: s
     project: { id: projectId, name: "Writing project", description: "Original project instructions", revision: 1, created_at: now, updated_at: now,
       resources: options.existing ? [{ resource_type: "conversation", resource_id: conversationId, title: "Original chat" }] : [] },
     artifactText: "একই প্রকল্পে ফিরে যান।",
+    versionKeys: new Map(), versions: new Map(), versionWrites: 0, loseVersion: options.loseVersion,
   };
   if (options.listedSourceFile) state.documents.set("00000000-0000-4000-8000-000000000006", {
     id: "00000000-0000-4000-8000-000000000006", filename: "private-source.pdf",
     kind: "pdf", byte_size: 20, sha256: "a".repeat(64), state: "uploaded", created_at: now,
   });
+  if (options.listedTextSource) {
+    const text = "Original বাংলা document";
+    const source = { id: "00000000-0000-4000-8000-000000000006", version_id: randomUUID(), filename: "source.txt", text,
+      kind: "txt", byte_size: Buffer.byteLength(text), sha256: sha256(text), state: "uploaded", created_at: now,
+      version: 1, revision: 1, current_version: true, expires_at: new Date(Date.now() + 3600000).toISOString(), restorable: true };
+    state.documents.set(source.id, source); state.versions.set(source.id, [source]);
+  }
   const downloadFile = async (_file: unknown, signal?: AbortSignal) => {
     state.downloads++;
     if (options.pauseDownload) await new Promise<void>((resolve, reject) => {
@@ -78,15 +95,48 @@ async function withEditor(options: { accessTier?: "free" | "unknown"; search?: s
     } } : {}) }),
     runtimeManifest: async () => ({
       capabilities: { conversations: true, artifact_services: true, work_services: true },
-      ...(state.staleMetadata ? {} : { editor_route_support: { document_metadata: true, artifact_metadata: true } }),
+      ...(state.staleMetadata ? {} : { editor_route_support: { document_metadata: true, artifact_metadata: true,
+        document_versions: Boolean(options.lifecycle), document_trash: Boolean(options.lifecycle) } }),
     }),
     list: async () => ({ tasks: options.listedBinaryArtifact ? [{
       id: "task", instruction: "Report PDF", created_at: now, artifacts: [{ id: artifactId, filename: "report.pdf", content_type: "application/pdf", byte_size: 20, created_at: now }]
     }] : [] }),
-    documents: async () => ({ documents: [...state.documents.values()] }),
+    documents: async () => ({ documents: [...state.documents.values()].filter((item: any) => !item.trashed_at) }),
+    documentVersions: async (id: string) => ({ document_id: id, versions: [...(state.versions.get(id) ?? [])].reverse().map((item: any) => ({ ...item, current_version: item.version_id === state.documents.get(id)?.version_id })) }),
+    readTextDocument: async (item: any) => state.documents.get(item.id).text,
+    readTextDocumentVersion: async (item: any) => state.versions.get(item.id).find((version: any) => version.version_id === item.version_id).text,
+    trashedDocuments: async () => ({ documents: [...state.documents.values()].filter((item: any) => item.trashed_at) }),
+    trashDocument: async (item: any) => {
+      const record = state.documents.get(item.id);
+      assert.equal(item.revision, record.revision);
+      record.trashed_at = new Date().toISOString(); record.revision++;
+      return structuredClone(record);
+    },
+    restoreTrashedDocument: async (item: any) => {
+      const record = state.documents.get(item.id); assert.equal(item.revision, record.revision);
+      record.trashed_at = null; record.revision++; return structuredClone(record);
+    },
+    uploadDocumentVersion: async (id: string, file: File, expected: string, key: string, signal?: AbortSignal) => {
+      if (state.versionKeys.has(key)) return structuredClone(state.versionKeys.get(key));
+      if (options.pauseVersion && !state.versionPaused) {
+        state.versionPaused = true; state.versionSignal = signal;
+        await new Promise<void>(resolve => { state.releaseVersion = resolve; });
+      }
+      const current = state.documents.get(id);
+      if (current.version_id !== expected) throw new WorkspaceError("This document changed. Reload its current version before trying again.", 409, "document_version_conflict");
+      const text = await file.text();
+      const record = { ...current, version_id: randomUUID(), version: current.version + 1, text, byte_size: file.size, sha256: sha256(text) };
+      state.documents.set(id, record); state.versions.get(id).push(record); state.versionKeys.set(key, record); state.versionWrites++;
+      if (state.loseVersion) { state.loseVersion = false; throw new Error("Version response lost"); }
+      return structuredClone(record);
+    },
     document: async (id: string) => {
       state.documentMetadataReads++;
       if (state.staleMetadata) throw new WorkspaceError("Not Found", 404);
+      if (state.failDocumentMetadata) {
+        state.failDocumentMetadata = false;
+        throw new WorkspaceError("Document metadata temporarily unavailable.", 503);
+      }
       const item = state.documents.get(id);
       if (!item || item.deleted || item.expired) throw new WorkspaceError("This source is no longer available.", 404);
       return structuredClone(item);
@@ -164,7 +214,7 @@ async function withEditor(options: { accessTier?: "free" | "unknown"; search?: s
   let tree: ReactTestRenderer;
   const settle = async () => {
     const deadline = Date.now() + 2000;
-    while (tree.root.findAllByType("button").some(node => /^(Saving…|Sending…|Verifying…)$/.test(node.children.join("")))) {
+    while (tree.root.findAllByType("button").some(node => /^(Saving…|Saving version…|Sending…|Verifying…)$/.test(node.children.join("")))) {
       assert.ok(Date.now() < deadline, "editor action completed within two seconds");
       await act(async () => { await delay(1); });
     }
@@ -176,6 +226,7 @@ async function withEditor(options: { accessTier?: "free" | "unknown"; search?: s
   try {
     await mount();
     await run({ state, sessionStorage, get tree() { return tree; }, click, text, newDocument, settle,
+      async refreshSession() { await act(async () => { for (const callback of authListeners) callback("TOKEN_REFRESHED", { ...session }); }); },
       async switchOwner(id: string) {
         await act(async () => {
           session = { user: { id }, access_token: "test-owner-token" };
@@ -212,6 +263,89 @@ test("Writing App links the project-only conversation before navigating", async 
     assert.deepEqual(f.state.messages.get(id).sources, [saved.version_id]);
     assert.equal(f.state.messages.get(id).intent, "work");
     assert.ok(f.state.destinations[0].resources.some((item: any) => item.resource_type === "document" && item.resource_id === saved.id));
+  });
+});
+
+test("Writing saves edits as a new version in the same document and exposes both revisions", async () => {
+  await withEditor({ lifecycle: true, listedTextSource: true, search: "" }, async f => {
+    await f.click("rukh-document-card__open");
+    await f.text("Edited বাংলা document");
+    await f.click("rukh-save-version-button");
+    assert.equal(f.state.documents.size, 1); assert.equal(f.state.uploads, 0); assert.equal(f.state.versionWrites, 1);
+    const saved = [...f.state.documents.values()][0] as any;
+    assert.equal(saved.version, 2); assert.equal(saved.text, "Edited বাংলা document");
+    await f.click("rukh-editor-back-button");
+    await act(async () => f.tree.root.findAllByType("button").find((node: any) => node.props["aria-label"] === "Version history for source.txt")!.props.onClick());
+    assert.match(JSON.stringify(f.tree.toJSON()), /Version 2/);
+    assert.match(JSON.stringify(f.tree.toJSON()), /Version 1/);
+  });
+});
+
+test("Writing reload after a lost version response reuses the accepted revision", async () => {
+  await withEditor({ lifecycle: true, listedTextSource: true, loseVersion: true, search: "" }, async f => {
+    await f.click("rukh-document-card__open"); await f.text("My next revision"); await f.click("rukh-save-version-button");
+    assert.match(visibleAlertText(f.tree), /Version response lost/);
+    assert.equal(f.state.versionWrites, 1);
+    await f.remount();
+    await f.click("rukh-save-version-button");
+    assert.equal(f.state.versionWrites, 1);
+    assert.equal(f.state.documents.size, 1);
+    assert.equal(f.tree.root.findByProps({ className: "rukh-editor-save-status" }).children.join(""), "Saved to workspace");
+  });
+});
+
+test("Writing preserves local edits when another tab has advanced the version", async () => {
+  await withEditor({ lifecycle: true, listedTextSource: true, search: "" }, async f => {
+    await f.click("rukh-document-card__open"); await f.text("Local unsaved revision");
+    const current = [...f.state.documents.values()][0] as any;
+    current.version_id = randomUUID(); current.version++;
+    await f.click("rukh-save-version-button");
+    assert.equal(f.state.versionWrites, 0);
+    assert.match(visibleAlertText(f.tree), /document changed/);
+    assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "Local unsaved revision");
+  });
+});
+
+test("Writing can move an owned document to Trash and restore it to the active library", async () => {
+  await withEditor({ lifecycle: true, listedTextSource: true, search: "" }, async f => {
+    await act(async () => f.tree.root.findByProps({ "aria-label": "Move source.txt to Trash" }).props.onClick());
+    assert.equal(f.tree.root.findAllByProps({ "aria-label": "Move source.txt to Trash" }).length, 0);
+    await act(async () => f.tree.root.findAllByType("button").find((node: any) => node.children.includes("Trash"))!.props.onClick());
+    const restore = f.tree.root.findAllByType("button").find((node: any) => node.children.join("") === "Restore source.txt");
+    assert.ok(restore); await act(async () => restore.props.onClick());
+    await act(async () => f.tree.root.findAllByType("button").find((node: any) => node.children.includes("Documents"))!.props.onClick());
+    assert.equal(f.tree.root.findAllByProps({ "aria-label": "Move source.txt to Trash" }).length, 1);
+  });
+});
+
+test("account replacement aborts a pending new-version save and never restores the old draft", async () => {
+  await withEditor({ lifecycle: true, listedTextSource: true, pauseVersion: true, search: "" }, async f => {
+    await f.click("rukh-document-card__open"); await f.text("Private previous-owner revision");
+    await f.beginClick("rukh-save-version-button");
+    assert.equal(f.state.versionPaused, true);
+    await f.switchOwner("owner-b");
+    assert.equal(f.state.versionSignal.aborted, true);
+    await act(async () => f.state.releaseVersion());
+    assert.doesNotMatch(JSON.stringify(f.tree.toJSON()), /Private previous-owner revision/);
+    assert.equal(f.sessionStorage.getItem("rukh-editor-operation:owner-a:version"), null);
+  });
+});
+
+test("Writing keeps its loaded library through a same-owner token refresh", async () => {
+  await withEditor({ lifecycle: true, listedTextSource: true, search: "" }, async f => {
+    assert.equal(f.tree.root.findAllByProps({ "aria-label": "Move source.txt to Trash" }).length, 1);
+    await f.refreshSession();
+    assert.equal(f.tree.root.findAllByProps({ "aria-label": "Move source.txt to Trash" }).length, 1);
+  });
+});
+
+test("a late initial session snapshot cannot replace the account currently editing", async () => {
+  await withEditor({ delayInitialSession: true, search: "" }, async f => {
+    await f.switchOwner("owner-b"); await f.newDocument(); await f.text("Current owner's draft");
+    await act(async () => f.state.releaseInitialSession());
+    assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "Current owner's draft");
+    assert.match(f.sessionStorage.getItem("rukh-editor-draft:owner-b"), /Current owner's draft/);
+    assert.equal(f.sessionStorage.getItem("rukh-editor-draft:owner-a"), null);
   });
 });
 
@@ -290,6 +424,52 @@ test("Writing App reload after a lost upload response reuses its verified privat
     assert.equal(f.state.destinations.length, 1);
   });
 });
+
+test("Writing App checkpoints an accepted upload before failed verification and reload keeps its exact identity", async () => {
+  await withEditor({}, async f => {
+    await f.newDocument(); await f.text("Accepted draft awaiting verification");
+    f.state.failDocumentMetadata = true;
+    await f.click("rukh-save-workspace-button");
+    assert.match(visibleAlertText(f.tree), /metadata temporarily unavailable/i);
+    assert.equal(f.state.uploads, 1);
+    const original = [...f.state.documents.values()][0] as any;
+    const pending = JSON.parse(f.sessionStorage.getItem("rukh-editor-operation:owner-a:save"));
+    assert.equal(pending.uploaded?.id, original.id);
+    assert.equal(pending.uploaded?.version_id, original.version_id);
+    assert.equal(pending.saved, undefined, "an accepted upload is not yet a verified save");
+    const competitor = { ...original, id: randomUUID(), version_id: randomUUID() };
+    f.state.documents = new Map([[competitor.id, competitor], ...f.state.documents]);
+    await f.remount(); await f.click("rukh-save-workspace-button");
+    const verified = JSON.parse(f.sessionStorage.getItem("rukh-editor-operation:owner-a:save"));
+    assert.equal(verified.uploadKey, pending.uploadKey);
+    assert.equal(verified.saved.documentId, original.id);
+    assert.equal(verified.saved.versionId, original.version_id);
+    assert.equal(f.state.uploads, 1);
+    assert.equal(f.state.documents.size, 2);
+    assert.equal(f.state.creates, 0); assert.equal(f.state.appends, 0);
+    assert.deepEqual(f.state.project.resources.filter((item: any) => item.resource_type === "document").map((item: any) => item.resource_id), [original.id]);
+    assert.equal(visibleAlertText(f.tree), "");
+    assert.equal(f.tree.root.findByProps({ className: "rukh-save-workspace-button" }).children.join(""), "Saved");
+  });
+});
+
+for (const change of ["draft", "owner"] as const) {
+  test(`Writing App cannot checkpoint a failed accepted upload after its ${change} changes`, async () => {
+    await withEditor({ pauseUpload: true }, async f => {
+      await f.newDocument(); await f.text("Earlier private save");
+      f.state.failDocumentMetadata = true;
+      await f.beginClick("rukh-save-workspace-button"); await f.waitForUpload();
+      if (change === "owner") { await f.switchOwner("owner-b"); await f.newDocument(); }
+      await f.text("Current draft retained");
+      const before = f.sessionStorage.getItem("rukh-editor-operation:owner-a:save");
+      await act(async () => f.state.releaseUpload()); await f.settle();
+      assert.equal(f.state.uploads, 1);
+      assert.equal(f.sessionStorage.getItem("rukh-editor-operation:owner-a:save"), before, "stale failure cannot overwrite or recreate an operation checkpoint");
+      assert.equal(f.sessionStorage.getItem("rukh-editor-operation:owner-b:save"), null);
+      assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "Current draft retained");
+    });
+  });
+}
 
 test("Writing App opens an old artifact absent from its recent tasks and restores exact origin", async () => {
   await withEditor({ existing: true, search: `?artifact_id=${artifactId}` }, async f => {

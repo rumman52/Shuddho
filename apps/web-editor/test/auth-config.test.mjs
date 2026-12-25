@@ -1,0 +1,115 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { authConfigurationStatus, publicAuthConfig } from "../../../packages/auth/src/public-config.mjs";
+
+const appRoot = fileURLToPath(new URL("..", import.meta.url));
+const repositoryRoot = resolve(appRoot, "../..");
+const authCheck = join(appRoot, "scripts/check-auth-config.mjs");
+const manifestWriter = join(appRoot, "scripts/write-rollout-manifest.mjs");
+const publicUrl = "https://identity.example.test";
+const publicKey = "sb_publishable_build_fixture";
+
+function isolatedEnvironment(overrides = {}) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("VITE_") || ["VERCEL_ENV", "VERCEL_GIT_COMMIT_SHA", "GITHUB_SHA", "SHUDDHO_BUILD_REVISION"].includes(key)) delete env[key];
+  }
+  return { ...env, ...overrides };
+}
+
+function inBuildFixture(run) {
+  const directory = mkdtempSync(join(tmpdir(), "rukh-auth-build-"));
+  try { run(directory); }
+  finally { rmSync(directory, { recursive: true, force: true }); }
+}
+
+test("browser auth configuration rejects private credentials and accepts public project settings", () => {
+  assert.equal(publicAuthConfig("https://identity.example.test", "sb_publishable_fixture"), true);
+  assert.equal(publicAuthConfig("https://identity.example.test", "sb_secret_fixture"), false);
+  assert.equal(publicAuthConfig("https://identity.example.test", "sb_publishable_"), false);
+  assert.equal(publicAuthConfig("https://identity.example.test", "sb_publishable_fixture\n"), false);
+  assert.equal(publicAuthConfig("http://identity.example.test", "sb_publishable_fixture"), false);
+  assert.equal(publicAuthConfig("https://name:password@identity.example.test", "sb_publishable_fixture"), false);
+  assert.equal(publicAuthConfig("https://identity.example.test/auth/v1", "sb_publishable_fixture"), false);
+  const key = role => "header." + Buffer.from(JSON.stringify({ role })).toString("base64url") + ".signature";
+  assert.equal(publicAuthConfig("https://identity.example.test", key("anon")), true);
+  assert.equal(publicAuthConfig("https://identity.example.test", key("service_role")), false);
+});
+
+test("production account builds require public auth configuration without blocking offline development", () => {
+  assert.deepEqual(authConfigurationStatus({}), { configured: false, required: false, invalid: false });
+  assert.deepEqual(authConfigurationStatus({ VERCEL_ENV: "production" }), { configured: false, required: true, invalid: false });
+  assert.equal(authConfigurationStatus({ VERCEL_ENV: "preview", VITE_REQUIRE_AUTH_CONFIG: "true" }).required, true);
+  assert.equal(authConfigurationStatus({ VERCEL_ENV: "production", VITE_COWORKER_ENABLED: "false" }).required, false);
+});
+
+test("invalid or partial auth settings cannot be treated as deliberate anonymous configuration", () => {
+  for (const settings of [
+    { VITE_SUPABASE_URL: publicUrl },
+    { VITE_SUPABASE_PUBLISHABLE_KEY: publicKey },
+    { VITE_SUPABASE_URL: publicUrl, VITE_SUPABASE_PUBLISHABLE_KEY: "sb_secret_synthetic_fixture" },
+    { VITE_SUPABASE_URL: "http://identity.example.test", VITE_SUPABASE_PUBLISHABLE_KEY: publicKey },
+    { VITE_SUPABASE_URL: " ", VITE_SUPABASE_PUBLISHABLE_KEY: " " },
+  ]) {
+    const status = authConfigurationStatus({ ...settings, VERCEL_ENV: "preview", VITE_COWORKER_ENABLED: "false" });
+    assert.deepEqual(status, { configured: false, required: false, invalid: true });
+  }
+});
+
+test("all app build commands reject a private-shaped key before compilation without logging it", () => {
+  for (const workspace of ["@shuddho/web-editor", "@rukh/coworker", "@rukh/editor"]) {
+    const result = spawnSync("npm", ["run", "build", "--workspace", workspace], {
+      cwd: repositoryRoot, encoding: "utf8",
+      env: isolatedEnvironment({ VERCEL_ENV: "preview", VITE_REQUIRE_AUTH_CONFIG: "false", VITE_COWORKER_ENABLED: "false", VITE_SUPABASE_URL: publicUrl, VITE_SUPABASE_PUBLISHABLE_KEY: "sb_secret_never_print_this_fixture" }),
+    });
+    assert.equal(result.status, 1, `${workspace} must reject a private credential even with optional authentication`);
+    assert.match(result.stderr, /Invalid public authentication configuration/);
+    assert.doesNotMatch(result.stdout + result.stderr, /sb_secret_never_print_this_fixture/);
+  }
+});
+
+test("auth build validation permits only empty optional configuration and reads production env files", () => {
+  inBuildFixture(directory => {
+    const run = overrides => spawnSync(process.execPath, [authCheck], { cwd: directory, encoding: "utf8", env: isolatedEnvironment(overrides) });
+    assert.equal(run({}).status, 0);
+    assert.equal(run({ VERCEL_ENV: "production", VITE_COWORKER_ENABLED: "false" }).status, 0);
+    const required = run({ VERCEL_ENV: "production" });
+    assert.equal(required.status, 1);
+    assert.match(required.stderr, /Authentication configuration is required/);
+    assert.equal(run({ VITE_REQUIRE_AUTH_CONFIG: "true" }).status, 1);
+    writeFileSync(join(directory, ".env.production"), `VITE_SUPABASE_URL=${publicUrl}\n`);
+    assert.equal(run({}).status, 1, "a partial file-based configuration must fail even outside production");
+    writeFileSync(join(directory, ".env.production.local"), `VITE_SUPABASE_PUBLISHABLE_KEY=${publicKey}\n`);
+    assert.equal(run({ VERCEL_ENV: "production" }).status, 0);
+    const override = run({ VITE_SUPABASE_PUBLISHABLE_KEY: "sb_secret_synthetic_process_override" });
+    assert.equal(override.status, 1, "a process override must not hide behind a valid public env file");
+    assert.doesNotMatch(override.stderr, /sb_secret_synthetic_process_override/);
+  });
+});
+
+test("rollout manifest matches Vite file precedence and the runtime's exact flag comparisons", () => {
+  inBuildFixture(directory => {
+    writeFileSync(join(directory, ".env"), `VITE_COWORKER_ENABLED=true\nVITE_MICROSOFT_ACTIONS_ENABLED=false\nVITE_SUPABASE_URL=${publicUrl}\nVITE_SUPABASE_PUBLISHABLE_KEY=${publicKey}\n`);
+    writeFileSync(join(directory, ".env.production"), "VITE_COWORKER_ENABLED=false\nVITE_MICROSOFT_ACTIONS_ENABLED=true\n");
+    const readManifest = overrides => {
+      const result = spawnSync(process.execPath, [manifestWriter], { cwd: directory, encoding: "utf8", env: isolatedEnvironment({ SHUDDHO_BUILD_REVISION: "a".repeat(40), ...overrides }) });
+      assert.equal(result.status, 0);
+      const serialized = readFileSync(join(directory, "dist/shuddho-rollout-manifest.json"), "utf8");
+      assert.ok(!serialized.includes(publicUrl) && !serialized.includes(publicKey), "the public manifest records readiness, not configuration values");
+      const manifest = JSON.parse(serialized);
+      assert.equal(manifest.auth_configured, true);
+      assert.equal(manifest.source_revision, "a".repeat(40));
+      return [manifest.coworker_enabled, manifest.microsoft_actions_enabled];
+    };
+    assert.deepEqual(readManifest({}), [false, true]);
+    writeFileSync(join(directory, ".env.production.local"), "VITE_COWORKER_ENABLED=true\nVITE_MICROSOFT_ACTIONS_ENABLED=false\n");
+    assert.deepEqual(readManifest({}), [true, false]);
+    assert.deepEqual(readManifest({ VITE_COWORKER_ENABLED: "false", VITE_MICROSOFT_ACTIONS_ENABLED: "true" }), [false, true]);
+    assert.deepEqual(readManifest({ VITE_COWORKER_ENABLED: "FALSE", VITE_MICROSOFT_ACTIONS_ENABLED: "TRUE" }), [true, false]);
+  });
+});

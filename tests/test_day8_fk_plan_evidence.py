@@ -117,26 +117,27 @@ def fake_fk_database(monkeypatch):
 @pytest.mark.parametrize("version,revisions", [
     ("170011", ["0070"]),
     ("180001", ["0073_worker_runtime_identity"]),
+    ("180001", ["0074_chat_access_and_capacity"]),
     ("180001", ["0072_merge_0071_heads"]),
     ("170011", []),
-    ("170011", ["0071", "0074_chat_access_and_capacity"]),
-    ("160011", ["0074_chat_access_and_capacity"]),
-    ("190001", ["0074_chat_access_and_capacity"]),
-    ("unknown", ["0074_chat_access_and_capacity"]),
+    ("170011", ["0071", "0075_document_lifecycle"]),
+    ("160011", ["0075_document_lifecycle"]),
+    ("190001", ["0075_document_lifecycle"]),
+    ("unknown", ["0075_document_lifecycle"]),
 ])
 def test_collect_rejects_wrong_database_identity_before_fk_probes(fake_fk_database, version, revisions):
     probes = fake_fk_database(version, revisions)
-    with pytest.raises(ValueError, match="PostgreSQL 17 or 18|0074_chat_access_and_capacity"):
+    with pytest.raises(ValueError, match="PostgreSQL 17 or 18|0075_document_lifecycle"):
         collect("postgresql+psycopg://u:p@localhost/staging_test")
     assert probes == []
 
 
 @pytest.mark.parametrize("version", ["170011", "180001"])
 def test_collect_accepts_supported_database_identity(fake_fk_database, version):
-    probes = fake_fk_database(version, ["0074_chat_access_and_capacity"])
+    probes = fake_fk_database(version, ["0075_document_lifecycle"])
     report = collect("postgresql+psycopg://u:p@localhost/staging_test")
     assert report["postgres_version_num"] == version
-    assert report["schema_revisions"] == ["0074_chat_access_and_capacity"]
+    assert report["schema_revisions"] == ["0075_document_lifecycle"]
     assert len(probes) == report["finding_count"] == 32
     assert report["measured_count"] == 0
     assert report["index_changes_authorized"] is False

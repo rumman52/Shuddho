@@ -423,3 +423,95 @@ test("Fly local diff reports added and removed lines without claiming repository
   assert.deepEqual(buildLineDiff("same\nline", "same\nline"), []);
   assert.equal(buildLineDiff(Array(301).fill("x").join("\n"), "small"), null);
 });
+
+async function withGitHubSetup(
+  search: string,
+  run: (tree: ReactTestRenderer, state: {
+    ownProject: string;
+    otherProject: string;
+    releaseProjects: (items: Array<{ id: string; name: string }>) => void;
+    scopedReads: string[];
+    writes: string[];
+    focused: string[];
+  }) => Promise<void>,
+) {
+  const oldWindow = globalThis.window;
+  const storage = new Map<string, string>();
+  globalThis.window = {
+    location: { search, pathname: "/fly", hostname: "localhost", href: "http://localhost/fly" + search },
+    setInterval, clearInterval,
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => { storage.set(key, value); } },
+  } as unknown as Window & typeof globalThis;
+  const ownProject = "00000000-0000-4000-8000-000000000001";
+  const otherProject = "00000000-0000-4000-8000-000000000099";
+  let releaseProjects!: (items: Array<{ id: string; name: string }>) => void;
+  const projectList = new Promise<{ items: Array<{ id: string; name: string }> }>(resolve => { releaseProjects = items => resolve({ items }); });
+  const scopedReads: string[] = [];
+  const writes: string[] = [];
+  const focused: string[] = [];
+  const client = {
+    sandboxSessions: async () => ({ enabled: false, sessions: [] }),
+    conversations: async () => ({ items: [] }),
+    projects: async () => projectList,
+    githubStatus: async () => ({ enabled: true }),
+    githubInstallations: async () => ({ items: [] }),
+    githubRepository: async (projectId: string) => { scopedReads.push(projectId); return { repository: null }; },
+    githubStart: async () => { writes.push("githubStart"); },
+    flyCodeStatus: async () => ({ generation_enabled: false, repository_execution_enabled: false, automated_repair_enabled: false }),
+    flyWorkspace: async (projectId: string) => { scopedReads.push(projectId); return { project_id: projectId, revision: 0, sha256: "", files: [] }; },
+    flyPatchProposals: async () => [],
+  } as unknown as CoworkerClient;
+  let tree!: ReactTestRenderer;
+  try {
+    await act(async () => {
+      tree = create(<FlyWorkspace client={client} accountId="owner" />, { createNodeMock: node =>
+        node.props["aria-label"] === "GitHub repository" ? { focus() { focused.push("GitHub repository"); }, scrollIntoView() {} } : null });
+    });
+    await run(tree, { ownProject, otherProject, releaseProjects, scopedReads, writes, focused });
+  } finally {
+    if (tree) await act(async () => tree.unmount());
+    globalThis.window = oldWindow;
+  }
+}
+
+test("GitHub plugin handoff validates the owned project before selecting and focuses setup once", async () => {
+  await withGitHubSetup("?setup=github&project=00000000-0000-4000-8000-000000000001", async (tree, state) => {
+    assert.equal(tree.root.findByProps({ "aria-label": "Attach saved files to project" }).props.value, "");
+    assert.deepEqual(state.scopedReads, [], "the query must not trigger a scoped repository read before the project list resolves");
+    assert.deepEqual(state.focused, []);
+    await act(async () => state.releaseProjects([{ id: state.ownProject, name: "Owned project" }, { id: state.otherProject, name: "Another owned project" }]));
+    assert.equal(tree.root.findByProps({ "aria-label": "Attach saved files to project" }).props.value, state.ownProject);
+    assert.equal(tree.root.findByType(FlyRepositoryPanel).props.projectId, state.ownProject);
+    assert.equal(tree.root.findByProps({ "aria-label": "GitHub repository" }).props.id, "github-repository");
+    assert.ok(state.scopedReads.length > 0);
+    assert.ok(state.scopedReads.every(id => id === state.ownProject));
+    assert.deepEqual(state.focused, ["GitHub repository"]);
+    assert.deepEqual(state.writes, [], "visiting setup must not start GitHub authorization");
+    await act(async () => tree.root.findByProps({ "aria-label": "Attach saved files to project" }).props.onChange({ target: { value: state.otherProject } }));
+    assert.equal(tree.root.findByProps({ "aria-label": "Attach saved files to project" }).props.value, state.otherProject);
+    assert.deepEqual(state.focused, ["GitHub repository"], "later updates must not steal keyboard focus");
+  });
+});
+
+test("GitHub setup rejects a project absent from the signed-in account without scoped reads", async () => {
+  await withGitHubSetup("?setup=github&project=00000000-0000-4000-8000-000000000099", async (tree, state) => {
+    await act(async () => state.releaseProjects([{ id: state.ownProject, name: "Owned project" }]));
+    assert.equal(tree.root.findByProps({ "aria-label": "Attach saved files to project" }).props.value, "");
+    assert.deepEqual(state.scopedReads, []);
+    assert.deepEqual(state.writes, []);
+    assert.deepEqual(state.focused, ["GitHub repository"]);
+    assert.match(JSON.stringify(tree.toJSON()), /requested project is not available in this account/);
+    assert.ok(tree.root.findByType(FlyRepositoryPanel).findAllByType("a").some(link => link.props.href === "/coworker?view=projects"));
+  });
+});
+
+test("ordinary Fly navigation does not treat an unrelated project query as GitHub setup", async () => {
+  await withGitHubSetup("?project=00000000-0000-4000-8000-000000000001", async (tree, state) => {
+    await act(async () => state.releaseProjects([{ id: state.ownProject, name: "Owned project" }]));
+    assert.equal(tree.root.findByProps({ "aria-label": "Attach saved files to project" }).props.value, "");
+    assert.deepEqual(state.scopedReads, []);
+    assert.deepEqual(state.focused, []);
+    assert.deepEqual(state.writes, []);
+  });
+});

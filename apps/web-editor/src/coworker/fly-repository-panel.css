@@ -175,3 +175,7 @@
   .rukh-fly-github { margin: 10px 0; }
   .rukh-fly-github-actions { flex-wrap: wrap; justify-content: flex-start; }
 }
+.rukh-fly-github[tabindex="-1"]:focus {
+  outline: 2px solid var(--rukh-green, #365b40);
+  outline-offset: 4px;
+}

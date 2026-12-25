@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0 --port 5174",
-    "build": "tsc --noEmit && vite build",
+    "build": "node ../web-editor/scripts/check-auth-config.mjs && tsc --noEmit && vite build",
     "test": "node --test test/*.test.mjs",
     "preview": "vite preview --host 0.0.0.0"
   },

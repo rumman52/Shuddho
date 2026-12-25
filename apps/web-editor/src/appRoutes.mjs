@@ -4,6 +4,8 @@ function normalizePath(pathname) {
 
 export function getStandaloneAppRoute(pathname) {
   const path = normalizePath(pathname);
+  if (["/login", "/signin", "/signup", "/verify-email", "/forgot-password", "/reset-password", "/auth/callback"].includes(path)) return "coworker";
+  if (["/terms", "/privacy"].includes(path)) return "policy";
   // Provider redirects must return to the Coworker app so its callback
   // handler can validate state and finish the owner-scoped connection.
   if (["/oauth/google/callback", "/oauth/microsoft/callback", "/oauth/linkedin/callback"].includes(path)) return "coworker";

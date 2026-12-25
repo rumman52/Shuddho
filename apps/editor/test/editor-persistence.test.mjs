@@ -130,3 +130,171 @@ test("save passes the persisted upload key when retrying a response lost after t
   assert.deepEqual(keys, ["durable-upload-request"]);
   assert.equal(saved.versionId, "version-4");
 });
+
+test("a known historical byte match cannot replace a requested separate workspace save", async () => {
+  const digest = await sha256Hex("older draft", webcrypto);
+  const newer = await sha256Hex("newer draft", webcrypto);
+  const rows = [
+    { document_id: "doc-old", version_id: "old-v1", version: 1, name: "draft.txt", sha256: digest, available: true },
+    { document_id: "doc-old", version_id: "old-v2", version: 2, name: "draft.txt", sha256: newer, available: true },
+  ];
+  const calls = { uploads: 0, metadata: [] };
+  const client = {
+    runtimeManifest: async () => ({ editor_route_support: { document_metadata: true } }),
+    workspaceManifest: async () => ({ documents: rows }),
+    upload: async (_file, key) => {
+      assert.equal(key, "keep-separate-save-key"); calls.uploads++;
+      return { id: "doc-new", version_id: "new-v1", filename: "draft.txt" };
+    },
+    document: async id => {
+      calls.metadata.push(id);
+      return { id, version_id: id === "doc-new" ? "new-v1" : "old-v2", filename: "draft.txt", state: "uploaded",
+        byte_size: new TextEncoder().encode(id === "doc-new" ? "older draft" : "newer draft").byteLength,
+        sha256: id === "doc-new" ? digest : newer };
+    },
+  };
+  const result = await persistEditorCopy(client, "older draft", "draft.txt", { uploadKey: "keep-separate-save-key" }, webcrypto);
+  assert.equal(result.documentId, "doc-new");
+  assert.equal(result.versionId, "new-v1");
+  assert.equal(calls.uploads, 1);
+  assert.ok(calls.metadata.includes("doc-new"));
+});
+
+test("advertised metadata rechecks current bytes before reusing an incomplete manifest candidate", async () => {
+  const digest = await sha256Hex("older draft", webcrypto);
+  const newestDigest = await sha256Hex("newer draft", webcrypto);
+  let uploads = 0;
+  const ids = [];
+  const client = {
+    runtimeManifest: async () => ({ editor_route_support: { document_metadata: true } }),
+    workspaceManifest: async () => ({ truncated: { documents: true }, documents: [
+      { document_id: "doc-old", version_id: "old-v1", version: 1, name: "draft.txt", sha256: digest, available: true },
+    ] }),
+    document: async id => {
+      ids.push(id);
+      return { id, version_id: id === "doc-old" ? "old-v2" : "new-v1", filename: "draft.txt", state: "uploaded",
+        byte_size: 11, sha256: id === "doc-old" ? newestDigest : digest };
+    },
+    upload: async () => { uploads++; return { id: "doc-new", version_id: "new-v1", filename: "draft.txt" }; },
+  };
+  const result = await persistEditorCopy(client, "older draft", "draft.txt", {}, webcrypto);
+  assert.equal(result.documentId, "doc-new");
+  assert.deepEqual(ids, ["doc-old", "doc-new"]);
+  assert.equal(uploads, 1);
+});
+
+test("accepted uploads use advertised document metadata when the workspace manifest is truncated", async () => {
+  const text = "বাংলা versioned draft";
+  const digest = await sha256Hex(text, webcrypto);
+  let uploads = 0;
+  const client = {
+    runtimeManifest: async () => ({ editor_route_support: { document_metadata: true } }),
+    workspaceManifest: async () => ({ documents: [], truncated: { documents: true } }),
+    upload: async () => { uploads++; return { id: "doc-accepted", version_id: "accepted-v1", filename: "draft.txt" }; },
+    document: async id => ({ id, version_id: "accepted-v1", filename: "draft.txt", state: "uploaded",
+      sha256: digest, byte_size: new TextEncoder().encode(text).byteLength }),
+  };
+  const attempt = { uploadKey: "truncated-manifest-save" };
+  const result = await persistEditorCopy(client, text, "draft.txt", attempt, webcrypto);
+  assert.equal(result.documentId, "doc-accepted");
+  assert.equal(result.versionId, "accepted-v1");
+  assert.equal(attempt.uploaded.id, "doc-accepted");
+  assert.equal(uploads, 1);
+});
+
+test("metadata failure after upload retains the accepted identity and retry only verifies it", async () => {
+  const digest = await sha256Hex("retained draft", webcrypto);
+  let uploads = 0;
+  let fail = true;
+  let manifestReads = 0;
+  const ids = [];
+  const client = {
+    runtimeManifest: async () => ({ editor_route_support: { document_metadata: true } }),
+    workspaceManifest: async () => { manifestReads++; return { documents: [] }; },
+    upload: async (_file, key) => { assert.equal(key, "stable-accepted-key"); uploads++; return { id: "doc-accepted", version_id: "accepted-v1", filename: "draft.txt" }; },
+    document: async id => {
+      ids.push(id);
+      if (fail) throw Object.assign(new Error("Metadata temporarily unavailable"), { status: 503 });
+      return { id, version_id: "accepted-v1", filename: "draft.txt", state: "uploaded", sha256: digest, byte_size: 14 };
+    },
+  };
+  const attempt = { uploadKey: "stable-accepted-key" };
+  await assert.rejects(persistEditorCopy(client, "retained draft", "draft.txt", attempt, webcrypto), /metadata.*unavailable|could not be verified/i);
+  assert.equal(attempt.uploaded.id, "doc-accepted");
+  fail = false;
+  const saved = await persistEditorCopy(client, "retained draft", "draft.txt", attempt, webcrypto);
+  assert.equal(saved.versionId, "accepted-v1");
+  assert.equal(uploads, 1);
+  assert.equal(manifestReads, 1, "accepted-upload retry must not dedupe against another catalog entry");
+  assert.deepEqual(ids, ["doc-accepted", "doc-accepted"]);
+});
+
+test("accepted upload verification rejects changed version metadata without creating a replacement", async () => {
+  const digest = await sha256Hex("same bytes", webcrypto);
+  const attempt = { uploadKey: "accepted-before-change", uploaded: { id: "doc-accepted", version_id: "accepted-v1", filename: "draft.txt" } };
+  let uploads = 0;
+  const client = {
+    runtimeManifest: async () => ({ editor_route_support: { document_metadata: true } }),
+    workspaceManifest: async () => ({ documents: [] }),
+    upload: async () => { uploads++; throw new Error("must not upload again"); },
+    document: async id => ({ id, version_id: "changed-v2", filename: "draft.txt", state: "uploaded", sha256: digest, byte_size: 10 }),
+  };
+  await assert.rejects(persistEditorCopy(client, "same bytes", "draft.txt", attempt, webcrypto), /could not be verified|changed/i);
+  assert.equal(uploads, 0);
+  assert.equal(attempt.uploaded.version_id, "accepted-v1");
+});
+
+test("legacy save skips known historical matches without probing an unsupported metadata route", async () => {
+  const digest = await sha256Hex("legacy draft", webcrypto);
+  let uploaded = false;
+  let metadataReads = 0;
+  const client = {
+    runtimeManifest: async () => ({ editor_route_support: { document_metadata: false } }),
+    workspaceManifest: async () => ({ documents: [
+      { document_id: "doc-old", version_id: "old-v1", version: 1, name: "draft.txt", sha256: digest, available: true },
+      { document_id: "doc-old", version_id: "old-v2", version: 2, name: "draft.txt", sha256: "a".repeat(64), available: true },
+      ...(uploaded ? [{ document_id: "doc-new", version_id: "new-v1", version: 1, name: "draft.txt", sha256: digest, available: true }] : []),
+    ] }),
+    document: async () => { metadataReads++; throw new Error("unsupported metadata route"); },
+    upload: async () => { uploaded = true; return { id: "doc-new", version_id: "new-v1", filename: "draft.txt" }; },
+  };
+  const saved = await persistEditorCopy(client, "legacy draft", "draft.txt", {}, webcrypto);
+  assert.equal(saved.documentId, "doc-new");
+  assert.equal(uploaded, true);
+  assert.equal(metadataReads, 0);
+});
+
+test("legacy truncated manifests fail before upload and retain accepted attempts for verification", async () => {
+  let uploads = 0;
+  let metadataReads = 0;
+  const client = {
+    runtimeManifest: async () => ({}),
+    workspaceManifest: async () => ({ documents: [], truncated: { documents: true } }),
+    document: async () => { metadataReads++; throw new Error("unsupported metadata route"); },
+    upload: async () => { uploads++; return { id: "unexpected", filename: "draft.txt" }; },
+  };
+  await assert.rejects(persistEditorCopy(client, "legacy draft", "draft.txt", {}, webcrypto), /truncated|first.*page|complete.*document/i);
+  const attempt = { uploadKey: "already-accepted-key", uploaded: { id: "doc-accepted", version_id: "accepted-v1", filename: "draft.txt" } };
+  await assert.rejects(persistEditorCopy(client, "legacy draft", "draft.txt", attempt, webcrypto), /truncated|first.*page|complete.*document/i);
+  assert.equal(uploads, 0);
+  assert.equal(metadataReads, 0);
+  assert.equal(attempt.uploaded.id, "doc-accepted");
+});
+
+test("missing route discovery preserves legacy standalone saves while discovery outages remain visible", async () => {
+  const digest = await sha256Hex("legacy draft", webcrypto);
+  let discoveryStatus = 404;
+  let metadataReads = 0;
+  let uploads = 0;
+  const client = {
+    runtimeManifest: async () => { throw Object.assign(new Error("Discovery unavailable"), { status: discoveryStatus }); },
+    workspaceManifest: async () => ({ documents: [{ document_id: "legacy", version_id: "v1", name: "draft.txt", sha256: digest, available: true }] }),
+    document: async () => { metadataReads++; throw new Error("must not probe"); },
+    upload: async () => { uploads++; throw new Error("must not upload"); },
+  };
+  assert.equal((await persistEditorCopy(client, "legacy draft", "draft.txt", {}, webcrypto)).documentId, "legacy");
+  discoveryStatus = 503;
+  await assert.rejects(persistEditorCopy(client, "legacy draft", "draft.txt", {}, webcrypto), /Discovery unavailable/);
+  assert.equal(metadataReads, 0);
+  assert.equal(uploads, 0);
+});

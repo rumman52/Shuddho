@@ -184,16 +184,21 @@ jobs:
       - name: Verify frontend rollout manifest
         if: needs.pr-base-ancestry.outputs.scope != 'docs'
         run: |
-          node - <<'NODE'
-          const fs = require("fs");
+          node --input-type=module - <<'NODE'
+          import fs from "node:fs";
+          import { loadEnv } from "vite";
+          import { publicAuthConfig } from "./packages/auth/src/public-config.mjs";
+          const env = { ...loadEnv("production", "apps/web-editor", ""), ...process.env };
           const path = "apps/web-editor/dist/shuddho-rollout-manifest.json";
           const value = JSON.parse(fs.readFileSync(path, "utf8"));
           if (value.schema_version !== 1) throw new Error("Unexpected rollout manifest version");
           if (value.app !== "shuddho-web-editor") throw new Error("Unexpected rollout manifest app");
           if (value.source_revision !== process.env.GITHUB_SHA) throw new Error("Rollout manifest revision mismatch");
-          const expectedCoworker = String(process.env.VITE_COWORKER_ENABLED ?? "true").toLowerCase() !== "false";
+          const expectedCoworker = env.VITE_COWORKER_ENABLED !== "false";
           if (value.coworker_enabled !== expectedCoworker) throw new Error("Coworker rollout manifest must match the default-on frontend route unless explicitly rolled back");
           if (value.microsoft_actions_enabled !== false) throw new Error("Microsoft frontend rollout must default off in CI");
+          if (value.microsoft_actions_enabled !== (env.VITE_MICROSOFT_ACTIONS_ENABLED === "true")) throw new Error("Microsoft rollout manifest must match Vite configuration");
+          if (value.auth_configured !== publicAuthConfig(env.VITE_SUPABASE_URL, env.VITE_SUPABASE_PUBLISHABLE_KEY)) throw new Error("Auth rollout manifest must match public Vite configuration");
           NODE
 
   frontend:
@@ -713,9 +718,10 @@ jobs:
           if-no-files-found: warn
       - name: Qualify Writing origin and upload retry identities without skips
         run: |
-          uv run --extra coworker pytest tests/test_writing_roundtrip.py tests/test_writing_roundtrip_postgres.py -q -rs --junitxml=/tmp/writing-roundtrip.xml
+          uv run --extra coworker pytest tests/test_writing_roundtrip.py tests/test_writing_roundtrip_postgres.py tests/test_coworker_document_lifecycle.py -q -rs --junitxml=/tmp/writing-roundtrip.xml
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/writing-roundtrip.xml --required-module tests.test_writing_roundtrip
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/writing-roundtrip.xml --required-module tests.test_writing_roundtrip_postgres
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/writing-roundtrip.xml --required-module tests.test_coworker_document_lifecycle
       - name: Preserve Writing roundtrip evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -952,6 +958,8 @@ jobs:
         run: node --test apps/web-editor/test/coworker-navigation-browser.test.mjs
       - name: Qualify Writing round trips through the public application routes
         run: node --test apps/web-editor/test/writing-roundtrip-browser.test.mjs
+      - name: Qualify authentication forms and return navigation in Chromium
+        run: node --test apps/web-editor/test/authentication-browser.test.mjs
       - name: Qualify real Chromium browser-worker network boundary without skips
         run: node --test scripts/browser_worker_chromium.test.mjs
       - uses: actions/setup-python@v5

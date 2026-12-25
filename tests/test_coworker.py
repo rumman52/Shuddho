@@ -2843,6 +2843,7 @@ def test_runtime_manifest_is_authenticated_sanitized_and_uncached(
     assert supported["editor_route_support"] == {
         "conversation_task_briefs": True, "weekly_briefing_create": True,
         "document_metadata": True, "artifact_metadata": True,
+        "document_versions": False, "document_trash": False,
     }
     # Every advertised route group must still be registered on the mounted
     # API router, independent of configured authority.

@@ -19,6 +19,9 @@ export function readEditorDraft(storage, userId) {
       savedVersionId: typeof value.savedVersionId === "string" ? value.savedVersionId : null,
       savedSha256: typeof value.savedSha256 === "string" ? value.savedSha256 : null,
       savedDocumentName: typeof value.savedDocumentName === "string" ? value.savedDocumentName : "",
+      ...(value.versionTarget && typeof value.versionTarget.documentId === "string"
+        && typeof value.versionTarget.versionId === "string" && typeof value.versionTarget.filename === "string"
+        ? { versionTarget: { documentId: value.versionTarget.documentId, versionId: value.versionTarget.versionId, filename: value.versionTarget.filename } } : {}),
     };
   } catch {
     return null;
@@ -43,22 +46,74 @@ export async function sha256Hex(text, cryptoProvider = globalThis.crypto) {
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
+async function supportsDocumentMetadata(client) {
+  if (typeof client.runtimeManifest !== "function") return false;
+  let runtime;
+  try { runtime = await client.runtimeManifest(); }
+  catch (error) {
+    if (error?.status === 404) return false; // Older APIs can still save through their complete manifest.
+    throw error;
+  }
+  if (runtime?.editor_route_support?.document_metadata !== true) return false;
+  if (typeof client.document !== "function") throw new Error("Refresh Writing Assistant before saving: this client cannot verify document metadata.");
+  return true;
+}
+
+function documentRows(manifest, requireComplete = false, accepted = false) {
+  if (!Array.isArray(manifest?.documents)) throw new Error("The workspace document list could not be verified. Refresh it before saving.");
+  if (requireComplete && manifest.truncated?.documents === true) {
+    throw new Error((accepted ? "The upload was accepted, but " : "Saving could not start because ")
+      + "this server returns a truncated document list and does not advertise document metadata verification. "
+      + "Ask for an API update, then retry verification without creating another copy.");
+  }
+  return manifest.documents;
+}
+
+function knownHistorical(candidate, rows) {
+  return rows.some(item => item.document_id === candidate.document_id && item.version_id !== candidate.version_id
+    && (!Number.isSafeInteger(candidate.version) || !Number.isSafeInteger(item.version) || item.version > candidate.version));
+}
+
+function matchesCurrentCopy(current, id, filename, digest, byteSize) {
+  if (!current || current.id !== id) throw new Error("The document metadata did not match the requested document. Reload it before saving.");
+  return current.state === "uploaded" && Boolean(current.version_id) && current.filename === filename
+    && current.sha256 === digest && current.byte_size === byteSize
+    && (!current.expires_at || Date.parse(current.expires_at) > Date.now());
+}
+
 export async function persistEditorCopy(client, text, filename, attempt, cryptoProvider = globalThis.crypto) {
   if (!text.trim()) throw new Error("Add text to the editor before saving.");
   const digest = await sha256Hex(text, cryptoProvider);
-  const before = await client.workspaceManifest();
-  const existing = before.documents.find(item => item.name === filename && item.sha256 === digest && item.available && item.version_id);
-  if (existing) return { documentId: existing.document_id, versionId: existing.version_id, sha256: digest, name: existing.name };
+  const byteSize = new TextEncoder().encode(text).byteLength;
+  const metadataSupported = await supportsDocumentMetadata(client);
 
   if (!attempt.uploaded) {
+    const before = documentRows(await client.workspaceManifest(), !metadataSupported);
+    const candidates = before.filter(item => item.name === filename && item.sha256 === digest && item.available && item.version_id && !knownHistorical(item, before));
+    for (const candidate of candidates) {
+      if (!metadataSupported) return { documentId: candidate.document_id, versionId: candidate.version_id, sha256: digest, name: candidate.name };
+      const current = await client.document(candidate.document_id);
+      if (matchesCurrentCopy(current, candidate.document_id, filename, digest, byteSize)) {
+        return { documentId: current.id, versionId: current.version_id, sha256: digest, name: current.filename };
+      }
+    }
     attempt.uploaded = await client.upload(new File([text], filename, { type: "text/plain" }), attempt.uploadKey);
   }
   const uploaded = attempt.uploaded;
   if (!uploaded) throw new Error("The upload did not return a workspace document record.");
 
-  const after = await client.workspaceManifest();
-  const manifestRecord = after.documents.find(item => item.document_id === uploaded.id && item.available && item.sha256 === digest
-    && item.version_id && item.version_id === uploaded.version_id);
+  // An accepted upload keeps its exact identity through every retry. Never
+  // replace it with another catalog match or implicitly upload another copy.
+  if (metadataSupported) {
+    const current = await client.document(uploaded.id);
+    if (!matchesCurrentCopy(current, uploaded.id, filename, digest, byteSize) || !uploaded.version_id || current.version_id !== uploaded.version_id) {
+      throw new Error("The upload was accepted but its exact version could not be verified. The saved document may have changed. Review it before retrying verification.");
+    }
+    return { documentId: current.id, versionId: current.version_id, sha256: digest, name: current.filename };
+  }
+  const after = documentRows(await client.workspaceManifest(), true, true);
+  const manifestRecord = after.find(item => item.document_id === uploaded.id && item.available && item.sha256 === digest
+    && item.name === filename && item.version_id && item.version_id === uploaded.version_id && !knownHistorical(item, after));
   if (!manifestRecord) {
     throw new Error("The upload was accepted but its workspace persistence could not be verified. Retry verification before uploading another copy.");
   }
@@ -101,5 +156,5 @@ export function writeEditorOperation(storage, userId, kind, attempt) {
 }
 
 export function clearEditorOperations(storage, userId) {
-  for (const kind of ["save", "handoff"]) storage.removeItem(editorOperationStorageKey(userId, kind));
+  for (const kind of ["save", "handoff", "version"]) storage.removeItem(editorOperationStorageKey(userId, kind));
 }

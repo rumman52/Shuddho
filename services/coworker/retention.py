@@ -7,7 +7,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import OperationalError
 
 from .errors import CoworkerError
-from .models import Conversation, ConversationMessage, Project, ProjectResource, GitHubConnectAttempt, GitHubInstallation, GitHubRepositoryBinding
+from .models import Conversation, ConversationMessage, DocumentLifecycleReceipt, Project, ProjectResource, GitHubConnectAttempt, GitHubInstallation, GitHubRepositoryBinding
 from .models import (
     Account, AccountEntitlement, ProviderQuotaWindow, ActionProposal, ActionRecipient, AgentCodeProposal, AgentCodeReview, AgentCheckpoint, AgentDecision, AgentEvent, AgentOutbox, AgentRun, AgentStep, Artifact, AuditEvent, BrowserCommand, BrowserPushDelivery, BrowserPushSubscription, BrowserSession, SandboxExecution, SandboxSession,
     Automation, AutomationOccurrence, AutomationRevision, AutomationScheduleOutbox,
@@ -319,6 +319,7 @@ class RetentionService:
                 db.execute(delete(Outbox).where(Outbox.task_id.in_(owned_task_ids)))
             db.execute(delete(Task).where(Task.owner_id == owner))
 
+            db.execute(delete(DocumentLifecycleReceipt).where(DocumentLifecycleReceipt.owner_id == owner))
             db.execute(delete(DocumentVersion).where(DocumentVersion.owner_id == owner))
             db.execute(delete(Document).where(Document.owner_id == owner))
             db.execute(delete(MemoryFact).where(MemoryFact.owner_id == owner))

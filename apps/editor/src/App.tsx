@@ -11,10 +11,14 @@ import { CoworkerClient, isTextArtifact, type Artifact, type CoworkerTask, type 
 import { clearEditorDraft, clearEditorOperations, readEditorDraft, readEditorOperation, verifyEditorCopy, writeEditorDraft, writeEditorOperation, type EditorDraftRecord, type SavedEditorCopy } from "./persistence.mjs";
 import { editorCopyFilename, handoffEditorCopy, requireEditorMetadata, saveEditorCopy, type HandoffAttempt, type SaveAttempt } from "./handoff";
 import { resolveWorkspaceAccess, type WorkspaceAccess } from "../../web-editor/src/coworker/workspaceAccess";
+import DocumentLifecyclePanel, { type DocumentLifecycleSupport } from "./DocumentLifecyclePanel";
+import { authPageUrl, safeAuthReturnTo } from "../../web-editor/src/coworker/authNavigation";
 
 type ArtifactItem = { artifact: Artifact; task: CoworkerTask };
 type SavedEditorRecord = SavedEditorCopy & { text: string; verified: boolean };
 type PendingSavedDocument = { id: string; versionId?: string | null; sha256: string; text: string; name: string };
+type VersionTarget = { documentId: string; versionId: string; filename: string };
+type VersionSaveAttempt = { fingerprint: string; uploadKey: string };
 
 type LibraryView = "documents" | "history" | "trash";
 type WritingLibraryItem =
@@ -40,6 +44,8 @@ function isEditableSourceDocument(source: SourceDocument): boolean {
 
 
 export default function App() {
+  const writingSignInUrl = authPageUrl("signin", typeof window === "undefined" ? "/writing"
+    : safeAuthReturnTo("/writing" + window.location.search, window.location.origin, "/writing"));
   const coworkerEnabled = import.meta.env.VITE_COWORKER_ENABLED !== "false";
   const auth = useMemo(() => coworkerEnabled
     ? getRukhAuthClient(import.meta.env.VITE_SUPABASE_URL, import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY)
@@ -52,6 +58,10 @@ export default function App() {
   const [documentsError, setDocumentsError] = useState("");
   const [documentSearch, setDocumentSearch] = useState("");
   const [libraryView, setLibraryView] = useState<LibraryView>("documents");
+  const [historyDocumentId, setHistoryDocumentId] = useState("");
+  const [versionTarget, setVersionTarget] = useState<VersionTarget | null>(null);
+  const versionSaveAttempt = useRef<VersionSaveAttempt | null>(null);
+  const trashAttempt = useRef<{ fingerprint: string; key: string } | null>(null);
   const [editorOpen, setEditorOpen] = useState(!coworkerEnabled);
   const [recentConversations, setRecentConversations] = useState<ConversationRecord[]>([]);
   const [libraryLoading, setLibraryLoading] = useState(false);
@@ -134,6 +144,25 @@ export default function App() {
     },
   ) : null, [auth, session?.user.id]);
 
+  const [lifecycleProfile, setLifecycleProfile] = useState<{ client: CoworkerClient; support: DocumentLifecycleSupport | null; error: string } | null>(null);
+  const lifecycleSupport = lifecycleProfile?.client === client ? lifecycleProfile?.support ?? null : null;
+  const lifecycleError = lifecycleProfile?.client === client ? lifecycleProfile?.error ?? "" : "";
+  useEffect(() => {
+    setLifecycleProfile(null);
+    if (!client) return;
+    const controller = new AbortController();
+    client.runtimeManifest(controller.signal).then(manifest => {
+      if (!controller.signal.aborted) setLifecycleProfile({ client, support: {
+        versions: manifest.editor_route_support?.document_versions === true,
+        trash: manifest.editor_route_support?.document_trash === true,
+      }, error: "" });
+    }).catch(error => {
+      if (!controller.signal.aborted) setLifecycleProfile({ client, support: null,
+        error: error instanceof Error ? error.message : "Document services could not be checked." });
+    });
+    return () => controller.abort();
+  }, [client, reload]);
+
   const [accessProfile, setAccessProfile] = useState<{ client: CoworkerClient; access?: WorkspaceAccess } | null>(null);
   const [accessRevision, setAccessRevision] = useState(0);
   const workspaceAccess = resolveWorkspaceAccess(accessProfile?.access, Boolean(client && accessProfile?.client === client));
@@ -194,20 +223,23 @@ export default function App() {
   useEffect(() => {
     if (!auth) return;
     let alive = true;
+    let observedAuthEvent = false;
     auth.auth.getSession().then(({ data, error }) => {
-      if (!alive) return;
+      if (!alive || observedAuthEvent) return;
       activeUserId.current = data.session?.user.id ?? null;
       setSession(data.session);
       setAuthLoading(false);
       if (error) setLibraryError("Your sign-in session could not be restored. Open Coworker and sign in again.");
     }).catch(() => {
-      if (alive) {
+      if (alive && !observedAuthEvent) {
         setAuthLoading(false);
         setLibraryError("Your sign-in session could not be restored. Open Coworker and sign in again.");
       }
     });
     const { data } = auth.auth.onAuthStateChange((_event, next) => {
       if (!alive) return;
+      observedAuthEvent = true;
+      setAuthLoading(false);
       const nextOwner = next?.user.id ?? null;
       if (activeUserId.current !== nextOwner) {
         cancelPrivateFileRequest();
@@ -220,12 +252,16 @@ export default function App() {
         setEditorOpen(!coworkerEnabled);
         setRestoredUserId(null);
         setBusy("");
+        setVersionTarget(null);
+        setHistoryDocumentId("");
+        versionSaveAttempt.current = null;
+        trashAttempt.current = null;
+        setTasks([]);
+        setSourceDocuments([]);
+        setDocumentsError("");
+        setLibraryError("");
       }
       setSession(next);
-      setTasks([]);
-      setSourceDocuments([]);
-      setDocumentsError("");
-      setLibraryError("");
     });
     return () => { alive = false; data.subscription.unsubscribe(); };
   }, [auth, cancelPrivateFileRequest]);
@@ -246,6 +282,7 @@ export default function App() {
       artifactQueryHandled.current = false;
     }
     previousUserId.current = userId;
+    setVersionTarget(null);
     if (!userId || typeof window === "undefined") {
       setRestoredUserId(null);
       currentEditorText.current = "";
@@ -269,6 +306,7 @@ export default function App() {
     try {
       const restored = readEditorDraft(window.sessionStorage, userId);
       if (restored) {
+        setVersionTarget(restored.versionTarget ?? null);
         currentEditorText.current = restored.text;
         setEditorText(restored.text);
         setInitialText(restored.text);
@@ -333,10 +371,11 @@ export default function App() {
       savedVersionId: savedVersionId || null,
       savedSha256: savedSha256 || null,
       savedDocumentName,
+      versionTarget,
     };
     try { writeEditorDraft(window.sessionStorage, session.user.id, record); }
     catch { setSaveError("This browser could not preserve the editor draft in this tab."); }
-  }, [session?.user.id, draftRestored, editorText, openedArtifact, openedArtifactId, originConversationId, originProjectId, originArtifactId, savedDocumentId, savedVersionId, savedSha256, savedDocumentName]);
+  }, [session?.user.id, draftRestored, editorText, openedArtifact, openedArtifactId, originConversationId, originProjectId, originArtifactId, savedDocumentId, savedVersionId, savedSha256, savedDocumentName, versionTarget]);
 
   useEffect(() => {
     if (!client) { setTasks([]); setLibraryLoading(false); return; }
@@ -568,6 +607,7 @@ export default function App() {
         setEditorText(content);
         setOpenedArtifact(artifact.filename);
         setOpenedArtifactId(artifact.id);
+        setVersionTarget(null);
         setOriginArtifactId(artifact.id);
         setOriginConversationId(detail.origin.conversation_id);
         setOriginProjectId(detail.origin.project_id);
@@ -597,6 +637,8 @@ export default function App() {
   function createNewDocument() {
     if (editorText.trim() && saveStatus !== "Saved to workspace" && !window.confirm("Start a new document? Your current unsaved editor draft will be replaced in this tab.")) return;
     lastSavedRecord.current = null;
+    setVersionTarget(null);
+    versionSaveAttempt.current = null;
     draftGeneration.current++;
     currentEditorText.current = "";
     pendingSavedDocumentRef.current = null;
@@ -667,6 +709,8 @@ export default function App() {
       setEditorText(content);
       setOpenedArtifact(source.filename);
       setOpenedArtifactId(source.id);
+      setVersionTarget(source.version_id ? { documentId: source.id, versionId: source.version_id, filename: source.filename } : null);
+      versionSaveAttempt.current = null;
       setOriginArtifactId(null);
       saveAttempt.current = null;
       handoffAttempt.current = null;
@@ -674,7 +718,7 @@ export default function App() {
       setLibraryView("documents");
       setEditorContextOpen(false);
       setMobileLibraryOpen(false);
-      setNotice("Opened " + source.filename + ". Save your changes as a new copy; the uploaded original remains unchanged.");
+      setNotice("Opened " + source.filename + ". Save a separate workspace copy, or choose Save new version to keep your edits in this document's history.");
       return true;
     } catch (error) {
       if (currentPrivateFileRequest(request)) setDocumentsError(error instanceof Error ? error.message : "The uploaded file could not be opened.");
@@ -719,18 +763,24 @@ export default function App() {
   }
 
   async function removeSourceDocument(source: SourceDocument) {
-    if (!client || busy || !window.confirm("Remove " + source.filename + " from your active workspace?")) return;
+    if (!client || busy || !lifecycleSupport?.trash || !window.confirm("Move " + source.filename + " to Trash? You can restore it while its content is retained. Its expiry will stay the same.")) return;
+    const request = beginPrivateFileRequest();
+    if (!request) return;
     setBusy(source.id);
     setDocumentsError("");
     try {
-      const result = await client.deleteDocument(source.id);
+      const fingerprint = JSON.stringify({ id: source.id, version: source.version_id, revision: source.revision });
+      if (trashAttempt.current?.fingerprint !== fingerprint) trashAttempt.current = { fingerprint, key: crypto.randomUUID() };
+      await client.trashDocument(source, trashAttempt.current.key, request.signal);
+      if (!currentPrivateFileRequest(request)) return;
+      trashAttempt.current = null;
       setSourceDocuments(previous => previous.filter(item => item.id !== source.id));
-      setNotice(result.message || source.filename + " was removed from Documents.");
+      setNotice(source.filename + " was moved to Trash.");
       setReload(value => value + 1);
     } catch (error) {
-      setDocumentsError(error instanceof Error ? error.message : "The document could not be removed.");
+      if (currentPrivateFileRequest(request)) setDocumentsError(error instanceof Error ? error.message : "The document could not be moved to Trash.");
     } finally {
-      setBusy("");
+      finishPrivateFileRequest(request);
     }
   }
 
@@ -745,18 +795,21 @@ export default function App() {
     }
     if (!canStartWork) { setDocumentsError("Workspace uploads require verified paid access. Local Writing remains available."); return; }
     if (busy) return;
+    const request = beginPrivateFileRequest();
+    if (!request) return;
     setBusy("upload");
     setDocumentsError("");
     setNotice("");
     try {
-      const uploaded = await client.upload(file);
+      const uploaded = await client.upload(file, undefined, request.signal);
+      if (!currentPrivateFileRequest(request)) return;
       setSourceDocuments(previous => [uploaded, ...previous.filter(item => item.id !== uploaded.id)]);
       setReload(value => value + 1);
       setNotice("Uploaded " + uploaded.filename + ". It is now available in Documents.");
     } catch (error) {
-      setDocumentsError(error instanceof Error ? error.message : "The document could not be uploaded.");
+      if (currentPrivateFileRequest(request)) setDocumentsError(error instanceof Error ? error.message : "The document could not be uploaded.");
     } finally {
-      setBusy("");
+      finishPrivateFileRequest(request);
     }
   }
 
@@ -814,6 +867,7 @@ export default function App() {
       setSavedVersionId(saved.versionId);
       setSavedSha256(saved.sha256);
       setSavedDocumentName(saved.name);
+      setVersionTarget({ documentId: saved.documentId, versionId: saved.versionId, filename: saved.name });
       setSaveStatus("Saved to workspace");
       setSaveError("");
       setNotice(`Saved ${saved.name} as a new workspace copy. The original artifact was not overwritten.`);
@@ -826,6 +880,53 @@ export default function App() {
     } finally {
       if (activeUserId.current === userId) setBusy("");
     }
+  }
+
+  async function saveNewVersion() {
+    if (!client || !session || !versionTarget || !lifecycleSupport?.versions || !canStartWork || busy || !editorText.trim()) return;
+    const request = beginPrivateFileRequest();
+    if (!request) return;
+    const userId = session.user.id;
+    const generation = draftGeneration.current;
+    const target = versionTarget;
+    const text = editorText;
+    const assertCurrent = () => {
+      if (!currentPrivateFileRequest(request) || activeUserId.current !== userId || draftGeneration.current !== generation) {
+        throw new Error("The editor changed during this save. Your current text is still here; review version history before retrying.");
+      }
+    };
+    const fingerprint = JSON.stringify({ userId, target, text });
+    setBusy("version"); setSaveStatus("Saving new version…"); setSaveError("");
+    try {
+      if (versionSaveAttempt.current?.fingerprint !== fingerprint) {
+        versionSaveAttempt.current = readEditorOperation<VersionSaveAttempt>(window.sessionStorage, userId, "version", fingerprint)
+          ?? { fingerprint, uploadKey: crypto.randomUUID() };
+      }
+      const attempt = versionSaveAttempt.current;
+      writeEditorOperation(window.sessionStorage, userId, "version", attempt);
+      const source = await client.uploadDocumentVersion(target.documentId,
+        new File([text], target.filename, { type: "text/plain" }), target.versionId, attempt.uploadKey, request.signal);
+      assertCurrent();
+      if (!source.version_id || !source.sha256) throw new Error("The saved version could not be verified. Retry this save to check its result.");
+      const saved = await verifyEditorCopy(client, {
+        documentId: source.id, versionId: source.version_id, sha256: source.sha256, name: source.filename,
+      }, text);
+      assertCurrent();
+      lastSavedRecord.current = { ...saved, text, verified: true };
+      pendingSavedDocumentRef.current = null;
+      setPendingSavedDocument(null);
+      setVersionTarget({ documentId: saved.documentId, versionId: saved.versionId, filename: saved.name });
+      setSavedDocumentId(saved.documentId); setSavedVersionId(saved.versionId);
+      setSavedSha256(saved.sha256); setSavedDocumentName(saved.name);
+      setSaveStatus("Saved to workspace");
+      setNotice(`Saved ${saved.name} as version ${source.version ?? ""}. Earlier versions are available in Version history within their retention window.`);
+      setReload(value => value + 1);
+    } catch (error) {
+      if (currentPrivateFileRequest(request) && activeUserId.current === userId) {
+        setSaveStatus(draftGeneration.current === generation ? "Save failed" : "Unsaved changes");
+        setSaveError(error instanceof Error ? error.message : "The new version could not be saved.");
+      }
+    } finally { finishPrivateFileRequest(request); }
   }
 
   async function sendToCoworker() {
@@ -915,7 +1016,7 @@ export default function App() {
             ) : (
               <>
                 <button type="button" className="rukh-editor-back-button" onClick={backToDocuments}>← Documents</button>
-                {openedArtifact && <span className="rukh-opened-file" title={openedArtifact}>Editing a copy of {openedArtifact}</span>}
+                {openedArtifact && <span className="rukh-opened-file" title={openedArtifact}>Editing {openedArtifact}</span>}
                 {coworkerEnabled && <>
                   {saveStatus && <span className="rukh-editor-save-status" role="status">{saveStatus}</span>}
                   {saveError && <span className="rukh-editor-save-error" role="alert">{saveError}</span>}
@@ -925,6 +1026,11 @@ export default function App() {
                     aria-label="Save editor copy to workspace">
                     {busy === "save" ? "Saving…" : saveStatus === "Verifying saved copy…" ? "Verifying…" : savedDocumentId && saveStatus === "Saved to workspace" ? "Saved" : "Save to workspace"}
                   </button>
+                  {versionTarget && lifecycleSupport?.versions && <button type="button" className="rukh-save-version-button"
+                    onClick={() => void saveNewVersion()} aria-label="Save a new version of this document"
+                    disabled={!canStartWork || !editorText.trim() || Boolean(busy) || saveStatus === "Verifying saved copy…" || (Boolean(savedDocumentId) && saveStatus === "Saved to workspace")}>
+                    {busy === "version" ? "Saving version…" : "Save new version"}
+                  </button>}
                   <button type="button" className="rukh-handoff-button" onClick={() => void sendToCoworker()} disabled={!canStartWork || Boolean(busy) || saveStatus === "Verifying saved copy…"}>
                     {busy === "handoff" ? "Sending…" : "Send to AI Coworker ↗"}
                   </button>
@@ -990,7 +1096,7 @@ export default function App() {
                 </div>
               </div>
               {!auth && <div className="rukh-library-empty"><p>Connect your Rukh AI account to browse saved Coworker files.</p><a href={coworkerUrl}>Open AI Coworker</a></div>}
-              {auth && !session && !authLoading && <div className="rukh-library-empty"><p>Sign in to AI Coworker to see recent files and send drafts.</p><a href={coworkerUrl}>Sign in to AI Coworker</a></div>}
+              {auth && !session && !authLoading && <div className="rukh-library-empty"><p>Sign in to AI Coworker to see recent files and send drafts.</p><a href={writingSignInUrl}>Sign in to AI Coworker</a></div>}
               {authLoading && <p className="rukh-library-muted">Restoring your workspace session…</p>}
               {libraryError && <p className="rukh-library-error" role="alert">{libraryError}</p>}
               {notice && <p className="rukh-library-notice" role="status">{notice}</p>}
@@ -1028,6 +1134,7 @@ export default function App() {
                   disabled={!canStartWork || !client || authLoading || Boolean(busy)} title={!canStartWork ? "Workspace uploads require paid access" : "Upload a document"}><span aria-hidden="true">↑</span>{busy === "upload" ? "Uploading…" : "Upload file"}</button>
               </div>}
             </header>
+            {libraryView !== "documents" && notice && <p className="rukh-documents-message" role="status">{notice}</p>}
             {libraryView === "documents" ? (
               <>
                 <div className="rukh-documents-toolbar">
@@ -1078,8 +1185,13 @@ export default function App() {
                                   if (isSource) void downloadSourceDocument(item.source);
                                   else void downloadArtifactFile(item.artifactItem);
                                 }}>↓</button>
-                              {isSource && <button type="button" className="rukh-document-card__icon-action" aria-label={"Remove " + item.filename} title="Remove from workspace"
-                                disabled={Boolean(busy)} onClick={() => void removeSourceDocument(item.source)}>⌫</button>}
+                              {isSource && <>
+                                <button type="button" className="rukh-document-card__icon-action" aria-label={"Version history for " + item.filename} title="Version history"
+                                  disabled={Boolean(busy)} onClick={() => { setHistoryDocumentId(item.source.id); setLibraryView("history"); setNotice(""); }}>◷</button>
+                                <button type="button" className="rukh-document-card__icon-action" aria-label={"Move " + item.filename + " to Trash"}
+                                  title={lifecycleSupport?.trash ? "Move to Trash" : "Trash is not enabled for this workspace"}
+                                  disabled={Boolean(busy) || !lifecycleSupport?.trash} onClick={() => void removeSourceDocument(item.source)}>⌫</button>
+                              </>}
                             </div>
                           </div>
                         </article>
@@ -1099,20 +1211,13 @@ export default function App() {
                   </div>
                 )}
               </>
-            ) : libraryView === "history" ? (
-              <div className="rukh-document-empty-state">
-                <span className="rukh-document-empty-state__icon" aria-hidden="true">◷</span>
-                <h2>Version history is not available yet</h2>
-                <p>The current workspace API stores saved copies as separate documents and does not expose earlier versions for browsing.</p>
-                <button type="button" className="rukh-document-button rukh-document-button--secondary" onClick={() => setLibraryView("documents")}>Back to Documents</button>
-              </div>
             ) : (
-              <div className="rukh-document-empty-state">
-                <span className="rukh-document-empty-state__icon" aria-hidden="true">▱</span>
-                <h2>Trash and restore are not available yet</h2>
-                <p>Removing a document hides it from the active library. The current workspace API does not expose a recoverable Trash view.</p>
-                <button type="button" className="rukh-document-button rukh-document-button--secondary" onClick={() => setLibraryView("documents")}>Back to Documents</button>
-              </div>
+              <DocumentLifecyclePanel key={`${session?.user.id ?? "local"}:${libraryView}`} mode={libraryView}
+                client={client} support={lifecycleSupport} supportError={lifecycleError} documents={sourceDocuments}
+                selectedDocumentId={historyDocumentId} onSelectDocument={setHistoryDocumentId} canStartWork={canStartWork}
+                revision={reload} onRetry={() => setReload(value => value + 1)}
+                signInUrl={writingSignInUrl}
+                onChanged={message => { setNotice(message); setReload(value => value + 1); }} />
             )}
           </section>
           {mobileLibraryOpen && <button className="rukh-editor-mobile-backdrop" type="button" aria-hidden="true" tabIndex={-1} onClick={() => setMobileLibraryOpen(false)} />}

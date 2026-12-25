@@ -822,7 +822,10 @@ class FlyCodeService(FlyRepositoryTestsMixin):
                             object_key=plan["object_key"],
                             state="uploaded",
                             expires_at=retain_until,
+                            created_at=now,
+                            published_at=now,
                         ))
+                        document.lifecycle_revision += 1
                         updated_files[path] = {
                             "path": path,
                             "document_id": plan["document_id"],
