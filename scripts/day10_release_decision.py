@@ -301,6 +301,55 @@ def holdout_ok(value: object, release: str, revision: str, digest: str) -> bool:
     return all(counts[cell] == 10 and accepted[cell] >= 9 for cell in CELLS) and sum(accepted.values()) >= 36
 
 
+def paused_schedule_sources_ok(value: dict) -> bool:
+    """Require original API history plus independent timer/transport trace claims."""
+    sources = value.get("source_artifact_sha256")
+    if (value.get("source_receipts_recomputed") is not True or not isinstance(sources, dict)
+            or set(sources) != {"day7", "day8", "pause"}):
+        return False
+    digests = [*sources.values(), value.get("temporal_trace_sha256"), value.get("transport_trace_sha256")]
+    return (all(isinstance(item, str) and DIGEST.fullmatch(item) for item in digests)
+            and len(set(digests)) == len(digests))
+
+
+def recompute_paused_schedule(args: argparse.Namespace, value: object, first_run: object, *,
+                              release: str, revision: str, digest: str) -> dict | None:
+    """Reuse the original Day 7/8 gate without exporting private record IDs."""
+    paths = (args.pause_day7, args.pause_day8, args.pause_original)
+    if value is None and not any(path is not None for path in paths):
+        return None
+    if not isinstance(value, dict) or not all(path is not None for path in paths):
+        raise ValueError("Paused schedule requires the three original Day 7/8 and pause receipts")
+    from scripts.staging_day7_two_day_gate import GateFailure, verify_two_day
+
+    try:
+        first, first_digest = read_json_with_sha(paths[0])
+        second, second_digest = read_json_with_sha(paths[1])
+        pause, pause_digest = read_json_with_sha(paths[2])
+        result = verify_two_day(first, second, pause)
+        hashes = {"day7": first_digest, "day8": second_digest, "pause": pause_digest}
+        identity = first_run.get("candidate_identity") if isinstance(first_run, dict) else None
+        source_identity = result["release"]
+        if (not isinstance(identity, dict)
+                or not bound(source_identity, release, revision, digest)
+                or any(not nonempty_text(identity.get(key)) or source_identity.get(field) != identity[key]
+                       for field, key in (("schema_revision", "alembic_revision"),
+                                          ("model_provider", "provider_id"), ("model_id", "model_id")))
+                or value.get("source_artifact_sha256") != hashes
+                or value.get("schedule_id") != result["temporal_schedule_id"]
+                or result.get("post_pause_zero_admissions_verified") is not True
+                or timestamp(value.get("paused_at")) != timestamp(pause["paused_at"])
+                or timestamp(value.get("next_due_at")) != timestamp(result["paused_opportunity_due_at"])
+                or timestamp(value.get("observed_after_due_at")) != timestamp(result["post_pause_observed_at"])):
+            raise ValueError("Pause source does not match the frozen candidate and summary")
+        verified = {**value, "source_receipts_recomputed": True}
+        if not operated_proof_ok("paused_schedule", verified, release, revision, digest):
+            raise ValueError("Pause proof does not meet the final gate")
+        return verified
+    except (GateFailure, OSError, ValueError, TypeError, KeyError, OverflowError):
+        raise ValueError("Paused schedule original evidence or independent trace binding is invalid") from None
+
+
 def owner_isolation_receipts_ok(value: dict, release: str, revision: str, digest: str) -> bool:
     """Require individual positive and negative synthetic-owner observations.
 
@@ -411,6 +460,7 @@ def operated_proof_ok(kind: str, value: object, release: str, revision: str, dig
     if kind == "paused_schedule":
         return (
             nonempty_text(value.get("schedule_id"))
+            and paused_schedule_sources_ok(value)
             and type(value.get("executions_while_paused")) is int
             and value["executions_while_paused"] == 0
             and type(value.get("admitted_executions_while_paused")) is int
@@ -421,7 +471,7 @@ def operated_proof_ok(kind: str, value: object, release: str, revision: str, dig
                 "next_due_at",
                 "observed_after_due_at",
                 "verified_at",
-                strict_after=frozenset({1}),
+                strict_after=frozenset({0, 1}),
             )
         )
     if kind == "owner_isolation":
@@ -1784,6 +1834,8 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("sli_report", "sli_input", "sli_definition", "sli_source_receipt", "sli_candidate_manifest",
                  "sli_ingress_source", "sli_admitted_source", "sli_admitted_policy"):
         parser.add_argument("--" + name.replace("_", "-"), type=Path)
+    for name in ("pause_day7", "pause_day8", "pause_original"):
+        parser.add_argument("--" + name.replace("_", "-"), type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     capacity_digest = None
@@ -1805,6 +1857,10 @@ def main(argv: list[str] | None = None) -> int:
                 day9_digest = digest
             elif name == "final_runtime_readbacks":
                 final_readbacks_digest = digest
+        artifacts["paused_schedule"] = recompute_paused_schedule(
+            args, artifacts["paused_schedule"], artifacts["day9_first_run"],
+            release=rollout.get("release_id"), revision=args.source_revision, digest=rollout_digest,
+        )
         artifacts["pilot_capacity"], capacity_digest = recompute_pilot_capacity(args, rollout, rollout_digest)
         artifacts["sli_evidence"], sli_digest = recompute_sli_evidence(args, rollout, rollout_digest)
         result = decide(rollout, rollout_digest, revision=args.source_revision, artifacts=artifacts)

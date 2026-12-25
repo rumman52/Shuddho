@@ -385,6 +385,9 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
         observed_after_due_at=RESTORED,
         executions_while_paused=0,
         admitted_executions_while_paused=0,
+        source_artifact_sha256={"day7": "1" * 64, "day8": "2" * 64, "pause": "3" * 64},
+        temporal_trace_sha256="4" * 64, transport_trace_sha256="5" * 64,
+        source_receipts_recomputed=True,
     )
     artifacts["owner_isolation"].update(
         owner_a_ref="synthetic-A",
@@ -972,6 +975,12 @@ def test_day10_cancellation_requires_real_inference_and_terminal_receipt(monkeyp
         next_due_at="2026-11-16T00:00:00Z",
         observed_after_due_at="2026-11-15T23:59:00Z"), id="observation-before-next-due"),
     pytest.param(lambda a: a["paused_schedule"].update(admitted_executions_while_paused=1), id="admitted-while-paused"),
+    pytest.param(lambda a: a["paused_schedule"].pop("source_artifact_sha256"), id="no-original-receipts"),
+    pytest.param(lambda a: a["paused_schedule"].update(source_receipts_recomputed=False), id="not-recomputed"),
+    pytest.param(lambda a: a["paused_schedule"].pop("temporal_trace_sha256"), id="no-independent-timer-proof"),
+    pytest.param(lambda a: a["paused_schedule"].update(transport_trace_sha256="4" * 64), id="same-timer-transport-proof"),
+    pytest.param(lambda a: a["paused_schedule"].update(paused_at=a["paused_schedule"]["next_due_at"]),
+                 id="pause-not-before-due"),
 ])
 def test_day10_paused_schedule_requires_observed_due_time_and_zero_admissions(monkeypatch, mutation):
     rollout, artifacts = evidence()
@@ -979,6 +988,65 @@ def test_day10_paused_schedule_requires_observed_due_time_and_zero_admissions(mo
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "SOURCE_ONLY"
     assert "operated_paused_schedule" in result["blockers"]
+
+
+@pytest.mark.parametrize("variant", ["valid", "missing-originals", "changed-bytes", "wrong-identity",
+                                     "wrong-schedule", "nonzero-notifications", "early-observation"])
+def test_day10_reconciles_existing_paused_daily_opportunity_receipts(tmp_path, monkeypatch, capsys, variant):
+    from test_staging_day7_two_day_gate import valid_pair
+    first, second, pause = valid_pair()
+    paths = {}
+    def write(key, data):
+        paths[key] = tmp_path / (key + ".json")
+        paths[key].write_text(json.dumps(data) + "\n")
+        return hashlib.sha256(paths[key].read_bytes()).hexdigest()
+
+    rollout_digest = write("rollout", {"release_id": RELEASE})
+    candidate_identity = {"alembic_revision": day10.EXPECTED_SCHEMA_REVISION,
+                          "provider_id": "deepseek", "model_id": "model-r"}
+    write("day9-first-run", {"candidate_identity": candidate_identity})
+    for receipt in (first, second, pause):
+        receipt["release"].update(release_id=RELEASE, source_revision=REV,
+                                  rollout_manifest_sha256=rollout_digest, model_id="model-r")
+        if variant == "wrong-identity":
+            receipt["release"]["source_revision"] = "b" * 40
+    pause["post_pause_observation"]["release"] = deepcopy(pause["release"])
+    if variant == "nonzero-notifications":
+        pause["post_pause_observation"]["new_notification_count"] = 1
+    elif variant == "early-observation":
+        pause["post_pause_observation"]["observed_at"] = "2026-11-14T02:01:00Z"
+    hashes = {"day7": write("pause-day7", first), "day8": write("pause-day8", second),
+              "pause": write("pause-original", pause)}
+    observed = pause["post_pause_observation"]
+    summary = dict(proof(), rollout_manifest_sha256=rollout_digest, schedule_id=pause["temporal_schedule_id"],
+                   paused_at=pause["paused_at"], next_due_at=observed["due_at"],
+                   observed_after_due_at=observed["observed_at"], executions_while_paused=0,
+                   admitted_executions_while_paused=0, source_artifact_sha256=hashes,
+                   temporal_trace_sha256="7" * 64, transport_trace_sha256="8" * 64)
+    if variant == "wrong-schedule":
+        summary["schedule_id"] = "different-schedule"
+    write("paused-schedule", summary)
+    if variant == "changed-bytes":
+        paths["pause-original"].write_text(json.dumps(pause, indent=2))
+
+    def captured(rollout, rollout_hash, *, revision, artifacts):
+        assert variant == "valid"
+        assert artifacts["paused_schedule"]["source_receipts_recomputed"] is True
+        assert artifacts["paused_schedule"]["source_artifact_sha256"] == hashes
+        assert "post_pause_observation" not in artifacts["paused_schedule"]
+        return {"decision": "SOURCE_ONLY", "scorecard": {}}
+
+    monkeypatch.setattr(day10, "decide", captured)
+    args = ["--rollout", str(paths["rollout"]), "--source-revision", REV,
+            "--day9-first-run", str(paths["day9-first-run"]),
+            "--paused-schedule", str(paths["paused-schedule"])]
+    if variant != "missing-originals":
+        for key in ("pause-day7", "pause-day8", "pause-original"):
+            args.extend(["--" + key, str(paths[key])])
+    assert day10.main(args) == 1
+    result = json.loads(capsys.readouterr().out)
+    if variant != "valid":
+        assert "pause" in result["blockers"][0].lower()
 
 
 @pytest.mark.parametrize("mutation", [
