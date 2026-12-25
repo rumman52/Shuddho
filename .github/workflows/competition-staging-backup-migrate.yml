@@ -179,7 +179,7 @@ jobs:
           set -euo pipefail
           umask 077
           uv run --no-sync --extra coworker python -m scripts.competition_staging_migration --backup-root "$BACKUP_ROOT"
-          echo "Staging runtime role verified 0073_worker_runtime_identity. No service deployed." >> "$GITHUB_STEP_SUMMARY"
+          echo "Staging runtime role verified 0074_chat_access_and_capacity. No service deployed." >> "$GITHUB_STEP_SUMMARY"
       - name: Remove runner-local backup material
         if: ${{ always() && steps.backup-location.outcome == 'success' }}
         shell: bash

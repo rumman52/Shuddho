@@ -116,26 +116,27 @@ def fake_fk_database(monkeypatch):
 
 @pytest.mark.parametrize("version,revisions", [
     ("170011", ["0070"]),
+    ("180001", ["0073_worker_runtime_identity"]),
     ("180001", ["0072_merge_0071_heads"]),
     ("170011", []),
-    ("170011", ["0071", "0073_worker_runtime_identity"]),
-    ("160011", ["0073_worker_runtime_identity"]),
-    ("190001", ["0073_worker_runtime_identity"]),
-    ("unknown", ["0073_worker_runtime_identity"]),
+    ("170011", ["0071", "0074_chat_access_and_capacity"]),
+    ("160011", ["0074_chat_access_and_capacity"]),
+    ("190001", ["0074_chat_access_and_capacity"]),
+    ("unknown", ["0074_chat_access_and_capacity"]),
 ])
 def test_collect_rejects_wrong_database_identity_before_fk_probes(fake_fk_database, version, revisions):
     probes = fake_fk_database(version, revisions)
-    with pytest.raises(ValueError, match="PostgreSQL 17 or 18|0073_worker_runtime_identity"):
+    with pytest.raises(ValueError, match="PostgreSQL 17 or 18|0074_chat_access_and_capacity"):
         collect("postgresql+psycopg://u:p@localhost/staging_test")
     assert probes == []
 
 
 @pytest.mark.parametrize("version", ["170011", "180001"])
 def test_collect_accepts_supported_database_identity(fake_fk_database, version):
-    probes = fake_fk_database(version, ["0073_worker_runtime_identity"])
+    probes = fake_fk_database(version, ["0074_chat_access_and_capacity"])
     report = collect("postgresql+psycopg://u:p@localhost/staging_test")
     assert report["postgres_version_num"] == version
-    assert report["schema_revisions"] == ["0073_worker_runtime_identity"]
+    assert report["schema_revisions"] == ["0074_chat_access_and_capacity"]
     assert len(probes) == report["finding_count"] == 32
     assert report["measured_count"] == 0
     assert report["index_changes_authorized"] is False

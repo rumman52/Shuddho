@@ -465,6 +465,7 @@ export type FlyRepositoryTest = Omit<SandboxExecution, "kind" | "state" | "resul
 export type FlyTestOptions = { profile: FlyTestProfile; case_manifest_path?: string };
 export type FlyTestAdmission = { session_id: string; session: SandboxSession; execution: FlyRepositoryTest; idempotent: boolean };
 export type Workspace = {
+  access?: import("./workspaceAccess").WorkspaceAccess;
   account_id: string; workspace_name: string; preferences: { language?: string; writing_goal?: string; tone_goal?: string; personal_dictionary?: string[] };
   usage: { tasks_today: number }; limits: { daily_tasks: number; upload_bytes: number };
 };
@@ -554,7 +555,7 @@ export type ConversationRecord = {
   id: string; title: string; message_sequence: number; created_at: string; updated_at: string;
 };
 export type GroundedReplySource = { source_id: string; label: string; resource_type: "document_version" | "artifact" };
-export type AssistantReply = { state: "generating" | "completed" | "failed" | "interrupted"; text: string; error?: string | null; context_truncated?: boolean; started_at?: string; completed_at?: string; sources?: GroundedReplySource[] };
+export type AssistantReply = { state: "generating" | "completed" | "failed" | "interrupted"; text: string; error?: string | null; context_truncated?: boolean; started_at?: string; completed_at?: string; sources?: GroundedReplySource[]; reply_mode?: import("./workspaceAccess").ReplyMode };
 export type TaskBrief = {
   objective: string; constraints: string[]; deliverables: string[];
   source_ids: string[]; output_language: string;
@@ -572,6 +573,7 @@ export type TaskBriefPreview = {
   memory_pins?: MemoryPin[];
 };
 export type ConversationMessageRecord = {
+  intent?: import("./workspaceAccess").SubmissionIntent | null;
   assistant_reply?: AssistantReply | null;
   id: string; conversation_id: string; sequence: number; text: string;
   selected_sources: Array<Record<string, unknown>>;
@@ -586,10 +588,16 @@ export type ConversationActivityRecord = {
 
 export class CoworkerClient {
   private readonly base: string;
+  private readonly accessDeniedListeners = new Set<() => void>();
   constructor(base: string, private readonly getToken: () => Promise<string | null>) {
     // Build configuration only. Never use the writing editor's localStorage
     // API override for authenticated workspace traffic.
     this.base = trustedBase(base);
+  }
+
+  onAccessDenied(listener: () => void): () => void {
+    this.accessDeniedListeners.add(listener);
+    return () => { this.accessDeniedListeners.delete(listener); };
   }
 
   private async headers(extra?: HeadersInit) {
@@ -607,6 +615,9 @@ export class CoworkerClient {
     }, timeout);
     if (!response.ok) {
       const body = await response.json().catch(() => null);
+      if (["paid_access_required", "entitlement_unavailable"].includes(body?.error?.code)) {
+        for (const listener of this.accessDeniedListeners) listener();
+      }
       throw new WorkspaceError(typeof body?.error?.message === "string" ? body.error.message : "Your workspace could not be reached. Please try again.", response.status,
         typeof body?.error?.code === "string" ? body.error.code : undefined);
     }
@@ -630,6 +641,7 @@ export class CoworkerClient {
   async replyToConversationMessageStream(
     id: string, messageId: string, sequence: number,
     onUpdate: (reply: AssistantReply) => void, signal?: AbortSignal, projectId?: string,
+    replyMode?: import("./workspaceAccess").ReplyMode,
   ): Promise<AssistantReply> {
     const response = await this.response(
       `/api/v1/conversations/${identifier(id)}/messages/${identifier(messageId)}/reply/stream`,
@@ -637,7 +649,7 @@ export class CoworkerClient {
         method: "POST",
         headers: { "Content-Type": "application/json", "Accept": "text/event-stream" },
         signal,
-        body: JSON.stringify({ expected_sequence: sequence, ...(projectId ? { project_id: identifier(projectId) } : {}) }),
+        body: JSON.stringify({ expected_sequence: sequence, ...(projectId ? { project_id: identifier(projectId) } : {}), ...(replyMode ? { reply_mode: replyMode } : {}) }),
       },
       75000,
     );
@@ -669,7 +681,8 @@ export class CoworkerClient {
         const reply = value as AssistantReply;
         if (!["generating", "completed", "failed", "interrupted"].includes(reply.state) ||
             typeof reply.text !== "string" ||
-            (reply.error !== undefined && reply.error !== null && typeof reply.error !== "string")) {
+            (reply.error !== undefined && reply.error !== null && typeof reply.error !== "string") ||
+            (reply.reply_mode !== undefined && reply.reply_mode !== "free" && reply.reply_mode !== "premium")) {
           throw new WorkspaceError("The AI reply stream contained an invalid reply.");
         }
         if (reply.sources !== undefined && (
@@ -734,10 +747,10 @@ export class CoworkerClient {
     }
   }
 
-  async replyToConversationMessage(id: string, messageId: string, sequence: number, signal?: AbortSignal, projectId?: string) {
+  async replyToConversationMessage(id: string, messageId: string, sequence: number, signal?: AbortSignal, projectId?: string, replyMode?: import("./workspaceAccess").ReplyMode) {
     return (await this.response(`/api/v1/conversations/${identifier(id)}/messages/${identifier(messageId)}/reply`, {
       method: "POST", headers: { "Content-Type": "application/json" }, signal,
-      body: JSON.stringify({ expected_sequence: sequence, ...(projectId ? { project_id: identifier(projectId) } : {}) }),
+      body: JSON.stringify({ expected_sequence: sequence, ...(projectId ? { project_id: identifier(projectId) } : {}), ...(replyMode ? { reply_mode: replyMode } : {}) }),
     }, 75000)).json() as Promise<AssistantReply>;
   }
   workspaceManifest(signal?: AbortSignal) {
@@ -906,10 +919,10 @@ export class CoworkerClient {
     }
     return { items, next_cursor: cursor };
   }
-  appendConversationMessage(id: string, text: string, key: string, selectedResourceIds: string[] = []) {
+  appendConversationMessage(id: string, text: string, key: string, selectedResourceIds: string[] = [], intent?: import("./workspaceAccess").SubmissionIntent) {
     return this.json<ConversationMessageRecord>(`/api/v1/conversations/${identifier(id)}/messages`, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, client_request_key: key, selected_resource_ids: selectedResourceIds }),
+      body: JSON.stringify({ text, client_request_key: key, selected_resource_ids: selectedResourceIds, ...(intent ? { intent } : {}) }),
     });
   }
   proposeConversationTaskBrief(id: string, messageId: string, sequence: number, projectId?: string | null, signal?: AbortSignal, referenceMessageId?: string) {

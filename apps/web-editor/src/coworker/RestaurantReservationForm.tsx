@@ -1,3 +1,4 @@
+import { useWorkspaceAccess } from "./workspaceAccess";
 import { useEffect, useState, type FormEvent } from "react";
 import { CoworkerClient, type RestaurantReservationSurface } from "./client";
 
@@ -11,6 +12,7 @@ export default function RestaurantReservationForm({
   client: CoworkerClient;
   onCreated: (surface: RestaurantReservationSurface) => void;
 }) {
+  const { canStartWork } = useWorkspaceAccess();
   const [available, setAvailable] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -57,6 +59,7 @@ export default function RestaurantReservationForm({
 
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if (!canStartWork) return;
     if (!available || busy || !termsAccepted || !contactSharing) return;
     setBusy(true);
     setError("");
@@ -145,7 +148,7 @@ export default function RestaurantReservationForm({
       I authorize Shuddho to send the guest name, email and phone entered above to OpenTable for this reservation and its confirmation.
     </label>
 
-    <button className="cw-primary" type="submit" disabled={busy || !termsAccepted || !contactSharing}>
+    <button className="cw-primary" type="submit" disabled={!canStartWork || busy || !termsAccepted || !contactSharing}>
       {busy ? "Checking exact availability…" : "Check availability & create review"}
     </button>
     <p className="cw-fineprint">

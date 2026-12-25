@@ -145,6 +145,6 @@ def test_worker_runtime_identity_migration_is_the_single_alembic_head():
     from services.coworker.migrate import migration_config
 
     script = ScriptDirectory.from_config(migration_config("sqlite:///:memory:"))
-    assert script.get_heads() == ["0073_worker_runtime_identity"]
+    assert script.get_heads() == ["0074_chat_access_and_capacity"]
     migration = script.get_revision("0073_worker_runtime_identity")
     assert migration.down_revision == "0072_merge_0071_heads"

@@ -9,7 +9,7 @@ import tempfile
 
 import pytest
 
-from scripts.staging_release_freeze import RUNTIME_CAPABILITY_KEYS
+from scripts.staging_release_freeze import EXPECTED_SCHEMA_REVISION, RUNTIME_CAPABILITY_KEYS
 from scripts.day10_release_decision import holdout_ok, recovery_ok
 from scripts.ruke_pilot_eval import (
     OPERATED, RUBRIC, EvidenceError, blind_packet_matches_receipt, compare, comparison_evidence_recorded, external_heldout,
@@ -139,7 +139,7 @@ def _candidate_identity_base():
         "worker_source_revision": "a" * 40,
         "api_build_digest": "sha256:" + "1" * 64,
         "worker_build_digest": "sha256:" + "2" * 64,
-        "alembic_revision": "0073_worker_runtime_identity",
+        "alembic_revision": EXPECTED_SCHEMA_REVISION,
         "provider_id": "deepseek",
         "model_id": "synthetic",
         "task_queue": "synthetic-rukh-staging",

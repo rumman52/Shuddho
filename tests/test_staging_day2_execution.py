@@ -77,7 +77,7 @@ def runtime():
         "source_revision": SHA,
         "environment": "staging",
         "build_digest": "b" * 64,
-        "schema_revision": "0073_worker_runtime_identity",
+        "schema_revision": freeze.EXPECTED_SCHEMA_REVISION,
         "model_provider": "deepseek", "model_id": "deepseek-flash",
         "task_queue": "shuddho-documents-v1",
         "capabilities": {

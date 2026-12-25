@@ -19,6 +19,7 @@ from .action_schemas import ActionPrepare
 from .action_security import TokenVault
 from .connector_registry import CONNECTOR_ACTION_AUDIENCE, CONNECTOR_READ_AUDIENCE
 from .errors import CoworkerError
+from .access_policy import require_work_access
 from .models import Account, ActionProposal, AgentCheckpoint, Artifact, AuditEvent, Connection, ConnectorReadGrant, ConnectorSubscription, ExecutionGrant, ExternalAction, NegotiationCase, NegotiationOffer, NegotiationProposal, OAuthAttempt, Transaction, TransactionExecutionLink, TransactionTermsSnapshot, utcnow
 from .repository import aware, iso, not_found
 from .reviewed_skill_registry import WORKER_HEARTBEAT_TTL_SECONDS
@@ -571,6 +572,7 @@ class ActionRepository:
         state_hash = hashlib.sha256(state.encode()).hexdigest()
         with self.sessions.begin() as db:
             self._account(db, owner)
+            require_work_access(db, self.settings, owner, operation="connection.create")
             today = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
             if db.scalar(select(func.count()).select_from(OAuthAttempt).where(OAuthAttempt.owner_id == owner, OAuthAttempt.created_at >= today)) >= 20:
                 raise CoworkerError("connection_limit", "Too many connection attempts today. Please try tomorrow.", 429)
@@ -587,6 +589,7 @@ class ActionRepository:
         state_hash = hashlib.sha256(state.encode()).hexdigest()
         with self.sessions.begin() as db:
             self._account(db, owner)
+            require_work_access(db, self.settings, owner, operation="connection.exchange")
             row = db.scalar(select(OAuthAttempt).where(OAuthAttempt.state_hash == state_hash, OAuthAttempt.owner_id == owner).with_for_update())
             if not row or row.consumed or aware(row.expires_at) <= utcnow():
                 raise CoworkerError("oauth_expired", "This connection request expired or was already used. Start again.", 409)
@@ -598,6 +601,7 @@ class ActionRepository:
         self.enabled()
         with self.sessions.begin() as db:
             self._account(db, owner)
+            require_work_access(db, self.settings, owner, operation="connection.finish")
             # Disconnect/new connect invalidates in-flight exchanges too.
             row = db.get(OAuthAttempt, attempt["state_hash"])
             if not row or aware(row.expires_at) <= utcnow():
@@ -679,6 +683,7 @@ class ActionRepository:
                         409,
                     )
                 return connection_dto(existing)
+            require_work_access(db, self.settings, owner, operation="connection.service_create")
             connection_id = str(uuid4())
             row = Connection(
                 id=connection_id,
@@ -905,6 +910,7 @@ class ActionRepository:
                 if not hmac.compare_digest(old.fingerprint, fingerprint):
                     raise CoworkerError("idempotency_conflict", "These details changed. Prepare a fresh preview.", 409)
                 return action_dto(old)
+            require_work_access(db, self.settings, owner, operation="action.prepare")
             self.enabled()
             connection = self._connection(db, owner, str(request.connection_id))
             if (
@@ -1241,6 +1247,7 @@ class ActionRepository:
             )
             if row.approved_at:  # Replayed approval never dispatches a new action.
                 return action_dto(row)
+            require_work_access(db, self.settings, owner, operation="action.approve")
             self.enabled()
             self._require_optional_feature(spec, connection.provider)
             if row.state != "awaiting_approval" or aware(row.expires_at) <= utcnow() or not connection.active:
@@ -1312,6 +1319,28 @@ class ActionRepository:
             self._audit(db, owner, action_id, "action.reconciliation_requested")
             return action_dto(row)
 
+    def _authorize_new_execution(self, db, row) -> bool:
+        try:
+            require_work_access(db, self.settings, row.owner_id, operation="action.execute")
+        except CoworkerError as error:
+            if error.code != "paid_access_required":
+                raise
+            row.state, row.finished_at, row.error_code = "cancelled", utcnow(), error.code
+            self._audit(db, row.owner_id, row.id, "action.cancelled_access")
+            return False
+        return True
+
+    def preflight_execution_access(self, action_id) -> bool:
+        if not getattr(self.settings, "access_policy_enabled", False):
+            return True
+        with self.sessions.begin() as db:
+            row = db.scalar(select(ExternalAction).where(ExternalAction.id == action_id).with_for_update())
+            if row is None:
+                raise not_found()
+            if row.state != "queued":
+                return False
+            return self._authorize_new_execution(db, row)
+
     def claim_execution(self, action_id):
         """Commit BEFORE any provider mutation; no path resets this claim."""
         self.enabled()
@@ -1322,6 +1351,8 @@ class ActionRepository:
             connection = self._connection(db, snapshot.owner_id, snapshot.connection_id)
             row = self._action(db, snapshot.owner_id, action_id)
             if row.state != "queued":
+                return None
+            if not self._authorize_new_execution(db, row):
                 return None
             if not connection.active:
                 row.state, row.finished_at = "cancelled", utcnow()
@@ -1456,6 +1487,7 @@ class ActionRepository:
                     task_queue=self.settings.task_queue,
                     now=now,
                     heartbeat_ttl_seconds=WORKER_HEARTBEAT_TTL_SECONDS,
+                settings=self.settings,
                 )
                 if worker_id is not None
                 else None
@@ -1490,13 +1522,24 @@ class ActionRepository:
                 or_(ExternalAction.agent_run_id.is_(None), ExternalAction.agent_ready.is_(True)),
                 or_(ExternalAction.lease_until.is_(None), ExternalAction.lease_until < now),
             ).order_by(ExternalAction.created_at).limit(limit).with_for_update(skip_locked=True)).all()
+            claimed = []
             for row in rows:
                 row.lease_until = now + timedelta(seconds=30)
+                try:
+                    if not self._authorize_new_execution(db, row):
+                        continue
+                except CoworkerError as error:
+                    if error.code == "entitlement_unavailable":
+                        # No dispatch has occurred. Retain the queue until its
+                        # ordinary lease/approval expiry, without a retry storm.
+                        continue
+                    raise
                 add_worker_claim(
                     db, worker=worker, claim_type="action_dispatch",
                     resource_id=row.id, now=now,
                 )
-            return [row.id for row in rows]
+                claimed.append(row.id)
+            return claimed
 
     def delivered(self, action_id):
         with self.sessions.begin() as db:

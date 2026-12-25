@@ -1,9 +1,11 @@
+import { useWorkspaceAccess } from "./workspaceAccess";
 import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import type { BrowserCommand, BrowserFormField, BrowserSession, CoworkerClient } from "./client";
 
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : "Browser workspace action failed.";
 
 export default function BrowserWorkspace({ client }: { client: CoworkerClient }) {
+  const { canStartWork } = useWorkspaceAccess();
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [sessions, setSessions] = useState<BrowserSession[]>([]);
   const [selectedId, setSelectedId] = useState("");
@@ -84,6 +86,7 @@ export default function BrowserWorkspace({ client }: { client: CoworkerClient })
 
   async function createSession(event: FormEvent) {
     event.preventDefault();
+    if (!canStartWork) return;
     if (busy) return;
     setBusy("create"); setError(""); setNotice("");
     if (!createKey.current) createKey.current = crypto.randomUUID();
@@ -100,6 +103,7 @@ export default function BrowserWorkspace({ client }: { client: CoworkerClient })
   }
 
   async function act(label: string, operation: () => Promise<unknown>, message: string) {
+    if (!canStartWork && label !== "cancel" && label !== "takeover") return;
     if (busy) return;
     setBusy(label); setError(""); setNotice("");
     try {
@@ -113,12 +117,14 @@ export default function BrowserWorkspace({ client }: { client: CoworkerClient })
 
   async function navigate(event: FormEvent) {
     event.preventDefault();
+    if (!canStartWork) return;
     if (!selected) return;
     await act("navigate", () => client.navigateBrowser(selected.id, targetUrl), "Navigation command prepared for the isolated browser worker.");
   }
 
   async function prepareForm(event: FormEvent) {
     event.preventDefault();
+    if (!canStartWork) return;
     if (!selected) return;
     const clean = fields.filter(item => item.field.trim());
     if (!clean.length) { setError("Add at least one form field."); return; }
@@ -128,7 +134,7 @@ export default function BrowserWorkspace({ client }: { client: CoworkerClient })
   async function startTakeover() {
     if (!selected) return;
     await act("takeover", () => client.requestBrowserTakeover(selected.id, takeoverReason), "Browser execution paused for supervised user takeover.");
-    await act("takeover-frame", () => client.requestBrowserTakeoverFrame(selected.id), "A read-only visual takeover frame is being prepared.");
+    if (canStartWork) await act("takeover-frame", () => client.requestBrowserTakeoverFrame(selected.id), "A read-only visual takeover frame is being prepared.");
   }
 
   async function refreshTakeoverFrame() {
@@ -137,6 +143,7 @@ export default function BrowserWorkspace({ client }: { client: CoworkerClient })
   }
 
   async function interactTakeoverClick(event: MouseEvent<HTMLButtonElement>) {
+    if (!canStartWork) return;
     if (!selected || busy || !selected.execution.takeover_frame_available || selected.execution.takeover_frame_version < 1) return;
     const rect = event.currentTarget.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
@@ -155,6 +162,7 @@ export default function BrowserWorkspace({ client }: { client: CoworkerClient })
   }
 
   async function interactTakeoverKey(key: "Tab" | "Escape" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight") {
+    if (!canStartWork) return;
     if (!selected || busy || !selected.execution.takeover_frame_available || selected.execution.takeover_frame_version < 1) return;
     await act(
       "takeover-interaction",
@@ -169,6 +177,7 @@ export default function BrowserWorkspace({ client }: { client: CoworkerClient })
 
   async function submitTakeoverInput(event: FormEvent) {
     event.preventDefault();
+    if (!canStartWork) return;
     if (!selected || !takeoverField.trim() || !takeoverValue) return;
     if (busy) return;
     setBusy("takeover-input"); setError(""); setNotice("");
@@ -206,7 +215,7 @@ export default function BrowserWorkspace({ client }: { client: CoworkerClient })
             <option value="research">Research / navigation</option><option value="form_prepare">Form preparation</option>
           </select></label>
           <label>Start URL<input type="url" required value={startUrl} onChange={event => { setStartUrl(event.target.value); createKey.current = ""; }} /></label>
-          <button className="cw-primary" type="submit" disabled={Boolean(busy)}>{busy === "create" ? "Preparing…" : "Start supervised session"}<span aria-hidden="true">↗</span></button>
+          <button className="cw-primary" type="submit" disabled={!canStartWork || Boolean(busy)}>{busy === "create" ? "Preparing…" : "Start supervised session"}<span aria-hidden="true">↗</span></button>
           <p className="cw-fineprint">Only clean HTTPS targets are accepted. Internal addresses, direct IPs, arbitrary scripts, downloads, popups and new windows remain blocked.</p>
         </form>
 
@@ -224,18 +233,18 @@ export default function BrowserWorkspace({ client }: { client: CoworkerClient })
                 <button
                   type="button"
                   className="cw-browser-frame-surface"
-                  disabled={Boolean(busy)}
+                  disabled={!canStartWork || Boolean(busy)}
                   onClick={event => void interactTakeoverClick(event)}
                   aria-label="Human-only supervised browser frame. Click a visible control at this exact location."
                 ><img src={takeoverFrameUrl} alt="Current supervised browser page for human-only takeover" /></button> :
                 <div className="cw-browser-frame-empty">Visual takeover frame is being prepared.</div>}
               {selected.takeover_reason !== "webauthn" && <div className="cw-browser-frame-keyboard" aria-label="Human-only takeover navigation keys">
                 {(["Tab", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"] as const).map(key =>
-                  <button key={key} type="button" className="cw-text-button" disabled={Boolean(busy) || !takeoverFrameUrl} onClick={() => void interactTakeoverKey(key)}>{key}</button>
+                  <button key={key} type="button" className="cw-text-button" disabled={!canStartWork || Boolean(busy) || !takeoverFrameUrl} onClick={() => void interactTakeoverKey(key)}>{key}</button>
                 )}
               </div>}
               <div className="cw-browser-frame-actions">
-                <button type="button" className="cw-secondary" disabled={Boolean(busy)} onClick={() => void refreshTakeoverFrame()}>{busy === "takeover-frame" ? "Refreshing…" : "Refresh visual frame"}</button>
+                <button type="button" className="cw-secondary" disabled={!canStartWork || Boolean(busy)} onClick={() => void refreshTakeoverFrame()}>{busy === "takeover-frame" ? "Refreshing…" : "Refresh visual frame"}</button>
                 <span>{selected.takeover_reason === "webauthn" ? "Read-only WebAuthn boundary. Shuddho does not inject, emulate, export, or expose passkey/security-key credentials to the browser worker or DeepSeek." : "Human-only control. Every click/key is bound to this exact frame and the same short-lived isolated browser context. If that worker context expires, Shuddho fails closed and requires a fresh frame. DeepSeek never receives the frame or interaction authority."}</span>
               </div>
             </div>
@@ -246,23 +255,23 @@ export default function BrowserWorkspace({ client }: { client: CoworkerClient })
               <label>Field identifier<input maxLength={160} required value={takeoverField} onChange={event => setTakeoverField(event.target.value)} /></label>
               <label>Sensitive value<input type="password" autoComplete="off" maxLength={1000} required value={takeoverValue} onChange={event => setTakeoverValue(event.target.value)} /></label>
               <label><input type="checkbox" checked={takeoverSubmit} onChange={event => setTakeoverSubmit(event.target.checked)} /> Submit authentication form after filling</label>
-              <button className="cw-secondary" type="submit" disabled={Boolean(busy)}>{busy === "takeover-input" ? "Sending securely…" : "Send sensitive input"}</button>
+              <button className="cw-secondary" type="submit" disabled={!canStartWork || Boolean(busy)}>{busy === "takeover-input" ? "Sending securely…" : "Send sensitive input"}</button>
             </form>}
-            <button className="cw-secondary" disabled={Boolean(busy)} onClick={() => act("resume", () => client.resumeBrowser(selected.id), "Session resumed without sending sensitive input.")}>Resume without input</button>
+            <button className="cw-secondary" disabled={!canStartWork || Boolean(busy)} onClick={() => act("resume", () => client.resumeBrowser(selected.id), "Session resumed without sending sensitive input.")}>Resume without input</button>
             <button className="cw-text-button" disabled={Boolean(busy)} onClick={() => act("cancel", () => client.cancelBrowser(selected.id), "Browser session cancelled.")}>Cancel session</button>
           </div> :
           !["cancelled", "completed", "expired", "failed"].includes(selected.state) && <div>
             <label>Takeover reason<select value={takeoverReason} onChange={event => setTakeoverReason(event.target.value as typeof takeoverReason)}>
               <option value="login">Login / password</option><option value="mfa">MFA / OTP</option><option value="webauthn">Passkey / security key (WebAuthn)</option><option value="sensitive_input">Other sensitive input</option><option value="captcha">CAPTCHA</option>
             </select></label>
-            <button className="cw-secondary" disabled={Boolean(busy)} onClick={() => void startTakeover()}>Request takeover</button>
+            <button className="cw-secondary" disabled={Boolean(busy)} onClick={() => void startTakeover()}>{canStartWork ? "Request takeover" : "Pause session"}</button>
             <button className="cw-text-button" disabled={Boolean(busy)} onClick={() => act("cancel", () => client.cancelBrowser(selected.id), "Browser session cancelled.")}>Cancel session</button>
           </div>}
         </div>}
 
         {selected && !["cancelled", "completed", "expired", "failed", "takeover"].includes(selected.state) && <form onSubmit={navigate}>
           <label>Navigate within approved origin<input type="url" required value={targetUrl} onChange={event => setTargetUrl(event.target.value)} /></label>
-          <button className="cw-secondary" type="submit" disabled={Boolean(busy)}>Prepare navigation</button>
+          <button className="cw-secondary" type="submit" disabled={!canStartWork || Boolean(busy)}>Prepare navigation</button>
         </form>}
 
         {selected?.purpose === "form_prepare" && !["cancelled", "completed", "expired", "failed", "takeover"].includes(selected.state) && <form onSubmit={prepareForm}>
@@ -276,7 +285,7 @@ export default function BrowserWorkspace({ client }: { client: CoworkerClient })
             {fields.length > 1 && <button type="button" className="cw-text-button" onClick={() => setFields(previous => previous.filter((_, current) => current !== index))}>Remove field</button>}
           </fieldset>)}
           {fields.length < 10 && <button type="button" className="cw-text-button" onClick={() => setFields(previous => [...previous, { by: "label", field: "", value: "" }])}>Add field</button>}
-          <button className="cw-secondary" type="submit" disabled={Boolean(busy)}>Prepare form fields</button>
+          <button className="cw-secondary" type="submit" disabled={!canStartWork || Boolean(busy)}>Prepare form fields</button>
         </form>}
       </section>
 

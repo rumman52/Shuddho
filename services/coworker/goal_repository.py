@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from .config import Settings
 from .errors import CoworkerError
+from .access_policy import require_work_access
 from .goal_schemas import GoalCreate, GoalPatch
 from .models import Account, AgentRun, AuditEvent, PersonalGoal, PersonalGoalRevision, Workspace, utcnow
 from .project_scope import validate_project_document_scope
@@ -111,6 +112,7 @@ class GoalRepository:
                 if previous.fingerprint != fingerprint:
                     raise CoworkerError("idempotency_conflict", "This request key belongs to a different persistent goal.", 409)
                 return self._dto(db, previous), False
+            require_work_access(db, self.settings, owner, operation="goal.create")
             count = db.scalar(select(func.count()).select_from(PersonalGoal).where(PersonalGoal.owner_id == owner))
             if count >= self.settings.max_personal_goals:
                 raise CoworkerError("goal_limit", "This workspace reached its persistent goal limit.", 429)
@@ -168,6 +170,7 @@ class GoalRepository:
             self._check_revision(row, request.expected_revision)
             if row.state in {"cancelled", "archived"}:
                 raise CoworkerError("goal_not_editable", "Cancelled or archived goals cannot be edited.", 409)
+            require_work_access(db, self.settings, owner, operation="goal.update")
             fields = request.model_fields_set - {"expected_revision"}
             for field in {"objective", "success_criteria", "constraints", "deadline_at", "timezone", "next_review_at"} & fields:
                 setattr(row, field, getattr(request, field))
@@ -193,6 +196,8 @@ class GoalRepository:
             self._check_revision(row, expected_revision)
             if row.state not in allowed:
                 raise CoworkerError("invalid_goal_transition", f"Goal state {row.state!r} cannot transition to {target!r}.", 409)
+            if target == "active":
+                require_work_access(db, self.settings, owner, operation="goal.resume")
             row.state = target; row.revision += 1; row.updated_at = utcnow()
             self._record_revision(db, row)
             self._audit(db, owner, row.id, f"personal_goal_{target}")

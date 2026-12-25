@@ -1,6 +1,7 @@
 import NavigationIcon from "./WorkspaceNavigationIcon";
 import type { CoworkerView } from "./client";
 import { coworkerNavigation } from "../../../coworker/src/navigation.mjs";
+import { useWorkspaceAccess } from "./workspaceAccess";
 
 export default function WorkspaceNavigation({ active, onNavigate, writingHref = "/writing", settingsInFooter = false }: {
   active: CoworkerView | "writing";
@@ -8,12 +9,13 @@ export default function WorkspaceNavigation({ active, onNavigate, writingHref = 
   writingHref?: string;
   settingsInFooter?: boolean;
 }) {
+  const { canStartWork, enabled } = useWorkspaceAccess();
   function item(view: CoworkerView, label: string, icon: string) {
-    return <button key={view} type="button" className={"rukh-design-nav-link" + (active === view ? " is-active" : "")} aria-current={active === view ? "page" : undefined} onClick={() => onNavigate(view)}><NavigationIcon name={icon} />{label}</button>;
+    return <button key={view} type="button" className={"rukh-design-nav-link" + (active === view ? " is-active" : "")} aria-current={active === view ? "page" : undefined} title={!canStartWork ? "View saved work. New work requires paid access." : undefined} onClick={() => onNavigate(view)}><NavigationIcon name={icon} />{label}</button>;
   }
   return <>
     <nav aria-label="Primary workspace navigation">
-      <a href="/coworker" className={"rukh-design-nav-link" + (active === "conversations" ? " is-active" : "")} aria-current={active === "conversations" ? "page" : undefined}><NavigationIcon name="chat" />Coworker</a>
+      <a href="/coworker" className={"rukh-design-nav-link" + (active === "conversations" ? " is-active" : "")} aria-current={active === "conversations" ? "page" : undefined}><NavigationIcon name="chat" />{enabled ? "Chat" : "Coworker"}</a>
       <a href="/fly" className={"rukh-design-nav-link" + (active === "sandbox" ? " is-active" : "")} aria-current={active === "sandbox" ? "page" : undefined}><NavigationIcon name="terminal" />Fly</a>
       <a href={writingHref} className={"rukh-design-nav-link" + (active === "writing" ? " is-active" : "")} aria-current={active === "writing" ? "page" : undefined}><NavigationIcon name="file-text" />Writing Assistant</a>
       {item("projects", "Projects", "folder")}

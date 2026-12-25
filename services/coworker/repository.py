@@ -19,6 +19,7 @@ from .models import (
     ToolInvocation, ToolReceipt, WorkerClaim, WorkerInstance, Workspace, utcnow,
 )
 from .provider_capacity import acquire_provider_lease, release_provider_lease, settle_provider_lease
+from .access_policy import require_work_access
 from .worker_claims import (
     add_worker_claim,
     complete_worker_claim as finish_dispatch_claim,
@@ -135,10 +136,13 @@ class Repository:
                 "Reviewed-skill control is blocked while any worker has an active dispatch claim.",
                 409,
             )
+        from .access_qualification import work_access_sha256
+        expected_access = work_access_sha256(self.settings)
         incompatible = [
             row for row in rows
             if row.state in WORKER_ACTIVE_STATES
-            and row.source_revision != required_source_revision
+            and (row.source_revision != required_source_revision
+                 or (self.settings.access_policy_enabled and row.access_policy_sha256 != expected_access))
         ]
         if incompatible:
             raise CoworkerError(
@@ -692,6 +696,8 @@ class Repository:
                 identity = {key: observed[key] for key in (
                     "build_digest", "schema_revision", "model_provider", "model_id", "runtime_identity_sha256",
                 )}
+            from .access_qualification import work_access_sha256
+            identity["access_policy_sha256"] = work_access_sha256(self.settings)
             if postgres:
                 attestation = {"source_revision": worker_revision, "task_queue": task_queue, **identity}
                 for key, value in attestation.items():
@@ -827,6 +833,7 @@ class Repository:
                 "build_digest": row.build_digest, "schema_revision": row.schema_revision,
                 "model_provider": row.model_provider, "model_id": row.model_id,
                 "runtime_identity_sha256": row.runtime_identity_sha256,
+                "access_policy_sha256": row.access_policy_sha256,
                 "started_at": iso(row.started_at),
                 "heartbeat_at": iso(row.heartbeat_at),
                 "heartbeat_fresh": cutoff <= aware(row.heartbeat_at) <= now,
@@ -1246,6 +1253,7 @@ class Repository:
                     ):
                         raise CoworkerError("idempotency_conflict", "This upload request belongs to a different or unavailable document. Start a new copy after reviewing it.", 409)
                     return self._document_dto(document, version)
+            require_work_access(db, self.settings, owner, operation="document.create")
             count = db.scalar(select(func.count()).select_from(Document).where(Document.owner_id == owner, Document.deleted.is_(False)))
             if count >= 100:
                 raise CoworkerError("document_limit", "Your workspace has 100 source files. Remove an unused upload before adding another.", 429)
@@ -1535,6 +1543,7 @@ class Repository:
                     # It must fail closed, never replay as legacy research.
                     self._reviewed_research_worker_task(db, previous)
                 return self._task_dto(db, previous), False
+            require_work_access(db, self.settings, owner, operation="task.create")
             enabled = service_enabled(request.skill_id, self.settings.work_services_enabled,
                                       self.settings.artifact_services_enabled, self.settings.research_services_enabled)
             if not enabled:
@@ -1946,6 +1955,8 @@ class Repository:
             completed = db.get(Step, (task_id, phase))
             if completed is not None:
                 return completed.output
+            if phase in {"extract", "research", "draft"}:
+                require_work_access(db, self.settings, task.owner_id, operation="task." + phase)
             if phase in {"research", "draft", "export", "complete"}:
                 self._require_task_memory_pins(db, task)
             if task.phase != phase or task.state != "running":
@@ -2017,6 +2028,7 @@ class Repository:
                 )
             if db.get(Step, (task_id, "search_attempt")):
                 raise CoworkerError("search_outcome_unknown", "The previous search could not be recovered. Create a new task to search again.", 409)
+            require_work_access(db, self.settings, task.owner_id, operation="research.dispatch")
             self._require_task_memory_pins(db, task)
             db.add(Step(task_id=task_id, phase="search_attempt", output={
                 "provider": self.settings.search_provider, "state": "reserved", "reserved_credits": 1,
@@ -2059,6 +2071,7 @@ class Repository:
             self._account(db, owner)
             task = db.scalar(select(Task).where(Task.id == task_id).with_for_update())
             self._check_live(task)
+            require_work_access(db, self.settings, owner, operation="task.model_dispatch")
             self._require_task_memory_pins(db, task)
             if (
                 task.workflow_version == REVIEWED_RESEARCH_WORKFLOW_VERSION
@@ -2218,6 +2231,7 @@ class Repository:
                 task_queue=self.settings.task_queue,
                 now=now,
                 heartbeat_ttl_seconds=WORKER_HEARTBEAT_TTL_SECONDS,
+                settings=self.settings,
             )
             if worker is None:
                 return []
@@ -2227,14 +2241,53 @@ class Repository:
                     or_(Outbox.lease_until.is_(None), Outbox.lease_until < now),
                 ).limit(limit).with_for_update(skip_locked=True)
             ).all()
+            claimed = []
             for row in rows:
                 row.lease_until = now + timedelta(seconds=30)
                 row.attempts += 1
+                if getattr(self.settings, "access_policy_enabled", False):
+                    task = db.get(Task, row.task_id)
+                    if task is None or task.state in TERMINAL:
+                        row.delivered = True
+                        continue
+                    if aware(task.deadline_at) <= now:
+                        row.delivered = True
+                        if task.state == "queued":
+                            task.error_code = "task_expired"
+                            self._event(db, task, "failed", "failed", "The task exceeded its time limit.")
+                        continue
+                    try:
+                        require_work_access(db, self.settings, task.owner_id, operation="task.dispatch")
+                    except CoworkerError as error:
+                        if error.code == "paid_access_required":
+                            row.delivered = True
+                            if task.state == "queued":
+                                task.error_code = error.code
+                                self._event(db, task, "failed", "failed", error.message)
+                        elif error.code == "entitlement_unavailable":
+                            # Retain the outbox and retry after its lease, bounded
+                            # by the original task deadline. No provider claim exists.
+                            if task.state == "queued" and task.phase != "entitlement_pending":
+                                self._event(db, task, "queued", "entitlement_pending", error.message)
+                        else:
+                            raise
+                        continue
                 add_worker_claim(
                     db, worker=worker, claim_type="task_dispatch",
                     resource_id=row.task_id, now=now,
                 )
-            return [row.task_id for row in rows]
+                claimed.append(row.task_id)
+            return claimed
+
+    def require_task_dispatch_access(self, task_id):
+        """Recheck a queued dispatch without changing prior provider results."""
+        if not getattr(self.settings, "access_policy_enabled", False):
+            return
+        with self.sessions() as db:
+            task = db.get(Task, task_id)
+            if task is None:
+                raise not_found()
+            require_work_access(db, self.settings, task.owner_id, operation="task.dispatch")
 
     def delivered(self, task_id):
         with self.sessions.begin() as db:

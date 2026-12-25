@@ -4,8 +4,10 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -13,6 +15,11 @@ import httpx
 
 from scripts.staging_prerequisite_preflight import (
     EXPECTED_S3_ENDPOINT, PreflightFailure, _validate_https_endpoint,
+)
+
+from scripts.staging_release_evidence import (
+    StagingReleaseEvidenceError, _read_rollout_manifest, passed as release_passed,
+    require_revision, write_private_json,
 )
 
 TERMINAL = {"completed", "failed", "cancelled", "needs_input"}
@@ -157,10 +164,10 @@ REMAINING_OWNER_RESOURCE_KEYS = {
 }
 
 
-def owned_resource_manifest(path: Path) -> dict[str, str]:
+def owned_resource_manifest(path: Path, *, strict: bool = False) -> dict[str, str]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
+        value = _read_rollout_manifest(path)[0] if strict else json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, StagingReleaseEvidenceError) as error:
         raise ExerciseFailure(
             f"Could not read owned-resource manifest: {type(error).__name__}."
         ) from None
@@ -193,12 +200,19 @@ def owned_resource_manifest(path: Path) -> dict[str, str]:
     return result
 
 
-def owner_isolation(client: httpx.Client, token_a: str, token_b: str) -> dict:
+def owner_isolation(client: httpx.Client, token_a: str, token_b: str, *,
+                    expected_owner_ids: tuple[str, str] | None = None) -> dict:
     from scripts.staging_day2_execution import Day2Failure, _document_catalog_ids
 
     owner, foreign = auth(token_a), auth(token_b)
-    me_a = json_object(expect(client.get("/api/v1/me", headers=owner), 200, "account A /me"), "account A /me")
-    me_b = json_object(expect(client.get("/api/v1/me", headers=foreign), 200, "account B /me"), "account B /me")
+    if expected_owner_ids is None:
+        me_a = json_object(expect(client.get("/api/v1/me", headers=owner), 200, "account A /me"), "account A /me")
+        me_b = json_object(expect(client.get("/api/v1/me", headers=foreign), 200, "account B /me"), "account B /me")
+    else:
+        me_a = read_bound_json(client, "/api/v1/me", token_a, "account A identity")
+        me_b = read_bound_json(client, "/api/v1/me", token_b, "account B identity")
+        if (me_a.get("account_id"), me_b.get("account_id")) != expected_owner_ids:
+            raise ExerciseFailure("Authenticated account does not match the expected synthetic owner.")
     for field, label in (("account_id", "owned accounts"), ("workspace_id", "workspaces")):
         a, b = me_a.get(field), me_b.get(field)
         if any(not isinstance(value, str) or not value.strip() for value in (a, b)) or a == b:
@@ -253,10 +267,30 @@ def owner_isolation(client: httpx.Client, token_a: str, token_b: str) -> dict:
     if not task_id:
         raise ExerciseFailure("Task creation did not return a task id.")
     task_path = f"/api/v1/tasks/{task_id}"
-    expect(client.get(task_path, headers=auth(token_b)), 404, "cross-account task read")
-    expect(client.get(task_path + "/events", headers=auth(token_b)), 404, "cross-account task events")
-    expect(client.post(task_path + "/cancel", headers=auth(token_b)), 404, "cross-account task cancel")
-    expect(client.post(task_path + "/cancel", headers=auth(token_a)), 200, "owned task cleanup")
+    def cleanup_task() -> None:
+        cancelled = expect(client.post(task_path + "/cancel", headers=auth(token_a)), 200, "owned task cleanup")
+        if expected_owner_ids is not None:
+            result = json_object(cancelled, "owned task cancellation")
+            deadline = time.monotonic() + 30
+            while result.get("id") == task_id and result.get("state") == "cancelling" and time.monotonic() < deadline:
+                time.sleep(0.5)
+                result = read_bound_json(client, task_path, token_a, "owned task cancellation readback")
+            if result.get("id") != task_id or result.get("state") != "cancelled":
+                raise ExerciseFailure("Owned task cleanup did not verify the exact task reached cancelled.")
+
+    try:
+        expect(client.get(task_path, headers=auth(token_b)), 404, "cross-account task read")
+        expect(client.get(task_path + "/events", headers=auth(token_b)), 404, "cross-account task events")
+        expect(client.post(task_path + "/cancel", headers=auth(token_b)), 404, "cross-account task cancel")
+    except (ExerciseFailure, httpx.HTTPError) as error:
+        # A failed negative control still owns a synthetic task. Attempt
+        # the already-authorized cleanup without converting failure into GO.
+        try:
+            cleanup_task()
+        except (ExerciseFailure, httpx.HTTPError):
+            raise ExerciseFailure("Cross-owner task check failed; owned task cleanup also failed.") from None
+        raise error
+    cleanup_task()
 
     return passed(
         "two distinct managed identities passed workspace, exact document-byte, task, "
@@ -820,22 +854,178 @@ def merge_evidence(base: dict, updates: dict) -> dict:
     return result
 
 
+def require_release_exercise_guard(base_url: str) -> None:
+    from scripts.staging_day2_execution import EXPECTED_STAGING_API_ORIGIN
+
+    if (base_url != EXPECTED_STAGING_API_ORIGIN
+            or os.getenv("SHUDDHO_STAGING_ALLOW_API_EXERCISE", "").lower() != "true"
+            or os.getenv("SHUDDHO_STAGING_SYNTHETIC_ACCOUNT", "").lower() != "true"
+            or os.getenv("SHUDDHO_STAGING_ALLOW_MODEL_EXERCISE", "").lower() != "true"):
+        raise ExerciseFailure("Release exercise requires the reviewed staging origin and explicit synthetic/model-exercise guards.")
+
+
+def read_release_exercise_inputs(rollout_path: Path, revision: str, runtime_digest: str) -> tuple[dict, dict]:
+    from scripts.cohort_release_gate import validate_rollout
+    from scripts.staging_release_freeze import RUNTIME_CAPABILITY_KEYS
+
+    rollout, rollout_digest = _read_rollout_manifest(rollout_path)
+    if (not isinstance(rollout, dict) or validate_rollout(rollout, max_cohort_users=10)
+            or not 5 <= rollout["cohort"]["max_users"] <= 10
+            or set(rollout["capabilities"]) != RUNTIME_CAPABILITY_KEYS
+            or not isinstance(runtime_digest, str) or re.fullmatch(r"[0-9a-f]{64}", runtime_digest) is None):
+        raise ExerciseFailure("Release exercise requires the exact reviewed pilot rollout and runtime digest.")
+    return rollout, {
+        "release_id": rollout["release_id"],
+        "source_revision": require_revision(revision),
+        "rollout_manifest_sha256": rollout_digest,
+        "exercise_started_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def read_bound_json(client: httpx.Client, route: str, token: str, label: str) -> dict:
+    from scripts.staging_release_freeze import StagingReleaseFreezeError, json_object as strict_json
+
+    try:
+        with client.stream("GET", route, headers={**auth(token), "Accept-Encoding": "identity"}) as response:
+            return strict_json(response, label)
+    except (StagingReleaseFreezeError, httpx.HTTPError):
+        raise ExerciseFailure(f"{label} could not be verified.") from None
+
+
+def verify_release_runtime(client: httpx.Client, token: str, rollout: dict, context: dict, digest: str) -> dict:
+    from scripts.release_contract import pilot_canonical_only_capabilities_disabled
+    from scripts.staging_release_freeze import (
+        api_runtime_capabilities_match_rollout, reviewed_skills_manifest_ok,
+    )
+    from scripts.staging_restored_api_access import (
+        RestoredAPIReadbackFailure, _validate_expected_runtime, _verify_v3_runtime,
+    )
+    from services.coworker.runtime_identity import WORKER_IDENTITY_KEYS
+
+    manifest = read_bound_json(client, "/api/v1/runtime-manifest/v3", token, "Staging runtime")
+    expected = {key: manifest.get(key) for key in WORKER_IDENTITY_KEYS}
+    expected["runtime_manifest_sha256"] = digest
+    try:
+        _validate_expected_runtime(expected, context["source_revision"])
+        readback = _verify_v3_runtime(manifest, expected)
+    except RestoredAPIReadbackFailure:
+        raise ExerciseFailure("Staging runtime does not match the reviewed candidate.") from None
+    cohort = manifest.get("cohort")
+    if (not api_runtime_capabilities_match_rollout(manifest.get("capabilities"), rollout.get("capabilities"))
+            or not pilot_canonical_only_capabilities_disabled(manifest.get("canonical_only_capabilities"))
+            or not reviewed_skills_manifest_ok(manifest.get("reviewed_skills"))
+            or manifest.get("action_providers") != rollout.get("action_providers", [])
+            or not isinstance(cohort, dict) or set(cohort) != {"enforced", "configured_members", "max_users"}
+            or cohort["enforced"] is not True or type(cohort["max_users"]) is not int
+            or type(cohort["configured_members"]) is not int
+            or cohort["max_users"] != rollout["cohort"]["max_users"]
+            or not 2 <= cohort["configured_members"] <= cohort["max_users"]):
+        raise ExerciseFailure("Staging runtime scope does not match the reviewed two-owner cohort rollout.")
+    return readback
+
+
+def qualify_release_exercises(client: httpx.Client, token_a: str, token_b: str,
+                              rollout: dict, context: dict, digest: str, *,
+                              artifact: bool = False, personal_agent: bool = False,
+                              owned_resources: dict | None = None,
+                              artifact_timeout: int = 180, expiry_wait: int = 65) -> dict:
+    from scripts.staging_day2_execution import Day2Failure, _prevalidate_managed_owners
+    from scripts.staging_prerequisite_preflight import EXPECTED_AUTH_AUDIENCE, EXPECTED_AUTH_ISSUER
+
+    try:
+        owner_ids = _prevalidate_managed_owners(
+            token_a, token_b, expected_issuer=EXPECTED_AUTH_ISSUER,
+            expected_audience=EXPECTED_AUTH_AUDIENCE,
+            minimum_validity_seconds=300 + (artifact_timeout + expiry_wait if artifact else 0),
+        )
+    except Day2Failure:
+        raise ExerciseFailure("Both synthetic owner tokens must pass managed identity checks before any request.") from None
+    before = verify_release_runtime(client, token_a, rollout, context, digest)
+    updates = {"identity": owner_isolation(client, token_a, token_b, expected_owner_ids=owner_ids)}
+    if personal_agent:
+        updates["personal_agent_owner_isolation"] = personal_agent_owner_isolation(client, token_a, token_b)
+    if owned_resources is not None:
+        updates["remaining_owner_isolation"] = remaining_owner_isolation(client, token_a, token_b, owned_resources)
+    if artifact:
+        updates["storage"] = artifact_authorization(client, token_a, token_b, artifact_timeout, expiry_wait)
+    after = verify_release_runtime(client, token_a, rollout, context, digest)
+    if before != after:
+        raise ExerciseFailure("Staging runtime changed during the synthetic exercise.")
+    # These rows were collected in this invocation. Do not retroactively
+    # decorate any supplied base-evidence rows with the current release.
+    receipts = {}
+    for key, result in updates.items():
+        if not isinstance(result, dict) or result.get("status") != "passed":
+            raise ExerciseFailure("The fresh staging exercise did not pass every requested check.")
+        receipts[key] = {
+            **result, **release_passed(result.get("evidence"), context),
+            "runtime_manifest_sha256": before["runtime_manifest_sha256"],
+            "worker_inventory_sha256": before["worker_inventory_sha256"],
+            "managed_synthetic_owner_binding_verified": True,
+        }
+    return receipts
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the authenticated Shuddho Coworker staging owner-isolation exercise.")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--base-evidence", type=Path)
+    parser.add_argument("--rollout", type=Path, help="Reviewed Day 10 rollout; enables exact-release receipts.")
+    parser.add_argument("--source-revision", help="Reviewed full candidate source revision.")
+    parser.add_argument("--runtime-manifest-sha256", help="Reviewed staging v3 runtime manifest digest.")
     parser.add_argument("--artifact", action="store_true", help="Run one live synthetic Coworker task and validate artifact authorization/download.")
     parser.add_argument("--personal-agent", action="store_true", help="Exercise PA-10 goal, automation, history and memory owner isolation without starting an Agent run.")
     parser.add_argument("--owned-resource-manifest", type=Path, help="Strict non-secret JSON manifest of pre-existing User A Agent run, notification, action, artifact, connector grant and connector snapshot IDs.")
     parser.add_argument("--artifact-timeout", type=int, default=180)
     parser.add_argument("--artifact-signed-url-expiry-wait", type=int, default=65, help="Seconds to wait before requiring the same S3 signed artifact URL to be rejected; values below 61 are raised to 61.")
     args = parser.parse_args()
+    supplied = (args.rollout is not None, args.source_revision is not None,
+                args.runtime_manifest_sha256 is not None)
+    if any(supplied) and not all(supplied):
+        parser.error("--rollout, --source-revision and --runtime-manifest-sha256 must be supplied together.")
 
     base_url = require_https_base(env_secret("SHUDDHO_STAGING_API_BASE_URL"))
     token_a = env_secret("SHUDDHO_STAGING_TOKEN_A")
     token_b = env_secret("SHUDDHO_STAGING_TOKEN_B")
     if token_a == token_b:
         raise SystemExit("The two staging account tokens must be different.")
+
+    if all(supplied):
+        try:
+            require_release_exercise_guard(base_url)
+            rollout, context = read_release_exercise_inputs(
+                args.rollout, args.source_revision, args.runtime_manifest_sha256,
+            )
+            from scripts.staging_pa10_scheduled_profile import (
+                ScheduledProfileProbeFailure, require_publishable_evidence_path,
+            )
+            try:
+                require_publishable_evidence_path(args.output)
+            except ScheduledProfileProbeFailure as error:
+                raise ExerciseFailure(str(error)) from None
+            base = {}
+            if args.base_evidence is not None:
+                base, _ = _read_rollout_manifest(args.base_evidence)
+                if not isinstance(base, dict):
+                    raise ExerciseFailure("Base staging evidence must be a JSON object.")
+            resources = (owned_resource_manifest(args.owned_resource_manifest, strict=True)
+                         if args.owned_resource_manifest else None)
+            with httpx.Client(base_url=base_url, timeout=20, follow_redirects=False, trust_env=False) as client:
+                updates = qualify_release_exercises(
+                    client, token_a, token_b, rollout, context, args.runtime_manifest_sha256,
+                    artifact=args.artifact, personal_agent=args.personal_agent,
+                    owned_resources=resources, artifact_timeout=max(30, args.artifact_timeout),
+                    expiry_wait=max(61, args.artifact_signed_url_expiry_wait),
+                )
+            write_private_json(args.output, merge_evidence(base, updates))
+        except (ExerciseFailure, StagingReleaseEvidenceError) as error:
+            print(json.dumps({"status": "failed", "error": str(error)}, indent=2))
+            raise SystemExit(1) from None
+        except httpx.HTTPError:
+            print(json.dumps({"status": "failed", "error": "Approved staging HTTP exercise failed."}, indent=2))
+            raise SystemExit(1) from None
+        print(json.dumps({"written": str(args.output), "checks": {key: row["status"] for key, row in updates.items()}}, indent=2))
+        return
 
     base = {}
     if args.base_evidence:

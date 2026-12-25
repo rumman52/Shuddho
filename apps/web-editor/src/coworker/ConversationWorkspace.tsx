@@ -18,6 +18,7 @@ import "./conversation-enhancements.css";
 import { RefreshOrder } from "./refreshOrder";
 import { memorySelectionLimit, memorySelectionCurrent, reviewedMemoryDigest } from "./taskMemoryReview";
 import { getInitialConversationId } from "../../../coworker/src/navigation.mjs";
+import { useWorkspaceAccess, type ReplyMode, type SubmissionIntent } from "./workspaceAccess";
 
 function sourceLabel(source: Record<string, unknown>, manifest: WorkspaceManifest | null): string {
   const resourceId = typeof source.resource_id === "string" ? source.resource_id : "";
@@ -35,8 +36,6 @@ function chatSupportsSource(source: Record<string, unknown>, manifest: Workspace
   return Boolean(name && supportsChatFilename(name));
 }
 
-type SubmissionIntent = "chat" | "work" | "save";
-
 /** CW-07: messages are not run authorizations; explicit dispatch is a separate click. */
 export default function ConversationWorkspace({ client, openAgent, initialDraft = "", onInitialDraftChange, onNavigate, email, signOut, startEmpty = false }: {
   startEmpty?: boolean;
@@ -48,6 +47,40 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   onInitialDraftChange?: (draft: string) => void;
   onNavigate?: (view: CoworkerView) => void;
 }) {
+  const access = useWorkspaceAccess();
+  const accessRef = useRef(access);
+  accessRef.current = access;
+  const [modeChoice, setModeChoice] = useState<{ accountId: string | null; mode: ReplyMode } | null>(null);
+  const explicitFree = modeChoice?.accountId === access.accountId && modeChoice?.mode === "free";
+  const replyMode = explicitFree ? "free" : access.enabled
+    ? modeChoice?.accountId === access.accountId && access.replyModes.includes(modeChoice.mode)
+      ? modeChoice.mode : access.defaultReplyMode
+    : undefined;
+  const freeModeUnavailable = replyMode === "free" && (!access.enabled || !access.replyModes.includes("free"));
+  const requestedReplyModes = useRef(new Map<string, ReplyMode | undefined>());
+  useEffect(() => {
+    setModeChoice(null);
+    requestedReplyModes.current.clear();
+    if (!access.accountId) return;
+    try {
+      const saved = window.localStorage?.getItem("rukh:chat-mode:" + access.accountId);
+      if (saved === "free" || saved === "premium") setModeChoice({ accountId: access.accountId, mode: saved });
+    } catch { /* Preferences are optional and never grant access. */ }
+  }, [client, access.accountId]);
+  function chooseReplyMode(mode: ReplyMode) {
+    if (!access.replyModes.includes(mode)) return;
+    setModeChoice({ accountId: access.accountId, mode });
+    if (access.accountId) {
+      try { window.localStorage?.setItem("rukh:chat-mode:" + access.accountId, mode); } catch { /* Optional. */ }
+    }
+  }
+  function chooseStandardChat() {
+    if (access.enabled) return;
+    setModeChoice(null);
+    if (access.accountId) {
+      try { window.localStorage?.removeItem("rukh:chat-mode:" + access.accountId); } catch { /* Optional. */ }
+    }
+  }
   const projectId = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("project") : null;
   const projectNewChat = useRef(Boolean(projectId && !getInitialConversationId(typeof window !== "undefined" ? window.location.search : "")));
   const [conversations, setConversations] = useState<ConversationRecord[]>([]);
@@ -71,13 +104,20 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   const [memoryError, setMemoryError] = useState("");
   const [editingMemory, setEditingMemory] = useState("");
   const [memoryDraft, setMemoryDraft] = useState("");
-  const [chatAvailable, setChatAvailable] = useState(false);
-  const [groundedAvailable, setGroundedAvailable] = useState(false);
+  const [runtimeChatAvailable, setChatAvailable] = useState(false);
+  const [runtimeGroundedAvailable, setGroundedAvailable] = useState(false);
   const [choice, setChoice] = useState<SubmissionIntent | null>(null);
   const [capabilitiesReady, setCapabilitiesReady] = useState(typeof client.runtimeManifest !== "function");
-  const [workAvailable, setWorkAvailable] = useState(typeof client.runtimeManifest !== "function");
-  const [weeklyBriefingCreateAvailable, setWeeklyBriefingCreateAvailable] = useState(typeof client.runtimeManifest !== "function");
-  const intent: SubmissionIntent = choice ?? (chatAvailable || !capabilitiesReady ? "chat" : "save");
+  const [runtimeWorkAvailable, setWorkAvailable] = useState(typeof client.runtimeManifest !== "function");
+  const [runtimeWeeklyBriefingCreateAvailable, setWeeklyBriefingCreateAvailable] = useState(typeof client.runtimeManifest !== "function");
+  // /me describes the actual account's configured routes. The canonical
+  // worker manifest intentionally retains its legacy paid-provider identity.
+  const chatAvailable = access.enabled ? access.canStartChat : runtimeChatAvailable && access.canStartChat;
+  const workAvailable = runtimeWorkAvailable && access.canStartWork;
+  const weeklyBriefingCreateAvailable = runtimeWeeklyBriefingCreateAvailable && access.canStartWork;
+  const groundedAvailable = runtimeGroundedAvailable && access.canStartWork && (!access.enabled || replyMode === "premium");
+  const intent: SubmissionIntent = choice ?? (explicitFree || chatAvailable || !capabilitiesReady ? "chat" : "save");
+  const canUseSources = access.canStartWork && (!access.enabled || intent === "work" || replyMode === "premium");
   const submitting = useRef(false);
   const scope = useRef<AbortController | null>(null);
   useEffect(() => {
@@ -277,6 +317,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   }, [projectId, projectContext, selected]);
 
   useEffect(() => {
+    if (!access.canStartWork) return;
     const controller = new AbortController();
     client.workspaceManifest(controller.signal).then(result => {
       if (!controller.signal.aborted) { setManifest(result); setManifestError(""); }
@@ -286,9 +327,10 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       );
     });
     return () => controller.abort();
-  }, [client]);
+  }, [client, access.canStartWork]);
 
   useEffect(() => {
+    if (!access.canStartWork) return;
     const controller = new AbortController();
     setMemoryEnabled(null);
     setMemoryFacts([]);
@@ -309,7 +351,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       );
     });
     return () => controller.abort();
-  }, [client]);
+  }, [client, access.canStartWork]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -343,7 +385,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     if (list && followLatest.current) list.scrollTop = list.scrollHeight;
   }, [messages.length, lastReply?.state, lastReply?.text, replyingId]);
 
-  async function askForReply(item: ConversationMessageRecord, reconcile = false) {
+  async function askForReply(item: ConversationMessageRecord, reconcile = false, chosenMode = replyMode) {
     followLatest.current = true;
     const id = item.conversation_id;
     const controller = new AbortController();
@@ -366,9 +408,18 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
         if (saved.assistant_reply) { applyReply(saved.assistant_reply); return; }
         if (history.items.at(-1)?.id !== item.id) throw new Error("Ask again in a new message.");
       }
+      const currentAccess = accessRef.current;
+      const admittedMode = item.assistant_reply?.reply_mode;
+      const mode = admittedMode ?? (requestedReplyModes.current.has(item.id) ? requestedReplyModes.current.get(item.id) : chosenMode);
+      if (!currentAccess.canStartChat) throw new Error("Account access is unavailable. Refresh access before requesting a new answer.");
+      if (currentAccess.enabled && (!mode || !currentAccess.replyModes.includes(mode)))
+        throw new Error("This Chat mode is no longer available. Send a new message using an available mode.");
+      if (mode === "free" && (projectId || item.selected_sources.length || item.resource_links.length || item.intent === "work"))
+        throw new Error("Free Chat uses plain text only. Start an ordinary chat without files, project context or Work notes.");
+      requestedReplyModes.current.set(item.id, mode);
       const reply = typeof client.replyToConversationMessageStream === "function"
-        ? await client.replyToConversationMessageStream(id, item.id, item.sequence, applyReply, controller.signal, projectId ?? undefined)
-        : await client.replyToConversationMessage(id, item.id, item.sequence, controller.signal, projectId ?? undefined);
+        ? await client.replyToConversationMessageStream(id, item.id, item.sequence, applyReply, controller.signal, projectId ?? undefined, mode)
+        : await client.replyToConversationMessage(id, item.id, item.sequence, controller.signal, projectId ?? undefined, mode);
       applyReply(reply);
       if (!controller.signal.aborted && reply.state === "generating") setReplyErrors(current => ({
         ...current, [item.id]: "Connection interrupted. Checking the saved answer…",
@@ -394,7 +445,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   }
 
   async function saveMemory(fact: MemoryFact) {
-    if (working || !memoryDraft.trim()) return;
+    if (!access.canStartWork || working || !memoryDraft.trim()) return;
     setWorking(true); setMemoryError("");
     try {
       await client.updateMemoryFact(
@@ -474,6 +525,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
 
   async function linkProjectConversation(conversationId: string) {
     if (!projectId) return;
+    if (!accessRef.current.canStartWork) throw new Error("Creating project work requires a paid account.");
     const project = await client.project(projectId);
     if (project.resources.some(item => item.resource_type === "conversation" && item.resource_id === conversationId)) {
       setProjectContext(project);
@@ -485,7 +537,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
 
   async function create(event: FormEvent) {
     event.preventDefault();
-    if (!listReady || disabled || working || !title.trim()) return;
+    if (!listReady || disabled || working || !title.trim() || !access.canStartChat || projectId && !access.canStartWork) return;
     setWorking(true); setError(""); setNotice("");
     try {
       const normalizedTitle = title.trim();
@@ -528,6 +580,10 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     event.preventDefault();
     if (composerDisabled || submitting.current || dictating || !draft.trim() || unavailable) return;
     const operation = scope.current!;
+    // Freeze user intent before any asynchronous conversation or message write.
+    const submittedIntent = intent;
+    const submittedMode = replyMode;
+    const submittedReference = referenceId;
     submitting.current = true;
     setWorking(true); setError(""); setNotice("");
     try {
@@ -548,10 +604,11 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       }
       if (!selected) await linkProjectConversation(conversationId);
       if (operation.signal.aborted) return;
-      const fingerprint = JSON.stringify({ conversation: conversationId, text, sources });
+      const fingerprint = JSON.stringify({ conversation: conversationId, text, sources, intent: submittedIntent });
       if (messageKey.current?.fingerprint !== fingerprint)
         messageKey.current = { fingerprint, key: crypto.randomUUID() };
-      const savedMessage = await client.appendConversationMessage(conversationId, text, messageKey.current.key, sources);
+      const savedMessage = await client.appendConversationMessage(conversationId, text, messageKey.current.key, sources, submittedIntent);
+      if (submittedIntent === "chat" && savedMessage.id) requestedReplyModes.current.set(savedMessage.id, submittedMode);
       if (operation.signal.aborted) return;
       // Admission succeeded. Keep this thread reachable even if a subsequent read fails.
       if (!selected) {
@@ -577,13 +634,13 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
         if (!operation.signal.aborted) setNotice("Message saved. Reconnecting to conversation history…");
       });
       if (operation.signal.aborted || selectedRef.current !== conversationId) return;
-      if (projectId && projectContext?.id === projectId && weeklyIntent(text) && intent === "work") {
+      if (projectId && projectContext?.id === projectId && weeklyIntent(text) && submittedIntent === "work") {
         // A repeating request needs explicit scope and schedule review before admission.
         return;
       }
-      if (intent === "chat") await askForReply(savedMessage);
-      else if (intent === "work") await requestBrief(savedMessage, referenceId || undefined);
-      else setNotice("Message saved. Choose Start task when you are ready.");
+      if (submittedIntent === "chat") await askForReply(savedMessage, false, submittedMode);
+      else if (submittedIntent === "work") await requestBrief(savedMessage, submittedReference || undefined);
+      else setNotice("Message saved without requesting an answer or starting work.");
     } catch (cause) {
       if (!operation.signal.aborted) setError(cause instanceof Error ? cause.message : "Message could not be saved.");
     } finally { submitting.current = false; setWorking(false); }
@@ -613,6 +670,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   }
 
   async function requestBrief(item: ConversationMessageRecord, referenceMessageId?: string) {
+    if (!accessRef.current.canStartWork || !workAvailable) return;
     const id = item.conversation_id;
     const signal = scope.current!.signal;
     if (signal.aborted || selectedRef.current !== id) return;
@@ -659,7 +717,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   }
 
   async function previewBrief(item: ConversationMessageRecord) {
-    if (!selected || !briefDraft || working || !memorySelectionValid || briefIssue(briefDraft)) return;
+    if (!workAvailable || !selected || !briefDraft || working || !memorySelectionValid || briefIssue(briefDraft)) return;
     const signal = scope.current!.signal;
     setWorking(true); setError("");
     try {
@@ -686,7 +744,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   ) : null;
 
   async function dispatch(item: ConversationMessageRecord) {
-    if (!selected || working || !briefDraft || !reviewedDigest
+    if (!workAvailable || !selected || working || !briefDraft || !reviewedDigest
       || admitting.current || briefIssue(briefDraft) || briefMessageId !== item.id) return;
     const signal = scope.current!.signal;
     admitting.current = true;
@@ -736,7 +794,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   }
 
   async function steer(item: ConversationMessageRecord, run: ConversationActivityRecord) {
-    if (!selected || !selectedConversation || working || !steeringDraft.trim()) return;
+    if (!workAvailable || !selected || !selectedConversation || working || !steeringDraft.trim()) return;
     setWorking(true); setError(""); setNotice("");
     try {
       await client.steerConversationAgent(
@@ -777,7 +835,16 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   const hasGeneratingReply = messages.some(item => item.assistant_reply?.state === "generating");
   const composerDisabled = working || uploadingSource || Boolean(replyingId) || hasGeneratingReply || disabled || !listReady
     || projectContextLoading || Boolean(projectContextError);
-  const unavailable = intent === "save" ? "" : !capabilitiesReady ? "Checking available modes…"
+  const unavailable = !access.ready ? "Account access is unavailable. Refresh access before sending."
+    : intent === "chat" && freeModeUnavailable ? (access.enabled
+      ? "Free Chat is unavailable. Choose an available Chat mode explicitly to continue."
+      : "Free Chat is unavailable. Choose standard Chat explicitly to continue.")
+    : intent !== "work" && !access.canStartChat ? "Chat is currently unavailable for this account. Try again later."
+    : projectId && !access.canStartWork ? "Project work requires a paid account. Open an ordinary chat to use Free Chat."
+    : intent === "chat" && replyMode === "free" && (projectId || selectedSources.length)
+      ? "Free Chat uses plain text only. Remove files and use an ordinary chat, or choose Premium Chat."
+    : !access.canStartWork && selectedSources.length ? "File context requires a paid account. Remove the selected files to continue."
+    : intent === "save" ? "" : !capabilitiesReady && !(intent === "chat" && access.enabled) ? "Checking available modes…"
     : intent === "work" ? (workAvailable ? "" : "Work is off for this workspace. Choose Chat or Save only.")
     : !chatAvailable ? "Chat is unavailable. Choose Save only or try again later."
     : selectedSources.length && (!groundedAvailable || selectedSources.some(resource_id => !chatSupportsSource({ resource_id }, manifest)))
@@ -823,6 +890,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   }
 
   async function uploadSource(event: ChangeEvent<HTMLInputElement>) {
+    if (!canUseSources) return;
     const input = event.currentTarget;
     const file = input.files?.[0];
     if (!file) return;
@@ -853,6 +921,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   }
 
   async function askAboutOutputFile(artifact: Artifact, receiptSignal: AbortSignal) {
+    if (!canUseSources) return;
     const operation = scope.current;
     const conversationId = selected;
     if (!operation || !conversationId || composerDisabled || choosingOutput.current || submitting.current) return;
@@ -886,6 +955,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   }
 
   function toggleSource(resourceId: string, checked: boolean) {
+    if (checked && !canUseSources) return;
     setSelectedSources(current => checked
       ? (current.includes(resourceId) ? current : current.length < 5 ? [...current, resourceId] : current)
       : current.filter(id => id !== resourceId));
@@ -1016,7 +1086,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
               const run = statusByMessage.get(item.id);
               const linked = item.resource_links.find(link => link.resource_type === "agent_run");
               const activeRun = run && !["completed", "failed", "cancelled", "needs_input", "blocked"].includes(run.state);
-              const canSteer = Boolean(activeRun && run?.runtime_version === 3
+              const canSteer = Boolean(workAvailable && activeRun && run?.runtime_version === 3
                 && ["queued", "planning", "running"].includes(run.state) && !run.cancel_requested);
               const canDispatch = workAvailable && !linked && item.assistant_reply?.state !== "generating" && item.sequence === selectedConversation?.message_sequence;
               return <li className="rukh-message rukh-chat-turn" key={item.id}>
@@ -1039,7 +1109,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                   turnIntoWork={workAvailable ? () => turnIntoWork(item, canDispatch) : undefined} />}
                 {(activeRun || canDispatch || linked || chatAvailable) && <div className="rukh-message-actions">
                   {chatAvailable && !item.assistant_reply && item.sequence === selectedConversation?.message_sequence && <button type="button"
-                    disabled={composerDisabled || (item.selected_sources.length > 0 &&
+                    disabled={composerDisabled || replyMode === "free" && Boolean(projectId || item.resource_links.length || item.intent === "work") || (item.selected_sources.length > 0 &&
                       (!groundedAvailable || !item.selected_sources.every(source => chatSupportsSource(source, manifest))))}
                     title={item.selected_sources.length && (!groundedAvailable || !item.selected_sources.every(source => chatSupportsSource(source, manifest)))
                       ? "These attached sources are unavailable or unsupported for chat. Select a supported file again." : undefined}
@@ -1129,7 +1199,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                     </details>
                     {reviewedDigest && <small>Validated preview: {reviewedDigest.slice(0, 12)}…</small>}
                     <small>Edits invalidate the preview. Sources are untrusted data; this does not approve external actions.</small>
-                    <button type="submit" disabled={working || !memorySelectionValid || !briefDraft.objective.trim() || Boolean(briefIssue(briefDraft))}>
+                    <button type="submit" disabled={!workAvailable || working || !memorySelectionValid || !briefDraft.objective.trim() || Boolean(briefIssue(briefDraft))}>
                       {reviewedDigest ? "Confirm and start reviewed task" : "Validate task preview"}
                     </button>
                   </form>}
@@ -1143,7 +1213,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                     placeholder="Add an instruction for the next planning checkpoint…" />
                   <div className="rukh-steer-form-actions">
                     <small>Applies to this Agent run only. It does not approve external actions.</small>
-                    <button type="submit" disabled={working || !steeringDraft.trim()}>Send instruction</button>
+                    <button type="submit" disabled={!workAvailable || working || !steeringDraft.trim()}>Send instruction</button>
                   </div>
                 </form>}
                 {linked && <ConversationRunStatus client={client} runId={linked.resource_id}
@@ -1178,13 +1248,24 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
             }}
             placeholder={intent === "chat" ? "Ask Rukh anything…" : intent === "work" ? "Describe what you want Rukh to make…" : "Save a private note…"} />
           <div className="rukh-composer-controls">
-            <button type="button" className="rukh-design-attach" aria-label="Attach files" disabled={composerDisabled} onClick={toggleContext}><NavigationIcon name="plus" /><span>Attach files</span></button>
+            <button type="button" className="rukh-design-attach" aria-label="Attach files" disabled={composerDisabled || !canUseSources} onClick={toggleContext}><NavigationIcon name="plus" /><span>Attach files</span></button>
             <div className="rw-modes" role="group" aria-label="Message mode">
               <button type="button" aria-label="Chat with Rukh" aria-pressed={intent === "chat"}
                 disabled={composerDisabled} onClick={() => setChoice("chat")}>Chat</button>
               <button type="button" aria-label="Work" aria-pressed={intent === "work"}
-                disabled={composerDisabled} onClick={() => setChoice("work")}>Work</button>
+                disabled={composerDisabled || !access.canStartWork} title={!access.canStartWork ? "Work requires a paid account." : undefined}
+                onClick={() => { if (access.canStartWork) setChoice("work"); }}>Work</button>
             </div>
+            {(access.enabled || explicitFree) && intent === "chat" && <label className="rukh-reply-mode">Chat mode
+              <select aria-label="Chat reply mode" value={replyMode ?? ""} disabled={composerDisabled || !access.canStartChat || !access.enabled}
+                onChange={event => { if (event.target.value === "free" || event.target.value === "premium") chooseReplyMode(event.target.value); }}>
+                {!replyMode && <option value="">Access unavailable</option>}
+                {freeModeUnavailable && <option value="free" disabled>Free Chat unavailable</option>}
+                {access.replyModes.map(mode => <option key={mode} value={mode}>{mode === "free" ? "Free Chat" : "Premium Chat"}</option>)}
+              </select>
+            </label>}
+            {!access.enabled && explicitFree && intent === "chat" && <button type="button" className="cw-text-button"
+              disabled={composerDisabled} onClick={chooseStandardChat}>Use standard Chat</button>}
             <details className="rukh-composer-tools"><summary aria-label="More message options">•••</summary><div>
               <button type="button" className="cw-text-button" aria-label="Save only" aria-pressed={intent === "save"}
                 disabled={composerDisabled} onClick={event => {
@@ -1202,7 +1283,11 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
           </div>
         </form>
         <p className="rukh-composer-hint" role="status">{unavailable || (intent === "work" ? "Review before starting · No automatic actions" :
-          intent === "chat" ? "Enter to send · Shift + Enter for a new line" : "Save only · No AI reply or task")}</p>
+          intent === "chat" && replyMode === "free" ? "Free Chat · Plain text only · Files and project context require Premium Chat" :
+          intent === "chat" ? "Enter to send · Shift + Enter for a new line" : "Save only · No AI reply or task")}
+          {!access.ready && <> <button type="button" className="cw-text-button" onClick={access.refreshAccess}>Refresh access</button></>}
+          {projectId && !access.canStartWork && <> <a href="/coworker">Open Free Chat</a></>}
+        </p>
     </section>
 
     <aside ref={contextPanelRef} id="rukh-context-panel" hidden={!contextOpen && mobilePanel !== "context"}
@@ -1224,7 +1309,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
           <div className="rukh-context-upload">
             <label htmlFor="cw-source-upload">Upload a source file</label>
             <input id="cw-source-upload" type="file" aria-label="Upload a source file"
-              accept=".txt,.docx,.pdf" disabled={working || uploadingSource}
+              accept=".txt,.docx,.pdf" disabled={!canUseSources || working || uploadingSource}
               onChange={event => { void uploadSource(event); }} />
             <small>TXT, DOCX or PDF · maximum 8 MB</small>
           </div>
@@ -1236,7 +1321,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                 <label key={doc.version_id}>
                   <input type="checkbox" aria-label={"Attach source file " + doc.name}
                     checked={selectedSources.includes(doc.version_id)}
-                    disabled={working || uploadingSource || (!selectedSources.includes(doc.version_id) && selectedSources.length >= 5)}
+                    disabled={working || uploadingSource || (!selectedSources.includes(doc.version_id) && (!canUseSources || selectedSources.length >= 5))}
                     onChange={event => toggleSource(doc.version_id, event.target.checked)} />
                   <span><strong>{doc.name}</strong><small>Version {doc.version} · {doc.sha256.slice(0, 10)}</small></span>
                 </label>
@@ -1249,7 +1334,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                 <label key={artifact.artifact_id}>
                   <input type="checkbox" aria-label={"Attach generated artifact " + artifact.name}
                     checked={selectedSources.includes(artifact.artifact_id)}
-                    disabled={working || uploadingSource || (!selectedSources.includes(artifact.artifact_id) && selectedSources.length >= 5)}
+                    disabled={working || uploadingSource || (!selectedSources.includes(artifact.artifact_id) && (!canUseSources || selectedSources.length >= 5))}
                     onChange={event => toggleSource(artifact.artifact_id, event.target.checked)} />
                   <span><strong>{artifact.name}</strong><small>Generated artifact · {artifact.sha256.slice(0, 10)}</small></span>
                 </label>
@@ -1301,11 +1386,11 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                 <textarea id="cw-memory-edit" value={memoryDraft} maxLength={2000} rows={3}
                   disabled={working} onChange={event => setMemoryDraft(event.target.value)} />
                 <div className="rukh-memory-actions">
-                  <button type="button" onClick={() => { void saveMemory(fact); }} disabled={working || !memoryDraft.trim()}>Save edit</button>
+                  <button type="button" onClick={() => { void saveMemory(fact); }} disabled={!access.canStartWork || working || !memoryDraft.trim()}>Save edit</button>
                   <button type="button" onClick={() => { setEditingMemory(""); setMemoryDraft(""); }} disabled={working}>Cancel</button>
                 </div>
               </> : <div className="rukh-memory-actions">
-                <button type="button" disabled={working} onClick={() => { setEditingMemory(fact.id); setMemoryDraft(fact.value); }}>Edit</button>
+                <button type="button" disabled={!access.canStartWork || working} onClick={() => { if (access.canStartWork) { setEditingMemory(fact.id); setMemoryDraft(fact.value); } }}>Edit</button>
                 <button type="button" disabled={working} onClick={() => { void removeMemory(fact); }}>Delete</button>
               </div>}
             </li>)}</ul>
