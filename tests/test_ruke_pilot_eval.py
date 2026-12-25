@@ -512,25 +512,112 @@ def test_blind_packet_and_competitor_are_bound_to_same_release_manifest():
 
 
 
+def _synthetic_source_ci_evidence(value):
+    # Synthetic projected observations in the existing exact-main collector format.
+    from scripts.ruke_pilot_eval import REQUIRED_DAY9_CI
+    rev = value["candidate_revision"]
+    started = "2026-11-11T23:50:00Z"
+    verified = "2026-11-11T23:59:00Z"
+    url = "https://github.com/rumman52/Shuddho/actions/runs/123"
+    run = {"id": 123, "run_attempt": 2, "workflow_id": 42, "name": "CI",
+           "path": ".github/workflows/ci.yml", "head_sha": rev, "head_branch": "main",
+           "event": "push", "status": "completed", "conclusion": "success",
+           "created_at": "2026-11-11T23:49:00Z", "run_started_at": started,
+           "updated_at": "2026-11-11T23:58:00Z", "html_url": url,
+           "repository_id": 1178653125, "repository": "rumman52/Shuddho"}
+    jobs = [{"id": i + 1, "run_id": 123, "run_attempt": 2, "head_sha": rev,
+             "name": name, "status": "completed", "conclusion": "success",
+             "started_at": "2026-11-11T23:56:00Z" if name == "ci-merge-gate" else started,
+             "completed_at": "2026-11-11T23:57:00Z" if name == "ci-merge-gate" else "2026-11-11T23:55:00Z"}
+            for i, name in enumerate(sorted(REQUIRED_DAY9_CI))]
+    snapshot = {"branch": {"name": "main", "protected": True, "source_revision": rev},
+                "workflow": {"id": 42, "name": "CI", "path": run["path"], "state": "active"},
+                "run": run, "jobs": jobs}
+    snapshot_hash = canonical_sha256(snapshot)
+    receipt = {"status": "passed", "release_id": value["release_id"], "source_revision": rev,
+               "rollout_manifest_sha256": value["rollout_manifest_sha256"],
+               "exercise_started_at": started, "verified_at": verified, "workflow_run_url": url,
+               "evidence_ref": "sha256:" + snapshot_hash, "required_checks": dict.fromkeys(REQUIRED_DAY9_CI, "success"),
+               "native_ci_observations": snapshot, "native_ci_observations_sha256": snapshot_hash,
+               "native_governance_verified": False}
+    return {"required_repository_checks": dict(receipt["required_checks"]), "ci_source_revision": rev,
+            "ci_evidence_sha256": canonical_sha256(receipt), "native_ci_receipt": receipt,
+            "canonical_release_contract": "passed", "release_contract_source_revision": rev,
+            "release_contract_evidence_sha256": "b" * 64}
+
+
 def test_exact_head_ci_and_release_contract_must_be_reported_passed_before_holdout():
     value = manifest()
-    evidence = {
-        "required_repository_checks": {name: "success" for name in {
-            "test-and-build", "Frontend tests and builds", "coworker", "browser-qualification",
-            "PostgreSQL 18 staging compatibility", "governance-audit", "ci-merge-gate",
-        }},
-        "ci_source_revision": value["candidate_revision"],
-        "ci_evidence_sha256": "a" * 64,
-        "canonical_release_contract": "passed",
-        "release_contract_source_revision": value["candidate_revision"],
-        "release_contract_evidence_sha256": "b" * 64,
-    }
+    evidence = _synthetic_source_ci_evidence(value)
     assert source_checks_ok(evidence, value)
     assert not source_checks_ok(dict(evidence, ci_source_revision="c" * 40), value)
     assert not source_checks_ok(dict(evidence, canonical_release_contract="failed"), value)
     failed_job = dict(evidence)
     failed_job["required_repository_checks"] = dict(evidence["required_repository_checks"], coworker="failure")
     assert not source_checks_ok(failed_job, value)
+
+
+@pytest.mark.parametrize("defect", ["missing", "bad-digest", "wrong-release", "wrong-rollout", "wrong-revision",
+                                    "wrong-attempt", "missing-job", "unprotected", "early-gate", "post-freeze"])
+def test_day9_rejects_noncanonical_native_ci_before_holdout(defect):
+    value = manifest()
+    evidence = _synthetic_source_ci_evidence(value)
+    ci = evidence["native_ci_receipt"]
+    snapshot = ci["native_ci_observations"]
+    if defect == "missing":
+        evidence.pop("native_ci_receipt")
+    elif defect == "bad-digest":
+        evidence["ci_evidence_sha256"] = "a" * 64
+    elif defect == "wrong-release":
+        ci["release_id"] = "earlier-release"
+    elif defect == "wrong-rollout":
+        ci["rollout_manifest_sha256"] = "f" * 64
+    elif defect == "wrong-revision":
+        snapshot["run"]["head_sha"] = "f" * 40
+    elif defect == "wrong-attempt":
+        snapshot["jobs"][0]["run_attempt"] = 1
+    elif defect == "missing-job":
+        snapshot["jobs"].pop()
+    elif defect == "unprotected":
+        snapshot["branch"]["protected"] = False
+    elif defect == "early-gate":
+        next(job for job in snapshot["jobs"] if job["name"] == "ci-merge-gate")["started_at"] = "2026-11-11T23:54:00Z"
+    else:
+        ci["verified_at"] = "2026-11-12T00:00:01Z"
+    if defect not in {"missing", "bad-digest"}:
+        # Rehash a semantically invalid original receipt; a hash alone is not proof.
+        digest = canonical_sha256(snapshot)
+        ci["native_ci_observations_sha256"] = digest
+        ci["evidence_ref"] = "sha256:" + digest
+        evidence["ci_evidence_sha256"] = canonical_sha256(ci)
+    assert not source_checks_ok(evidence, value)
+
+
+@pytest.mark.parametrize("action", ["evaluate", "prepare-blind"])
+def test_day9_cli_does_not_read_holdout_without_original_ci(external_dir, monkeypatch, capsys, action):
+    import scripts.ruke_pilot_eval as module
+
+    frozen = manifest()
+    manifest_path = external_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(frozen), encoding="utf-8")
+    evidence = _synthetic_source_ci_evidence(frozen)
+    evidence.pop("native_ci_receipt")
+    evidence.update(manifest_sha256=hashlib.sha256(manifest_path.read_bytes()).hexdigest(), custody={})
+    evidence_path = external_dir / "evidence.json"
+    evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+    # Isolate the source CI gate; no actual custody/readback proof is established.
+    monkeypatch.setattr(module, "custody_receipt_ok", lambda *args: True)
+    monkeypatch.setattr(module, "validate_candidate_readbacks", lambda *args: {"consistent": True})
+    def forbidden_read(*args, **kwargs):
+        pytest.fail("protected holdout read without original CI evidence")
+    monkeypatch.setattr(module, "_exact_checkout_revision", forbidden_read)
+    monkeypatch.setattr(module, "validate_manifest", forbidden_read)
+    assert module.main([action, "--manifest", str(manifest_path), "--evidence", str(evidence_path),
+                        "--heldout", str(external_dir / "never-read.jsonl")]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["qualified"] is False and result["release_authorization"] is False
+    assert "exact-head required CI" in result["error"]
+
 
 def test_custody_receipt_requires_distinct_people_both_read_tests_and_access_proofs():
     receipt = {

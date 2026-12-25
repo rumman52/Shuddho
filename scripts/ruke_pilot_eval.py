@@ -21,6 +21,7 @@ import sys
 import stat
 import unicodedata
 
+from scripts.native_ci_receipt import REQUIRED_DAY9_CI, native_final_ci_ok
 from scripts.pilot_workflow_eval import load_suite
 from scripts.release_contract import pilot_canonical_only_capabilities_disabled
 from scripts.staging_release_evidence import write_private_bytes
@@ -272,12 +273,6 @@ def validate_candidate_identity(manifest: dict, *, require_task_queue: bool = Fa
 
 
 
-REQUIRED_DAY9_CI = {
-    "test-and-build", "Frontend tests and builds", "coworker", "browser-qualification",
-    "PostgreSQL 18 staging compatibility", "governance-audit", "ci-merge-gate",
-}
-
-
 def source_checks_ok(evidence: object, manifest: dict | None = None) -> bool:
     """Require every mandatory check and contract receipt on this exact candidate SHA."""
     if not isinstance(evidence, dict) or not isinstance(manifest, dict):
@@ -288,12 +283,25 @@ def source_checks_ok(evidence: object, manifest: dict | None = None) -> bool:
     if any(checks[name] != "success" for name in REQUIRED_DAY9_CI):
         return False
     revision = manifest.get("candidate_revision")
+    release = manifest.get("release_id")
+    rollout = manifest.get("rollout_manifest_sha256")
+    receipt = evidence.get("native_ci_receipt")
+    if (not isinstance(revision, str) or REV.fullmatch(revision) is None
+            or not isinstance(release, str) or not release.strip()
+            or not isinstance(rollout, str) or SHA.fullmatch(rollout) is None
+            or not native_final_ci_ok(receipt, release, revision, rollout)
+            or checks != receipt["required_checks"]
+            or not timestamp_order_ok(receipt.get("verified_at"), manifest.get("run_started_at"))):
+        return False
+    try:
+        if evidence.get("ci_evidence_sha256") != canonical_sha256(receipt):
+            return False
+    except (EvidenceError, TypeError, ValueError, RecursionError, OverflowError):
+        return False
     return (
         evidence.get("ci_source_revision") == revision
         and evidence.get("canonical_release_contract") == "passed"
         and evidence.get("release_contract_source_revision") == revision
-        and isinstance(evidence.get("ci_evidence_sha256"), str)
-        and SHA.fullmatch(evidence["ci_evidence_sha256"]) is not None
         and isinstance(evidence.get("release_contract_evidence_sha256"), str)
         and SHA.fullmatch(evidence["release_contract_evidence_sha256"]) is not None
     )
