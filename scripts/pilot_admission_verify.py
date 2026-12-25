@@ -88,6 +88,9 @@ def _require_release_decision_snapshot(
     # authenticate the original evidence and the independent approvals.
     scorecard = decision.get("scorecard")
     profile = scorecard.get("day8_selected_profile") if isinstance(scorecard, dict) else None
+    evidence_digest = scorecard.get("qualification_evidence_sha256") if isinstance(scorecard, dict) else None
+    if not isinstance(evidence_digest, str) or not DIGEST.fullmatch(evidence_digest):
+        raise PilotVerificationFailure("Day 10 approval evidence scorecard is absent or invalid.")
     if not isinstance(scorecard, dict) or not all(
         isinstance(scorecard.get(field), str) and DIGEST.fullmatch(scorecard[field])
         for field in ("pilot_capacity_artifact_sha256", "capacity_simulated_measurements_sha256",

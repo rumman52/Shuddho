@@ -142,6 +142,7 @@ def _candidate_identity_base():
         "alembic_revision": "0073_worker_runtime_identity",
         "provider_id": "deepseek",
         "model_id": "synthetic",
+        "task_queue": "synthetic-rukh-staging",
         "prompt_registry_sha256": "3" * 64,
         "tool_registry_sha256": "4" * 64,
         "reviewed_skills_sha256": "5" * 64,
@@ -166,6 +167,8 @@ def _readback_payloads(value):
         "runtime_capabilities": identity["runtime_capabilities"],
         "canonical_only_capabilities": identity["canonical_only_capabilities"],
     }
+    if "task_queue" in identity:
+        common["task_queue"] = identity["task_queue"]
     api = {
         **common, "source_revision": identity["api_source_revision"],
         "build_digest": identity["api_build_digest"],
@@ -3073,3 +3076,44 @@ def test_blind_packet_rejects_candidate_not_qualifying_for_frozen_time_budget(va
                       competitor_identity=bundle["competitor_identity"],
                       candidate_outputs_sha256=bundle["candidate_outputs_sha256"],
                       competitor_outputs_sha256=bundle["competitor_outputs_sha256"])
+
+
+def test_day9_legacy_queue_less_receipt_is_archival_not_qualifying(monkeypatch, tmp_path):
+    import scripts.ruke_pilot_eval as module
+    frozen = manifest()
+    frozen["candidate_identity"].pop("task_queue", None)
+    for role, payload in _readback_payloads(frozen).items():
+        payload.pop("task_queue", None)
+        frozen["candidate_identity"][f"{role}_readback_sha256"] = canonical_sha256(payload)
+    monkeypatch.setattr(module, "external_heldout", lambda *args, **kwargs: [])
+    assert validate_candidate_readbacks(frozen, candidate_readbacks(frozen))["consistent"] is True
+    assert module.validate_manifest(
+        frozen, tmp_path / "private.jsonl", custody_verified=True, allow_legacy=True,
+    ) == []
+    with pytest.raises(EvidenceError, match="task queue"):
+        module.validate_manifest(frozen, tmp_path / "private.jsonl", custody_verified=True)
+
+
+def test_candidate_readbacks_bind_same_observed_task_queue():
+    frozen = manifest()
+    frozen["candidate_identity"]["task_queue"] = "synthetic-rukh-staging"
+    rows = candidate_readbacks(frozen)
+    for role in ("api", "worker"):
+        row = rows[role]
+        row["task_queue"] = "synthetic-rukh-staging"
+        row["readback_sha256"] = canonical_sha256({k: v for k, v in row.items() if k != "readback_sha256"})
+        frozen["candidate_identity"][f"{role}_readback_sha256"] = row["readback_sha256"]
+    assert validate_candidate_readbacks(frozen, rows)["consistent"] is True
+    rows["worker"]["task_queue"] = "synthetic-unrelated-queue"
+    rows["worker"]["readback_sha256"] = canonical_sha256({k: v for k, v in rows["worker"].items() if k != "readback_sha256"})
+    frozen["candidate_identity"]["worker_readback_sha256"] = rows["worker"]["readback_sha256"]
+    with pytest.raises(EvidenceError, match="does not match candidate manifest"):
+        validate_candidate_readbacks(frozen, rows)
+
+
+@pytest.mark.parametrize("invalid", ["", "   ", " spaced", "queue\nname", "a" * 161, True, None])
+def test_invalid_observed_task_queue_rejected(invalid):
+    frozen = manifest()
+    frozen["candidate_identity"]["task_queue"] = invalid
+    with pytest.raises(EvidenceError, match="task queue"):
+        validate_candidate_identity(frozen)

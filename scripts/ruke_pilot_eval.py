@@ -216,8 +216,8 @@ def _readback_digest(value: object) -> str:
     return canonical_sha256(payload)
 
 
-def validate_candidate_identity(manifest: dict) -> dict:
-    """Require the full immutable candidate identity before any holdout is read."""
+def validate_candidate_identity(manifest: dict, *, require_task_queue: bool = False) -> dict:
+    """Validate candidate identity; queue-less historical receipts are archival only."""
     identity = manifest.get("candidate_identity")
     required = {
         "api_source_revision", "worker_source_revision",
@@ -226,8 +226,13 @@ def validate_candidate_identity(manifest: dict) -> dict:
         "reviewed_skills_sha256", "context_budget_bytes", "runtime_capabilities", "canonical_only_capabilities",
         "api_readback_sha256", "worker_readback_sha256", "schema_readback_sha256",
     }
-    if not isinstance(identity, dict) or set(identity) != required:
+    if not isinstance(identity, dict) or set(identity) not in (required, required | {"task_queue"}):
         raise EvidenceError("candidate identity fields are incomplete or unexpected")
+    if require_task_queue or "task_queue" in identity:
+        queue = identity.get("task_queue")
+        if (not isinstance(queue, str) or not 1 <= len(queue) <= 160
+                or queue != queue.strip() or any(not char.isprintable() for char in queue)):
+            raise EvidenceError("candidate task queue must be an observed, bounded nonempty string")
     revision = manifest.get("candidate_revision")
     if (not isinstance(revision, str) or not REV.fullmatch(revision)
             or identity["api_source_revision"] != revision
@@ -371,13 +376,13 @@ def validate_evidence_binding(evidence: object, manifest_sha256: str) -> dict:
         raise EvidenceError("evidence.json is not bound to the exact candidate manifest digest")
     return evidence
 
-def validate_candidate_readbacks(manifest: dict, readbacks: object) -> dict:
+def validate_candidate_readbacks(manifest: dict, readbacks: object, *, require_task_queue: bool = False) -> dict:
     """Check exact API, worker and schema readback equality and canonical digests.
 
     This validates consistency only. The independent operator must authenticate
     each readback against its source system before accepting the receipt.
     """
-    identity = validate_candidate_identity(manifest)
+    identity = validate_candidate_identity(manifest, require_task_queue=require_task_queue)
     if not isinstance(readbacks, dict) or set(readbacks) != {"api", "worker", "schema"}:
         raise EvidenceError("authenticated API, worker and schema readbacks are required")
     common = {
@@ -393,6 +398,8 @@ def validate_candidate_readbacks(manifest: dict, readbacks: object) -> dict:
         "runtime_capabilities": identity["runtime_capabilities"],
         "canonical_only_capabilities": identity["canonical_only_capabilities"],
     }
+    if "task_queue" in identity:
+        common["task_queue"] = identity["task_queue"]
     for role in ("api", "worker"):
         row = readbacks.get(role)
         expected = {
@@ -556,7 +563,7 @@ def validate_manifest(manifest: dict, corpus: Path, *, allow_legacy: bool = Fals
         if (not isinstance(manifest.get("rollout_manifest_sha256"), str)
                 or not SHA.fullmatch(manifest["rollout_manifest_sha256"])):
             raise EvidenceError("missing frozen rollout-manifest digest")
-        validate_candidate_identity(manifest)
+        validate_candidate_identity(manifest, require_task_queue=not allow_legacy)
     else:
         raise EvidenceError("unsupported run manifest schema_version")
     if not timestamp_ok(manifest.get("run_started_at")):

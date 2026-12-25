@@ -176,6 +176,30 @@ def _synthetic_native_governance():
     }
 
 
+def _synthetic_approval_evidence_digest(artifacts):
+    return day10.canonical_sha256({
+        "schema_version": 1, "release_id": RELEASE, "source_revision": REV,
+        "rollout_manifest_sha256": HASH,
+        "evidence": {key: value for key, value in artifacts.items() if key != "approval"},
+    })
+
+
+def _bind_synthetic_approval_evidence(artifacts):
+    # Test-only stand-in for independently signed receipts. Other gate tests
+    # may adjust synthetic evidence without also testing outdated approval.
+    approval = artifacts.get("approval")
+    if not isinstance(approval, dict):
+        return
+    try:
+        digest = _synthetic_approval_evidence_digest(artifacts)
+    except (TypeError, ValueError, OverflowError):
+        return
+    approval["qualification_evidence_sha256"] = digest
+    for role in ("founder_decision", "owner_c_decision"):
+        if isinstance(approval.get(role), dict):
+            approval[role]["qualification_evidence_sha256"] = digest
+
+
 def evidence(schema_revision="0073_worker_runtime_identity"):
     # A schema-v2 release must enumerate every runtime capability (including false).
     capabilities = {key: key in {"coworker", "agent_runtime"}
@@ -361,6 +385,9 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
         observed_after_due_at=RESTORED,
         executions_while_paused=0,
         admitted_executions_while_paused=0,
+        source_artifact_sha256={"day7": "1" * 64, "day8": "2" * 64, "pause": "3" * 64},
+        temporal_trace_sha256="4" * 64, transport_trace_sha256="5" * 64,
+        source_receipts_recomputed=True,
     )
     artifacts["owner_isolation"].update(
         owner_a_ref="synthetic-A",
@@ -370,13 +397,26 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
         both_directions_verified=True,
         denied_resource_types=["documents", "memory", "artifacts", "activity"],
     )
+    isolation = artifacts["owner_isolation"]
+    isolation["case_receipts"] = [
+        {
+            "release_id": RELEASE, "source_revision": REV, "rollout_manifest_sha256": HASH,
+            "actor_owner_ref": actor, "resource_owner_ref": resource_owner, "resource_type": resource_type,
+            "outcome": "allowed" if actor == resource_owner else "denied",
+            "unauthorized_mutation": False, "observed_at": STOPPED,
+            "trace_sha256": hashlib.sha256(f"{actor}:{resource_owner}:{resource_type}".encode()).hexdigest(),
+        }
+        for actor in ("synthetic-A", "synthetic-B")
+        for resource_owner in ("synthetic-A", "synthetic-B")
+        for resource_type in isolation["denied_resource_types"]
+    ]
     _bind_first_run_to_heldout_outcomes(artifacts)
     # Day 9 emits these exact identity/readback fields in the first-run artifact.
     identity = {
         "api_source_revision": REV, "worker_source_revision": REV,
         "api_build_digest": api["build_digest"], "worker_build_digest": worker["build_digest"],
         "alembic_revision": schema["migration_revision"], "provider_id": "deepseek",
-        "model_id": "model-r", "prompt_registry_sha256": "3" * 64,
+        "model_id": "model-r", "task_queue": "synthetic-rukh-staging", "prompt_registry_sha256": "3" * 64,
         "tool_registry_sha256": "4" * 64, "context_budget_bytes": 12_288,
         "reviewed_skills_sha256": day10.canonical_sha256(api["reviewed_skills"]),
         "runtime_capabilities": dict(capabilities),
@@ -385,6 +425,7 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
     common = {
         "release_id": RELEASE, "alembic_revision": identity["alembic_revision"],
         "provider_id": identity["provider_id"], "model_id": identity["model_id"],
+        "task_queue": identity["task_queue"],
         "prompt_registry_sha256": identity["prompt_registry_sha256"],
         "tool_registry_sha256": identity["tool_registry_sha256"],
         "reviewed_skills_sha256": identity["reviewed_skills_sha256"],
@@ -446,14 +487,66 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
         if schema_revision == day10.EXPECTED_SCHEMA_REVISION else None
     )
     artifacts["sli_evidence"] = _synthetic_sli(first)
+    _bind_synthetic_approval_evidence(artifacts)
     return rollout, artifacts
 
 
-def decision(monkeypatch, rollout=None, artifacts=None):
+def decision(monkeypatch, rollout=None, artifacts=None, *, bind_synthetic_approval=True):
     if rollout is None or artifacts is None:
         rollout, artifacts = evidence()
+    if bind_synthetic_approval:
+        _bind_synthetic_approval_evidence(artifacts)
     monkeypatch.setattr(day10, "evaluate_release", lambda *a, **k: {"decision": "GO_CONTROLLED_COHORT"})
     return day10.decide(rollout, HASH, revision=REV, artifacts=artifacts)
+
+
+@pytest.mark.parametrize("mutation", [
+    "missing-envelope", "missing-founder", "wrong-owner", "different-golden", "different-capacity",
+    "different-sli", "different-live-quality",
+])
+def test_final_approval_is_bound_to_exact_qualification_evidence(monkeypatch, mutation):
+    rollout, artifacts = evidence()
+    approval = artifacts["approval"]
+    if mutation == "missing-envelope":
+        approval.pop("qualification_evidence_sha256")
+    elif mutation == "missing-founder":
+        approval["founder_decision"].pop("qualification_evidence_sha256")
+    elif mutation == "wrong-owner":
+        approval["owner_c_decision"]["qualification_evidence_sha256"] = "0" * 64
+    elif mutation == "different-golden":
+        artifacts["golden"]["evidence_ref"] = "synthetic:replacement-golden"
+    elif mutation == "different-capacity":
+        artifacts["pilot_capacity"]["artifact_sha256"]["simulated_report"] = "e" * 64
+    elif mutation == "different-sli":
+        artifacts["sli_evidence"]["report"]["input_sha256"] = "e" * 64
+    else:
+        artifacts["quality"]["evidence_ref"] = "synthetic:replacement-quality"
+    result = decision(monkeypatch, rollout, artifacts, bind_synthetic_approval=False)
+    assert result["decision"] == "STAGING_ONLY"
+    assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]
+
+
+def test_qualification_evidence_fingerprint_can_be_reviewed_before_signing(monkeypatch):
+    rollout, artifacts = evidence()
+    approval = artifacts.pop("approval")
+    before = decision(monkeypatch, rollout, artifacts, bind_synthetic_approval=False)
+    assert before["decision"] == "STAGING_ONLY"
+    digest = before["scorecard"]["qualification_evidence_sha256"]
+    assert digest == _synthetic_approval_evidence_digest(artifacts)
+    artifacts["approval"] = approval
+    after = decision(monkeypatch, rollout, artifacts, bind_synthetic_approval=False)
+    assert after["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert after["scorecard"]["qualification_evidence_sha256"] == digest
+
+
+def test_qualification_evidence_fingerprint_is_order_independent_and_rejects_invalid_values(monkeypatch):
+    rollout, artifacts = evidence()
+    reordered = dict(reversed(list(artifacts.items())))
+    result = decision(monkeypatch, rollout, reordered, bind_synthetic_approval=False)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert result["scorecard"]["qualification_evidence_sha256"] == artifacts["approval"]["qualification_evidence_sha256"]
+    artifacts["invalid_evidence"] = {"numeric": float("nan")}
+    assert day10.qualification_evidence_sha256(artifacts, RELEASE, REV, HASH) is None
 
 
 @pytest.mark.parametrize("mutation", [
@@ -883,6 +976,12 @@ def test_day10_cancellation_requires_real_inference_and_terminal_receipt(monkeyp
         next_due_at="2026-11-16T00:00:00Z",
         observed_after_due_at="2026-11-15T23:59:00Z"), id="observation-before-next-due"),
     pytest.param(lambda a: a["paused_schedule"].update(admitted_executions_while_paused=1), id="admitted-while-paused"),
+    pytest.param(lambda a: a["paused_schedule"].pop("source_artifact_sha256"), id="no-original-receipts"),
+    pytest.param(lambda a: a["paused_schedule"].update(source_receipts_recomputed=False), id="not-recomputed"),
+    pytest.param(lambda a: a["paused_schedule"].pop("temporal_trace_sha256"), id="no-independent-timer-proof"),
+    pytest.param(lambda a: a["paused_schedule"].update(transport_trace_sha256="4" * 64), id="same-timer-transport-proof"),
+    pytest.param(lambda a: a["paused_schedule"].update(paused_at=a["paused_schedule"]["next_due_at"]),
+                 id="pause-not-before-due"),
 ])
 def test_day10_paused_schedule_requires_observed_due_time_and_zero_admissions(monkeypatch, mutation):
     rollout, artifacts = evidence()
@@ -890,6 +989,65 @@ def test_day10_paused_schedule_requires_observed_due_time_and_zero_admissions(mo
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "SOURCE_ONLY"
     assert "operated_paused_schedule" in result["blockers"]
+
+
+@pytest.mark.parametrize("variant", ["valid", "missing-originals", "changed-bytes", "wrong-identity",
+                                     "wrong-schedule", "nonzero-notifications", "early-observation"])
+def test_day10_reconciles_existing_paused_daily_opportunity_receipts(tmp_path, monkeypatch, capsys, variant):
+    from test_staging_day7_two_day_gate import valid_pair
+    first, second, pause = valid_pair()
+    paths = {}
+    def write(key, data):
+        paths[key] = tmp_path / (key + ".json")
+        paths[key].write_text(json.dumps(data) + "\n")
+        return hashlib.sha256(paths[key].read_bytes()).hexdigest()
+
+    rollout_digest = write("rollout", {"release_id": RELEASE})
+    candidate_identity = {"alembic_revision": day10.EXPECTED_SCHEMA_REVISION,
+                          "provider_id": "deepseek", "model_id": "model-r"}
+    write("day9-first-run", {"candidate_identity": candidate_identity})
+    for receipt in (first, second, pause):
+        receipt["release"].update(release_id=RELEASE, source_revision=REV,
+                                  rollout_manifest_sha256=rollout_digest, model_id="model-r")
+        if variant == "wrong-identity":
+            receipt["release"]["source_revision"] = "b" * 40
+    pause["post_pause_observation"]["release"] = deepcopy(pause["release"])
+    if variant == "nonzero-notifications":
+        pause["post_pause_observation"]["new_notification_count"] = 1
+    elif variant == "early-observation":
+        pause["post_pause_observation"]["observed_at"] = "2026-11-14T02:01:00Z"
+    hashes = {"day7": write("pause-day7", first), "day8": write("pause-day8", second),
+              "pause": write("pause-original", pause)}
+    observed = pause["post_pause_observation"]
+    summary = dict(proof(), rollout_manifest_sha256=rollout_digest, schedule_id=pause["temporal_schedule_id"],
+                   paused_at=pause["paused_at"], next_due_at=observed["due_at"],
+                   observed_after_due_at=observed["observed_at"], executions_while_paused=0,
+                   admitted_executions_while_paused=0, source_artifact_sha256=hashes,
+                   temporal_trace_sha256="7" * 64, transport_trace_sha256="8" * 64)
+    if variant == "wrong-schedule":
+        summary["schedule_id"] = "different-schedule"
+    write("paused-schedule", summary)
+    if variant == "changed-bytes":
+        paths["pause-original"].write_text(json.dumps(pause, indent=2))
+
+    def captured(rollout, rollout_hash, *, revision, artifacts):
+        assert variant == "valid"
+        assert artifacts["paused_schedule"]["source_receipts_recomputed"] is True
+        assert artifacts["paused_schedule"]["source_artifact_sha256"] == hashes
+        assert "post_pause_observation" not in artifacts["paused_schedule"]
+        return {"decision": "SOURCE_ONLY", "scorecard": {}}
+
+    monkeypatch.setattr(day10, "decide", captured)
+    args = ["--rollout", str(paths["rollout"]), "--source-revision", REV,
+            "--day9-first-run", str(paths["day9-first-run"]),
+            "--paused-schedule", str(paths["paused-schedule"])]
+    if variant != "missing-originals":
+        for key in ("pause-day7", "pause-day8", "pause-original"):
+            args.extend(["--" + key, str(paths[key])])
+    assert day10.main(args) == 1
+    result = json.loads(capsys.readouterr().out)
+    if variant != "valid":
+        assert "pause" in result["blockers"][0].lower()
 
 
 @pytest.mark.parametrize("mutation", [
@@ -901,6 +1059,26 @@ def test_day10_paused_schedule_requires_observed_due_time_and_zero_admissions(mo
         denied_resource_types=["documents", "artifacts", "activity"]), id="memory-not-tested"),
     pytest.param(lambda a: a["owner_isolation"].update(
         denied_resource_types=["documents", "memory", "activity"]), id="artifacts-not-tested"),
+    pytest.param(lambda a: a["owner_isolation"].pop("case_receipts"), id="summary-only"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"].pop(), id="missing-positive-control"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"].__setitem__(
+        4, deepcopy(a["owner_isolation"]["case_receipts"][0])), id="missing-cross-owner-direction"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][0].update(outcome="denied"), id="all-access-denied"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(outcome="allowed"), id="cross-owner-allowed"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(source_revision="f" * 40), id="different-revision"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(unauthorized_mutation=0), id="nonboolean-mutation-verdict"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(unauthorized_mutation=True), id="mutation-observed"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(
+        trace_sha256=a["owner_isolation"]["case_receipts"][0]["trace_sha256"]), id="duplicate-trace"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(
+        observed_at=(datetime.fromisoformat(NOW) + timedelta(seconds=1)).isoformat()), id="after-proof-review"),
+    pytest.param(lambda a: a["owner_isolation"].update(owner_b_ref="SYNTHETIC-A"), id="owner-alias"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(resource_owner_ref="synthetic-C"),
+                 id="foreign-owner"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(resource_type=[]),
+                 id="invalid-resource"),
+    pytest.param(lambda a: a["owner_isolation"]["case_receipts"][4].update(trace_sha256="missing"),
+                 id="invalid-trace"),
 ])
 def test_day10_owner_isolation_requires_all_resource_classes_and_both_directions(monkeypatch, mutation):
     rollout, artifacts = evidence()
@@ -908,6 +1086,17 @@ def test_day10_owner_isolation_requires_all_resource_classes_and_both_directions
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "SOURCE_ONLY"
     assert "operated_owner_isolation" in result["blockers"]
+
+
+def test_day10_owner_isolation_accepts_complete_bidirectional_matrix(monkeypatch):
+    rollout, artifacts = evidence()
+    cases = artifacts["owner_isolation"]["case_receipts"]
+    assert len(cases) == 16
+    assert sum(row["outcome"] == "allowed" for row in cases) == 8
+    cases.reverse()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert result["pilot_activated"] is False
 
 
 def test_day10_release_decision_cli_help_runs_without_evidence_files():
@@ -3021,3 +3210,36 @@ def test_final_signoff_requires_valid_original_live_suite_generation_time(monkey
     assert result["decision"] == "STAGING_ONLY"
     assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]
     assert result["pilot_authorization_claim"] is None
+
+
+def test_final_runtime_cannot_qualify_legacy_queue_less_identity():
+    rollout, artifacts = evidence()
+    first = artifacts["day9_first_run"]
+    final = artifacts["final_runtime_readbacks"]
+    first["candidate_identity"].pop("task_queue", None)
+    for role in ("api", "worker"):
+        original = first["candidate_readbacks"][role]
+        original.pop("task_queue", None)
+        original["readback_sha256"] = day10.canonical_sha256({
+            k: v for k, v in original.items() if k != "readback_sha256"
+        })
+        first["candidate_identity"][f"{role}_readback_sha256"] = original["readback_sha256"]
+    final["readbacks"] = deepcopy(first["candidate_readbacks"])
+    assert not day10.final_runtime_matches_frozen_day9(
+        first, final, artifacts["api"], artifacts["worker"], artifacts["schema"],
+        artifacts["model"], artifacts["quality"], rollout["capabilities"], RELEASE, REV, HASH,
+    )
+
+
+@pytest.mark.parametrize("role", ["api", "worker"])
+def test_final_observed_queue_drift_is_not_qualifying(monkeypatch, role):
+    rollout, artifacts = evidence()
+    row = artifacts["final_runtime_readbacks"]["readbacks"][role]
+    row["task_queue"] = "synthetic-other-queue"
+    row["readback_sha256"] = day10.canonical_sha256({
+        k: v for k, v in row.items() if k != "readback_sha256"
+    })
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "final_runtime_matches_frozen_day9_identity" in result["blockers"]
+    assert result["pilot_activated"] is False

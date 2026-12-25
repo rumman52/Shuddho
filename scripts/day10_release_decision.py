@@ -301,6 +301,95 @@ def holdout_ok(value: object, release: str, revision: str, digest: str) -> bool:
     return all(counts[cell] == 10 and accepted[cell] >= 9 for cell in CELLS) and sum(accepted.values()) >= 36
 
 
+def paused_schedule_sources_ok(value: dict) -> bool:
+    """Require original API history plus independent timer/transport trace claims."""
+    sources = value.get("source_artifact_sha256")
+    if (value.get("source_receipts_recomputed") is not True or not isinstance(sources, dict)
+            or set(sources) != {"day7", "day8", "pause"}):
+        return False
+    digests = [*sources.values(), value.get("temporal_trace_sha256"), value.get("transport_trace_sha256")]
+    return (all(isinstance(item, str) and DIGEST.fullmatch(item) for item in digests)
+            and len(set(digests)) == len(digests))
+
+
+def recompute_paused_schedule(args: argparse.Namespace, value: object, first_run: object, *,
+                              release: str, revision: str, digest: str) -> dict | None:
+    """Reuse the original Day 7/8 gate without exporting private record IDs."""
+    paths = (args.pause_day7, args.pause_day8, args.pause_original)
+    if value is None and not any(path is not None for path in paths):
+        return None
+    if not isinstance(value, dict) or not all(path is not None for path in paths):
+        raise ValueError("Paused schedule requires the three original Day 7/8 and pause receipts")
+    from scripts.staging_day7_two_day_gate import GateFailure, verify_two_day
+
+    try:
+        first, first_digest = read_json_with_sha(paths[0])
+        second, second_digest = read_json_with_sha(paths[1])
+        pause, pause_digest = read_json_with_sha(paths[2])
+        result = verify_two_day(first, second, pause)
+        hashes = {"day7": first_digest, "day8": second_digest, "pause": pause_digest}
+        identity = first_run.get("candidate_identity") if isinstance(first_run, dict) else None
+        source_identity = result["release"]
+        if (not isinstance(identity, dict)
+                or not bound(source_identity, release, revision, digest)
+                or any(not nonempty_text(identity.get(key)) or source_identity.get(field) != identity[key]
+                       for field, key in (("schema_revision", "alembic_revision"),
+                                          ("model_provider", "provider_id"), ("model_id", "model_id")))
+                or value.get("source_artifact_sha256") != hashes
+                or value.get("schedule_id") != result["temporal_schedule_id"]
+                or result.get("post_pause_zero_admissions_verified") is not True
+                or timestamp(value.get("paused_at")) != timestamp(pause["paused_at"])
+                or timestamp(value.get("next_due_at")) != timestamp(result["paused_opportunity_due_at"])
+                or timestamp(value.get("observed_after_due_at")) != timestamp(result["post_pause_observed_at"])):
+            raise ValueError("Pause source does not match the frozen candidate and summary")
+        verified = {**value, "source_receipts_recomputed": True}
+        if not operated_proof_ok("paused_schedule", verified, release, revision, digest):
+            raise ValueError("Pause proof does not meet the final gate")
+        return verified
+    except (GateFailure, OSError, ValueError, TypeError, KeyError, OverflowError):
+        raise ValueError("Paused schedule original evidence or independent trace binding is invalid") from None
+
+
+def owner_isolation_receipts_ok(value: dict, release: str, revision: str, digest: str) -> bool:
+    """Require individual positive and negative synthetic-owner observations.
+
+    Readable own-owner resources prevent a broken or globally denying service
+    from being mistaken for successful isolation. The private traces still
+    need independent authentication by the operator.
+    """
+    owners = (value.get("owner_a_ref"), value.get("owner_b_ref"))
+    identities = [reviewer_identity(owner) for owner in owners]
+    if None in identities or len(set(identities)) != 2:
+        return False
+    resources = value.get("denied_resource_types")
+    required_resources = {"documents", "memory", "artifacts", "activity"}
+    if (not isinstance(resources, list) or not all(nonempty_text(item) for item in resources)
+            or len(resources) != len(set(resources)) or not required_resources.issubset(resources)):
+        return False
+    expected = {(actor, resource_owner, resource) for actor in owners
+                for resource_owner in owners for resource in resources}
+    cases = value.get("case_receipts")
+    verified_at = timestamp(value.get("verified_at"))
+    if not isinstance(cases, list) or len(cases) != len(expected) or verified_at is None:
+        return False
+    traces = set()
+    for row in cases:
+        if not bound(row, release, revision, digest):
+            return False
+        key = tuple(row.get(field) for field in ("actor_owner_ref", "resource_owner_ref", "resource_type"))
+        trace = row.get("trace_sha256")
+        observed_at = timestamp(row.get("observed_at"))
+        if (not all(isinstance(field, str) for field in key) or key not in expected
+                or row.get("outcome") != ("allowed" if key[0] == key[1] else "denied")
+                or row.get("unauthorized_mutation") is not False
+                or not isinstance(trace, str) or DIGEST.fullmatch(trace) is None or trace in traces
+                or observed_at is None or observed_at > verified_at):
+            return False
+        expected.remove(key)
+        traces.add(trace)
+    return not expected
+
+
 def operated_proof_ok(kind: str, value: object, release: str, revision: str, digest: str) -> bool:
     if not proof_ok(value, release, revision, digest):
         return False
@@ -371,6 +460,7 @@ def operated_proof_ok(kind: str, value: object, release: str, revision: str, dig
     if kind == "paused_schedule":
         return (
             nonempty_text(value.get("schedule_id"))
+            and paused_schedule_sources_ok(value)
             and type(value.get("executions_while_paused")) is int
             and value["executions_while_paused"] == 0
             and type(value.get("admitted_executions_while_paused")) is int
@@ -381,23 +471,15 @@ def operated_proof_ok(kind: str, value: object, release: str, revision: str, dig
                 "next_due_at",
                 "observed_after_due_at",
                 "verified_at",
-                strict_after=frozenset({1}),
+                strict_after=frozenset({0, 1}),
             )
         )
     if kind == "owner_isolation":
-        denied = value.get("denied_resource_types")
-        required_resources = {"documents", "memory", "artifacts", "activity"}
         return (
-            nonempty_text(value.get("owner_a_ref"))
-            and nonempty_text(value.get("owner_b_ref"))
-            and value["owner_a_ref"] != value["owner_b_ref"]
-            and value.get("synthetic_owners_verified") is True
+            value.get("synthetic_owners_verified") is True
             and value.get("cross_owner_denied") is True
             and value.get("both_directions_verified") is True
-            and isinstance(denied, list)
-            and all(isinstance(item, str) for item in denied)
-            and len(denied) == len(set(denied))
-            and required_resources.issubset(set(denied))
+            and owner_isolation_receipts_ok(value, release, revision, digest)
         )
     return False
 
@@ -916,8 +998,8 @@ def final_runtime_matches_frozen_day9(
             or DIGEST.fullmatch(reference[7:]) is None):
         return False
     try:
-        validate_candidate_readbacks(first, first.get("candidate_readbacks"))
-        validate_candidate_readbacks(first, final.get("readbacks"))
+        validate_candidate_readbacks(first, first.get("candidate_readbacks"), require_task_queue=True)
+        validate_candidate_readbacks(first, final.get("readbacks"), require_task_queue=True)
         identity = first["candidate_identity"]
         # Existing live planner/quality collectors explicitly use DeepSeek.
         return (
@@ -932,6 +1014,23 @@ def final_runtime_matches_frozen_day9(
         )
     except (ValueError, TypeError, KeyError, AttributeError):
         return False
+
+
+def qualification_evidence_sha256(artifacts: dict, release: str, revision: str, digest: str) -> str | None:
+    """Fingerprint the exact reviewed qualification inputs, excluding approval itself.
+
+    This is a canonical payload digest, not a signature or a statement that
+    the evidence was independently authenticated. It remains stable when
+    the same inputs are evaluated before and after the separate signoffs.
+    """
+    try:
+        return canonical_sha256({
+            "schema_version": 1, "release_id": release, "source_revision": revision,
+            "rollout_manifest_sha256": digest,
+            "evidence": {key: value for key, value in artifacts.items() if key != "approval"},
+        })
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def reviewed_editor_readback_ok(
@@ -1005,6 +1104,7 @@ def separate_pilot_authorization_ok(
     rollout: dict, final_readbacks: object,
     cancellation: object, paused_schedule: object, owner_isolation: object,
     schema: object, worker: object, model: object, quality: object,
+    qualification_evidence_digest: str | None,
     capacity: object = None, sli_evidence: object = None,
 ) -> bool:
     """Check two distinct, dated *claimed* owner decisions, never signer authenticity.
@@ -1015,6 +1115,9 @@ def separate_pilot_authorization_ok(
     """
     if (not proof_ok(approval, release, revision, digest)
             or approval.get("explicit_separate_authorization") is not True
+            or not isinstance(qualification_evidence_digest, str)
+            or DIGEST.fullmatch(qualification_evidence_digest) is None
+            or approval.get("qualification_evidence_sha256") != qualification_evidence_digest
             or not nonempty_text(approval.get("reference"))
             or type(cohort_limit) is not int or not 5 <= cohort_limit <= 10
             or type(approval.get("max_users")) is not int
@@ -1077,6 +1180,7 @@ def separate_pilot_authorization_ok(
         signoff_at = timestamp(receipt.get("verified_at"))
         if (reviewer_identity(receipt.get("signer_id")) != identity
                 or receipt.get("decision") != "approve_controlled_pilot"
+                or receipt.get("qualification_evidence_sha256") != qualification_evidence_digest
                 or type(receipt.get("max_users")) is not int
                 or receipt["max_users"] != cohort_limit
                 or pilot_authorization_terms(receipt, rollout, now=now) != terms
@@ -1651,6 +1755,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
     # A shared summary receipt cannot substitute for two independent,
     # dated decisions; release authority still requires human authentication.
     approval = artifacts.get("approval")
+    approval_evidence_digest = qualification_evidence_sha256(artifacts, release, revision, rollout_hash)
     approved = separate_pilot_authorization_ok(
         approval, artifacts.get("rollback"), ci, golden,
         release, revision, rollout_hash, cohort_limit,
@@ -1659,6 +1764,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         paused_schedule=artifacts.get("paused_schedule"),
         owner_isolation=artifacts.get("owner_isolation"),
         schema=schema, worker=worker, model=model, quality=artifacts.get("quality"),
+        qualification_evidence_digest=approval_evidence_digest,
         capacity=capacity if capacity_qualified else None,
         sli_evidence=sli if sli_qualified else None,
     )
@@ -1672,6 +1778,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         "rollout_manifest_sha256": rollout_hash,
         "reviewed_skills_sha256": canonical_sha256(reviewed_skills) if skill_readback_ok else None,
         "scorecard": {
+            "qualification_evidence_sha256": approval_evidence_digest,
             "native_governance_sha256": canonical_sha256(ci["native_governance"]) if native_governance_qualified else None,
             "editor_readback_sha256": canonical_sha256(final_readbacks["editor_readback"]) if editor_qualified else None,
             "sli_observations": sli["report"] if sli_qualified else None,
@@ -1727,6 +1834,8 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("sli_report", "sli_input", "sli_definition", "sli_source_receipt", "sli_candidate_manifest",
                  "sli_ingress_source", "sli_admitted_source", "sli_admitted_policy"):
         parser.add_argument("--" + name.replace("_", "-"), type=Path)
+    for name in ("pause_day7", "pause_day8", "pause_original"):
+        parser.add_argument("--" + name.replace("_", "-"), type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     capacity_digest = None
@@ -1748,6 +1857,10 @@ def main(argv: list[str] | None = None) -> int:
                 day9_digest = digest
             elif name == "final_runtime_readbacks":
                 final_readbacks_digest = digest
+        artifacts["paused_schedule"] = recompute_paused_schedule(
+            args, artifacts["paused_schedule"], artifacts["day9_first_run"],
+            release=rollout.get("release_id"), revision=args.source_revision, digest=rollout_digest,
+        )
         artifacts["pilot_capacity"], capacity_digest = recompute_pilot_capacity(args, rollout, rollout_digest)
         artifacts["sli_evidence"], sli_digest = recompute_sli_evidence(args, rollout, rollout_digest)
         result = decide(rollout, rollout_digest, revision=args.source_revision, artifacts=artifacts)
