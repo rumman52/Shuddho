@@ -28,7 +28,7 @@ function visibleAlertText(tree: ReactTestRenderer): string {
   }).flatMap(node => node.children).join(" ");
 }
 
-async function withEditor(options: { search?: string; existing?: boolean; loseMessage?: boolean; loseUpload?: boolean; loseCreate?: boolean; loseLink?: "conversation" | "document"; pauseUpload?: boolean; stale?: "unrelated" | "changed"; unavailableArtifact?: boolean; staleMetadata?: boolean; listedBinaryArtifact?: boolean; listedSourceFile?: boolean; pauseDownload?: boolean; binaryArtifactDetail?: boolean } = {}, run: (fixture: any) => Promise<void>) {
+async function withEditor(options: { accessTier?: "free" | "unknown"; search?: string; existing?: boolean; loseMessage?: boolean; loseUpload?: boolean; loseCreate?: boolean; loseLink?: "conversation" | "document"; pauseUpload?: boolean; stale?: "unrelated" | "changed"; unavailableArtifact?: boolean; staleMetadata?: boolean; listedBinaryArtifact?: boolean; listedSourceFile?: boolean; pauseDownload?: boolean; binaryArtifactDetail?: boolean } = {}, run: (fixture: any) => Promise<void>) {
   const originals = { window: globalThis.window, fetch: globalThis.fetch };
   const proto = CoworkerClient.prototype as unknown as Record<string, unknown>;
   const originalsByMethod = new Map<string, unknown>();
@@ -72,6 +72,10 @@ async function withEditor(options: { search?: string; existing?: boolean; loseMe
   const chat = (id: string, title: string) => ({ id, title, message_sequence: 0, created_at: now, updated_at: now });
   if (options.existing) state.conversations.set(conversationId, chat(conversationId, "Original chat"));
   const methods: Record<string, unknown> = {
+    me: async () => ({ account_id: session.user.id, ...(options.accessTier ? { access: {
+      enabled: true, status: options.accessTier === "unknown" ? "unknown" : "known", tier: options.accessTier,
+      allowed_reply_modes: options.accessTier === "free" ? ["free"] : [], default_reply_mode: options.accessTier === "free" ? "free" : null, can_start_work: false,
+    } } : {}) }),
     runtimeManifest: async () => ({
       capabilities: { conversations: true, artifact_services: true, work_services: true },
       ...(state.staleMetadata ? {} : { editor_route_support: { document_metadata: true, artifact_metadata: true } }),
@@ -135,11 +139,11 @@ async function withEditor(options: { search?: string; existing?: boolean; loseMe
       if (state.loseCreate) { state.loseCreate = false; throw new Error("Conversation response lost"); }
       return structuredClone(record);
     },
-    appendConversationMessage: async (id: string, text: string, key: string, sources: string[]) => {
+    appendConversationMessage: async (id: string, text: string, key: string, sources: string[], intent?: string) => {
       const identity = `${id}:${key}`;
       if (!state.messageKeys.has(identity)) {
         state.appends++;
-        const message = { id: randomUUID(), conversation_id: id, text, sources, sequence: 1, selected_sources: sources.map(resource_id => ({ resource_id })), resource_links: [], assistant_reply: null, created_at: now };
+        const message = { id: randomUUID(), conversation_id: id, text, sources, intent, sequence: 1, selected_sources: sources.map(resource_id => ({ resource_id })), resource_links: [], assistant_reply: null, created_at: now };
         state.messageKeys.set(identity, message); state.messages.set(id, message);
       }
       if (state.loseMessage) { state.loseMessage = false; throw new Error("Message response lost"); }
@@ -206,6 +210,7 @@ test("Writing App links the project-only conversation before navigating", async 
     assert.ok(f.state.destinations[0].resources.some((item: any) => item.resource_type === "conversation" && item.resource_id === id), "new conversation is linked before navigation");
     const saved = [...f.state.documents.values()][0] as any;
     assert.deepEqual(f.state.messages.get(id).sources, [saved.version_id]);
+    assert.equal(f.state.messages.get(id).intent, "work");
     assert.ok(f.state.destinations[0].resources.some((item: any) => item.resource_type === "document" && item.resource_id === saved.id));
   });
 });
@@ -568,3 +573,20 @@ test("Writing App aborts pending private downloads when the editor unmounts", as
   assert.equal(pending?.signal.aborted, true);
   pending?.resolve();
 });
+
+for (const accessTier of ["free", "unknown"] as const) {
+  test(`Writing remains locally editable with ${accessTier} access while new workspace writes stay blocked`, async () => {
+    await withEditor({ accessTier }, async f => {
+      await f.newDocument(); await f.text("বিনামূল্যে স্থানীয় লেখা");
+      assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "বিনামূল্যে স্থানীয় লেখা");
+      assert.equal(f.tree.root.findByProps({ className: "rukh-save-workspace-button" }).props.disabled, true);
+      assert.equal(f.tree.root.findByProps({ className: "rukh-handoff-button" }).props.disabled, true);
+      await f.click("rukh-save-workspace-button");
+      await f.click("rukh-handoff-button");
+      assert.equal(f.state.uploads, 0);
+      assert.equal(f.state.creates, 0);
+      assert.equal(f.state.appends, 0);
+      assert.equal(f.state.destinations.length, 0);
+    });
+  });
+}

@@ -8,6 +8,7 @@ import {
   type SourceDocument,
 } from "./client";
 import NavigationIcon from "./WorkspaceNavigationIcon";
+import { useWorkspaceAccess } from "./workspaceAccess";
 import "./project-workspace.css";
 
 const message = (error: unknown) => error instanceof Error ? error.message : "The project could not be updated.";
@@ -31,6 +32,7 @@ export default function ProjectWorkspace({ client, onCreateModeChange }: {
   client: CoworkerClient;
   onCreateModeChange?: (creating: boolean) => void;
 }) {
+  const { canStartWork } = useWorkspaceAccess();
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [project, setProject] = useState<ProjectDetail | null>(null);
   const [chats, setChats] = useState<ConversationRecord[]>([]);
@@ -105,6 +107,7 @@ export default function ProjectWorkspace({ client, onCreateModeChange }: {
   }
 
   function edit(current: ProjectDetail | null) {
+    if (!canStartWork) return;
     setEditing(true);
     setName(current?.name ?? "");
     setDescription(current?.description ?? "");
@@ -114,7 +117,7 @@ export default function ProjectWorkspace({ client, onCreateModeChange }: {
 
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (busy || !name.trim()) return;
+    if (!canStartWork || busy || !name.trim()) return;
     setBusy(true);
     setError("");
     setNotice("");
@@ -174,7 +177,7 @@ export default function ProjectWorkspace({ client, onCreateModeChange }: {
   }
 
   async function link() {
-    if (!project || !resource || busy) return;
+    if (!canStartWork || !project || !resource || busy) return;
     const [type, id] = resource.split(":");
     if (type !== "conversation" && type !== "document") return;
     setBusy(true);
@@ -210,7 +213,7 @@ export default function ProjectWorkspace({ client, onCreateModeChange }: {
   async function uploadFile(event: ChangeEvent<HTMLInputElement>) {
     const input = event.currentTarget;
     const file = input.files?.[0];
-    if (!file || !project || busy) return;
+    if (!canStartWork || !file || !project || busy) return;
     setBusy(true);
     setError("");
     setNotice("");
@@ -296,7 +299,7 @@ export default function ProjectWorkspace({ client, onCreateModeChange }: {
           {availableFiles.map(item => <option key={item.id} value={"document:" + item.id}>{item.filename}</option>)}
         </optgroup>}
       </select>
-      <button type="button" className="cw-secondary" disabled={busy || !resource} onClick={() => { void link(); }}>Add to project</button>
+      <button type="button" className="cw-secondary" disabled={!canStartWork || busy || !resource} onClick={() => { void link(); }}>Add to project</button>
     </div>
   </section> : null;
 
@@ -317,7 +320,7 @@ export default function ProjectWorkspace({ client, onCreateModeChange }: {
         </label>
         <div className="rukh-project-create-actions">
           <button className="cw-secondary" type="button" disabled={busy} onClick={() => setEditing(false)}>Cancel</button>
-          <button className="cw-primary" type="submit" disabled={busy || !name.trim()}>{busy ? "Creating…" : "Create project"}</button>
+          <button className="cw-primary" type="submit" disabled={!canStartWork || busy || !name.trim()}>{busy ? "Creating…" : "Create project"}</button>
         </div>
       </form>
     </div> : !project ? <>
@@ -326,7 +329,7 @@ export default function ProjectWorkspace({ client, onCreateModeChange }: {
           <h1>Projects</h1>
           <p>Give every idea a place to grow.</p>
         </div>
-        <button className="cw-primary" disabled={loading || Boolean(error)} onClick={() => edit(null)}>+ New project</button>
+        <button className="cw-primary" disabled={!canStartWork || loading || Boolean(error)} onClick={() => edit(null)}>+ New project</button>
       </header>
       {error && <div className="cw-error" role="alert">{error}<button className="cw-text-button" onClick={() => setRevision(value => value + 1)}>Refresh</button></div>}
       {notice && <p className="cw-notice" role="status">{notice}</p>}
@@ -346,14 +349,14 @@ export default function ProjectWorkspace({ client, onCreateModeChange }: {
         <span className="rukh-project-empty-icon"><NavigationIcon name="folder" /></span>
         <h2>Your projects start here</h2>
         <p>Create a project to keep its conversations and source files in one organized space.</p>
-        <button className="cw-primary" disabled={loading} onClick={() => edit(null)}>Create your first project</button>
+        <button className="cw-primary" disabled={!canStartWork || loading} onClick={() => edit(null)}>Create your first project</button>
       </div> : <p className="rukh-project-no-results">No projects match “{search}”. Try another search.</p>}
     </> : <>
       <div className="rukh-project-detail-topbar">
         <button type="button" className="rukh-project-back" onClick={backToProjects}><NavigationIcon name="arrow-left" />All projects</button>
         <div className="rukh-project-detail-actions">
-          <button type="button" className="cw-secondary" disabled={busy} onClick={() => edit(project)}>Edit project</button>
-          <a className="cw-primary" href={"/coworker?project=" + encodeURIComponent(project.id)}>+ New project chat</a>
+          <button type="button" className="cw-secondary" disabled={!canStartWork || busy} onClick={() => edit(project)}>Edit project</button>
+          <a className="cw-primary" href={"/coworker?project=" + encodeURIComponent(project.id)} aria-disabled={!canStartWork} onClick={event => { if (!canStartWork) event.preventDefault(); }}>+ New project chat</a>
           <button type="button" className="rukh-project-danger" disabled={busy} aria-label={"Delete project " + project.name} onClick={() => setConfirmDelete(true)}>Delete project</button>
         </div>
       </div>
@@ -388,7 +391,7 @@ export default function ProjectWorkspace({ client, onCreateModeChange }: {
             </div>
             {recentChats.length > 0 ? <ul className="rukh-project-resource-list">{recentChats.slice(0, 4).map(conversationRow)}</ul> : <div className="rukh-project-empty-inline">
               <span><NavigationIcon name="chat" /></span><strong>No chats yet</strong><p>Start a conversation and keep it with this project.</p>
-              <a href={"/coworker?project=" + encodeURIComponent(project.id)}>+ New project chat</a>
+              <a href={"/coworker?project=" + encodeURIComponent(project.id)} aria-disabled={!canStartWork} onClick={event => { if (!canStartWork) event.preventDefault(); }}>+ New project chat</a>
             </div>}
           </section>
           <section className="rukh-project-panel">
@@ -408,11 +411,11 @@ export default function ProjectWorkspace({ client, onCreateModeChange }: {
         <section className="rukh-project-panel">
           <div className="rukh-project-panel-heading">
             <div><h2>Project chats</h2><p>Start a new conversation or reopen work already connected to this project.</p></div>
-            <a className="cw-primary" href={"/coworker?project=" + encodeURIComponent(project.id)}>+ New project chat</a>
+            <a className="cw-primary" href={"/coworker?project=" + encodeURIComponent(project.id)} aria-disabled={!canStartWork} onClick={event => { if (!canStartWork) event.preventDefault(); }}>+ New project chat</a>
           </div>
           {recentChats.length > 0 ? <ul className="rukh-project-resource-list">{recentChats.map(conversationRow)}</ul> : <div className="rukh-project-empty-inline">
             <span><NavigationIcon name="chat" /></span><strong>No conversations in this project</strong><p>Your new project chats will appear here.</p>
-            <a href={"/coworker?project=" + encodeURIComponent(project.id)}>Start a project chat</a>
+            <a href={"/coworker?project=" + encodeURIComponent(project.id)} aria-disabled={!canStartWork} onClick={event => { if (!canStartWork) event.preventDefault(); }}>Start a project chat</a>
           </div>}
         </section>
         {linkExistingWork}
@@ -421,12 +424,12 @@ export default function ProjectWorkspace({ client, onCreateModeChange }: {
         <section className="rukh-project-panel">
           <div className="rukh-project-panel-heading">
             <div><h2>Project files</h2><p>Keep source documents close to the conversations they support.</p></div>
-            <button type="button" className="cw-primary" disabled={busy} onClick={() => uploadRef.current?.click()}>{busy ? "Uploading…" : "+ Upload file"}</button>
+            <button type="button" className="cw-primary" disabled={!canStartWork || busy} onClick={() => uploadRef.current?.click()}>{busy ? "Uploading…" : "+ Upload file"}</button>
           </div>
-          <input ref={uploadRef} className="rukh-project-sr-only" type="file" aria-label="Upload project file" accept=".txt,.docx,.pdf" onChange={event => { void uploadFile(event); }} disabled={busy} />
+          <input ref={uploadRef} className="rukh-project-sr-only" type="file" aria-label="Upload project file" accept=".txt,.docx,.pdf" onChange={event => { void uploadFile(event); }} disabled={!canStartWork || busy} />
           {projectFiles.length > 0 ? <ul className="rukh-project-resource-list">{projectFiles.map(fileRow)}</ul> : <div className="rukh-project-empty-inline">
             <span><NavigationIcon name="file-text" /></span><strong>No files added yet</strong><p>Upload a TXT, DOCX or PDF source, or link an existing workspace file.</p>
-            <button type="button" onClick={() => uploadRef.current?.click()} disabled={busy}>+ Upload a file</button>
+            <button type="button" onClick={() => uploadRef.current?.click()} disabled={!canStartWork || busy}>+ Upload a file</button>
           </div>}
         </section>
         {linkExistingWork}
@@ -456,7 +459,7 @@ export default function ProjectWorkspace({ client, onCreateModeChange }: {
           <p className="rukh-project-privacy-note">Only you can access this project. Linking a file or conversation does not authorize an Agent to read or act on it.</p>
           <div className="rukh-project-dialog-actions">
             <button className="cw-secondary" type="button" disabled={busy} onClick={() => setEditing(false)}>Cancel</button>
-            <button className="cw-primary" disabled={busy || !name.trim()}>{busy ? "Saving…" : "Save project"}</button>
+            <button className="cw-primary" disabled={!canStartWork || busy || !name.trim()}>{busy ? "Saving…" : "Save project"}</button>
           </div>
         </form>
       </section>

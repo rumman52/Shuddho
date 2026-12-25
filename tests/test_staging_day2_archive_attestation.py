@@ -17,6 +17,8 @@ pytest.importorskip("sqlalchemy", reason="Install coworker extra for staging arc
 from scripts import staging_backup_restore as backup
 from scripts import staging_day2_archive_attestation as attest
 from scripts import staging_object_backup as objects
+from scripts.staging_migration_alignment import source_schema_alignment
+from scripts.staging_release_freeze import EXPECTED_SCHEMA_REVISION
 from services.coworker.storage import LocalObjectStore
 
 
@@ -93,6 +95,90 @@ def test_source_snapshot_and_all_object_bytes_are_bound_to_isolated_targets(tmp_
     assert summary["object_total_bytes"] == expected["byte_size"]
     assert restored_objects == [{"key": expected["key"], "byte_size": expected["byte_size"],
                                  "sha256": expected["sha256"]}]
+
+
+@pytest.mark.parametrize("source_revision", ["0070", EXPECTED_SCHEMA_REVISION])
+def test_fresh_backup_alignment_accepts_current_code_without_relabeling_source(tmp_path, source_revision):
+    state, target, paths, _ = _fixtures(tmp_path)
+    receipt = json.loads(paths[0].read_text())
+    receipt["source"]["revision"] = source_revision
+    receipt["source"]["tables"]["cw_alembic_version"]["sha256"] = _sha(source_revision.encode())
+    receipt["schema_alignment"] = source_schema_alignment(source_revision)
+    paths[0].write_text(json.dumps(receipt))
+
+    summary, inventory, _ = _check(state, target, paths)
+
+    assert summary["source_schema_revision"] == source_revision
+    assert inventory["revision"] == source_revision
+    assert json.loads(paths[0].read_text()) == receipt
+
+
+@pytest.mark.parametrize("change", [
+    {"code_head": "unreviewed_revision"},
+    {"code_head": "0072_merge_0071_heads"},
+    {"status": "current", "source_is_current": True},
+    {"source_is_current": 0},
+    {"release_qualified": True},
+    {"pending_migrations": []},
+    {"pending_migrations": None},
+])
+def test_current_backup_alignment_rejects_unverified_or_inconsistent_graph(tmp_path, change):
+    state, target, paths, _ = _fixtures(tmp_path)
+    receipt = json.loads(paths[0].read_text())
+    receipt["schema_alignment"] = {**source_schema_alignment("0070"), **change}
+    paths[0].write_text(json.dumps(receipt))
+    with pytest.raises(attest.ArchiveAttestationFailure):
+        _check(state, target, paths)
+
+
+def test_current_backup_alignment_requires_complete_pending_migration_evidence(tmp_path):
+    state, target, paths, _ = _fixtures(tmp_path)
+    receipt = json.loads(paths[0].read_text())
+    receipt["schema_alignment"] = source_schema_alignment("0070")
+    del receipt["schema_alignment"]["pending_migrations"]
+    paths[0].write_text(json.dumps(receipt))
+    with pytest.raises(attest.ArchiveAttestationFailure):
+        _check(state, target, paths)
+
+
+def test_historical_receipt_cannot_claim_a_source_newer_than_its_code_head(tmp_path):
+    state, target, paths, _ = _fixtures(tmp_path)
+    receipt = json.loads(paths[0].read_text())
+    receipt["source"]["revision"] = EXPECTED_SCHEMA_REVISION
+    receipt["schema_alignment"]["source_revision"] = EXPECTED_SCHEMA_REVISION
+    paths[0].write_text(json.dumps(receipt))
+    with pytest.raises(attest.ArchiveAttestationFailure):
+        _check(state, target, paths)
+
+
+def test_historical_alignment_keeps_its_original_pending_list(tmp_path):
+    state, target, paths, _ = _fixtures(tmp_path)
+    receipt = json.loads(paths[0].read_text())
+    receipt["schema_alignment"]["pending_migrations"] = [
+        "0071", "0071_project_scoped_goals", "0072_merge_0071_heads",
+        "0073_worker_runtime_identity",
+    ]
+    paths[0].write_text(json.dumps(receipt))
+
+    summary, _, _ = _check(state, target, paths)
+    assert summary["source_schema_revision"] == "0070"
+    assert json.loads(paths[0].read_text()) == receipt
+
+    receipt["schema_alignment"]["pending_migrations"].append(EXPECTED_SCHEMA_REVISION)
+    paths[0].write_text(json.dumps(receipt))
+    with pytest.raises(attest.ArchiveAttestationFailure, match="pending migration"):
+        _check(state, target, paths)
+
+
+def test_backup_alignment_fails_closed_when_migration_graph_cannot_be_read(tmp_path, monkeypatch):
+    state, target, paths, _ = _fixtures(tmp_path)
+
+    def unavailable():
+        raise attest.MigrationAlignmentError("synthetic graph failure")
+
+    monkeypatch.setattr(attest, "migration_graph", unavailable)
+    with pytest.raises(attest.ArchiveAttestationFailure, match="migration graph"):
+        _check(state, target, paths)
 
 
 @pytest.mark.parametrize("changed", [

@@ -10,6 +10,7 @@ import { ErrorBoundary } from "../../web-editor/src/components/ErrorBoundary";
 import { CoworkerClient, isTextArtifact, type Artifact, type CoworkerTask, type ConversationRecord, type SourceDocument } from "../../web-editor/src/coworker/client";
 import { clearEditorDraft, clearEditorOperations, readEditorDraft, readEditorOperation, verifyEditorCopy, writeEditorDraft, writeEditorOperation, type EditorDraftRecord, type SavedEditorCopy } from "./persistence.mjs";
 import { editorCopyFilename, handoffEditorCopy, requireEditorMetadata, saveEditorCopy, type HandoffAttempt, type SaveAttempt } from "./handoff";
+import { resolveWorkspaceAccess, type WorkspaceAccess } from "../../web-editor/src/coworker/workspaceAccess";
 
 type ArtifactItem = { artifact: Artifact; task: CoworkerTask };
 type SavedEditorRecord = SavedEditorCopy & { text: string; verified: boolean };
@@ -132,6 +133,33 @@ export default function App() {
       return current?.user.id === session.user.id ? current.access_token : null;
     },
   ) : null, [auth, session?.user.id]);
+
+  const [accessProfile, setAccessProfile] = useState<{ client: CoworkerClient; access?: WorkspaceAccess } | null>(null);
+  const [accessRevision, setAccessRevision] = useState(0);
+  const workspaceAccess = resolveWorkspaceAccess(accessProfile?.access, Boolean(client && accessProfile?.client === client));
+  const canStartWork = workspaceAccess.canStartWork;
+  useEffect(() => {
+    setAccessProfile(null);
+    if (!client) return;
+    const controller = new AbortController();
+    client.me(controller.signal).then(profile => {
+      if (!controller.signal.aborted) setAccessProfile({ client, access: profile.access });
+    }).catch(() => { /* Account uncertainty never blocks local Writing. */ });
+    return () => controller.abort();
+  }, [client, accessRevision]);
+  useEffect(() => {
+    if (!client) return;
+    let refreshedAt = 0;
+    const refresh = () => {
+      if (Date.now() - refreshedAt < 5000) return;
+      refreshedAt = Date.now();
+      setAccessProfile(null);
+      setAccessRevision(value => value + 1);
+    };
+    const unsubscribe = client.onAccessDenied(refresh);
+    window.addEventListener("focus", refresh);
+    return () => { unsubscribe(); window.removeEventListener("focus", refresh); };
+  }, [client]);
 
   // Private file reads/downloads belong to the currently visible owner and
   // view. Abort during commit, before a late response can start a download.
@@ -715,6 +743,7 @@ export default function App() {
       setDocumentsError("Sign in to AI Coworker before uploading files to your workspace.");
       return;
     }
+    if (!canStartWork) { setDocumentsError("Workspace uploads require verified paid access. Local Writing remains available."); return; }
     if (busy) return;
     setBusy("upload");
     setDocumentsError("");
@@ -747,6 +776,7 @@ export default function App() {
       setSaveError("Sign in to AI Coworker before saving this editor copy to your workspace.");
       return;
     }
+    if (!canStartWork) { setSaveError("Saving a new workspace copy requires verified paid access. You can keep editing locally."); return; }
     if (!editorText.trim()) {
       setSaveStatus("");
       setSaveError("Add text to the editor before saving.");
@@ -804,6 +834,7 @@ export default function App() {
       setHandoffError("Sign in to Coworker in a new tab, then return here. Your editor text will remain in this tab.");
       return;
     }
+    if (!canStartWork) { setHandoffError("Sending this draft to Coworker requires verified paid access. Your text remains in Writing."); return; }
     const content = editorText.trim();
     if (!content) {
       setHandoffError("Add some text to the editor before sending it to Coworker.");
@@ -890,14 +921,15 @@ export default function App() {
                   {saveError && <span className="rukh-editor-save-error" role="alert">{saveError}</span>}
                   {handoffError && <span className="rukh-editor-save-error" role="alert">{handoffError}</span>}
                   <button type="button" className="rukh-save-workspace-button" onClick={() => void saveToWorkspace()}
-                    disabled={!editorText.trim() || Boolean(busy) || saveStatus === "Verifying saved copy…" || (Boolean(savedDocumentId) && saveStatus === "Saved to workspace")}
+                    disabled={!canStartWork || !editorText.trim() || Boolean(busy) || saveStatus === "Verifying saved copy…" || (Boolean(savedDocumentId) && saveStatus === "Saved to workspace")}
                     aria-label="Save editor copy to workspace">
                     {busy === "save" ? "Saving…" : saveStatus === "Verifying saved copy…" ? "Verifying…" : savedDocumentId && saveStatus === "Saved to workspace" ? "Saved" : "Save to workspace"}
                   </button>
-                  <button type="button" className="rukh-handoff-button" onClick={() => void sendToCoworker()} disabled={Boolean(busy) || saveStatus === "Verifying saved copy…"}>
+                  <button type="button" className="rukh-handoff-button" onClick={() => void sendToCoworker()} disabled={!canStartWork || Boolean(busy) || saveStatus === "Verifying saved copy…"}>
                     {busy === "handoff" ? "Sending…" : "Send to AI Coworker ↗"}
                   </button>
                   <a href={coworkerReturnUrl} className="rukh-coworker-link">{originConversationId ? "Return to Coworker" : "AI Coworker"}</a>
+                  {client && !canStartWork && <span role="status">{workspaceAccess.ready ? "Workspace saving and Coworker require paid access." : "Workspace access is not verified. Local Writing remains available."}</span>}
                 </>}
                 {coworkerEnabled && <button
                   type="button"
@@ -982,7 +1014,7 @@ export default function App() {
           </aside>}
           <section className="rukh-document-dashboard" aria-label="Writing Assistant documents" hidden={editorOpen} aria-hidden={mobileLibraryOpen ? true : undefined}>
             <input ref={uploadInputRef} className="rukh-document-upload-input" type="file" accept=".txt,.docx,.pdf"
-              aria-label="Upload a document file" onChange={uploadSourceDocument} />
+              aria-label="Upload a document file" disabled={!canStartWork} onChange={uploadSourceDocument} />
             <header className="rukh-documents-heading">
               <div>
                 <p className="rukh-documents-eyebrow">WRITING ASSISTANT</p>
@@ -993,7 +1025,7 @@ export default function App() {
                 {editorText.trim() && <button type="button" className="rukh-document-button rukh-document-button--quiet" onClick={() => setEditorOpen(true)}>Continue editing</button>}
                 <button type="button" className="rukh-document-button rukh-document-button--primary" onClick={createNewDocument}><span aria-hidden="true">＋</span>New document</button>
                 <button type="button" className="rukh-document-button rukh-document-button--secondary" onClick={() => uploadInputRef.current?.click()}
-                  disabled={!client || authLoading || Boolean(busy)} title={!client ? "Sign in to upload files" : "Upload a document"}><span aria-hidden="true">↑</span>{busy === "upload" ? "Uploading…" : "Upload file"}</button>
+                  disabled={!canStartWork || !client || authLoading || Boolean(busy)} title={!canStartWork ? "Workspace uploads require paid access" : "Upload a document"}><span aria-hidden="true">↑</span>{busy === "upload" ? "Uploading…" : "Upload file"}</button>
               </div>}
             </header>
             {libraryView === "documents" ? (
@@ -1062,7 +1094,7 @@ export default function App() {
                     <p>{documentSearch.trim() ? "Try another search term or clear your search." : client ? "Create a new document or upload a file to start your writing library." : "Create a local draft now, or sign in to upload and access saved workspace files."}</p>
                     {!documentSearch.trim() && <div className="rukh-document-empty-state__actions">
                       <button type="button" className="rukh-document-button rukh-document-button--primary" onClick={createNewDocument}>Create a document</button>
-                      <button type="button" className="rukh-document-button rukh-document-button--secondary" onClick={() => uploadInputRef.current?.click()} disabled={!client || authLoading}>Upload a file</button>
+                      <button type="button" className="rukh-document-button rukh-document-button--secondary" onClick={() => uploadInputRef.current?.click()} disabled={!canStartWork || !client || authLoading}>Upload a file</button>
                     </div>}
                   </div>
                 )}

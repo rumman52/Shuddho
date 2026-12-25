@@ -13,6 +13,7 @@ import pytest
 
 from scripts import staging_preseed_baseline as baseline
 from scripts import staging_object_backup as objects
+from scripts.staging_migration_alignment import source_schema_alignment
 from services.coworker.storage import LocalObjectStore
 
 
@@ -81,6 +82,19 @@ def test_preseed_verifier_proves_entire_empty_baseline_and_matches_source(tmp_pa
     baseline.require_unchanged_source(
         summary, source, fingerprints, source, [],
     )
+
+
+def test_fresh_preseed_receipt_accepts_current_code_and_preserves_original_0070(tmp_path):
+    paths, source, _ = fixture(tmp_path)
+    receipt = json.loads(paths[0].read_text())
+    receipt["schema_alignment"] = source_schema_alignment("0070")
+    paths[0].write_text(json.dumps(receipt))
+
+    summary, inventory = baseline.attest_preseed_baseline(*paths)
+
+    assert summary["source_schema_revision"] == "0070"
+    assert inventory == source
+    assert json.loads(paths[0].read_text()) == receipt
 
 
 @pytest.mark.parametrize("corruption", [

@@ -27,11 +27,12 @@ from .workflow import AgentWorkflow, AgentWorkflowV2, AgentWorkflowV3, ApprovedA
 
 logger = logging.getLogger("shuddho.coworker")
 TRANSIENT_CAPACITY_ERRORS = {"provider_capacity_busy", "workspace_provider_busy"}
+TRANSIENT_ADMISSION_ERRORS = TRANSIENT_CAPACITY_ERRORS | {"entitlement_unavailable"}
 
 
 def _agent_error_is_retryable(error: CoworkerError) -> bool:
     """Keep Temporal retries bounded by each typed error contract."""
-    return error.code in TRANSIENT_CAPACITY_ERRORS or (
+    return error.code in TRANSIENT_ADMISSION_ERRORS or (
         isinstance(error, PlannerFailure) and error.retryable
     )
 
@@ -71,7 +72,10 @@ class AutomationActivities:
                 due_at,
             )
         except CoworkerError as error:
-            raise ApplicationError(error.message, type=error.code, non_retryable=True) from None
+            raise ApplicationError(
+                error.message, type=error.code,
+                non_retryable=error.code != "entitlement_unavailable",
+            ) from None
         except Exception:
             raise ApplicationError("Could not accept the scheduled occurrence.", type="automation_accept_unavailable") from None
         if result.get("state") == "suppressed" and result.get("reason") == "not_due":
@@ -116,7 +120,7 @@ class Activities:
                     await asyncio.to_thread(self.runner.repo.worker_task, task_id)
         except CoworkerError as error:
             retryable = (
-                error.code in TRANSIENT_CAPACITY_ERRORS
+                error.code in TRANSIENT_ADMISSION_ERRORS
                 or isinstance(error, DraftFailure) and error.retryable
             )
             raise ApplicationError(
@@ -267,6 +271,7 @@ class Dispatcher:
         agent = self.container.agent
         run = await asyncio.to_thread(agent.worker_run, run_id)
         if run["state"] not in {"completed", "failed", "cancelled", "needs_input", "blocked"}:
+            await asyncio.to_thread(agent.require_dispatch_access, run_id)
             try:
                 runtime_version = int(run.get("runtime_version", 0))
                 if runtime_version == 3:
@@ -456,6 +461,7 @@ class Dispatcher:
         async def dispatch_task(task_id: str):
             task = await asyncio.to_thread(repo.worker_task, task_id, False)
             if task["state"] not in TERMINAL:
+                await asyncio.to_thread(repo.require_task_dispatch_access, task_id)
                 try:
                     await self.client.start_workflow(
                         (ReportEmailWorkflow.run if task["skill_id"] == "report_email" else

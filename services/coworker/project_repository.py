@@ -7,6 +7,7 @@ from uuid import uuid4
 from sqlalchemy import delete, func, select, update
 from .conversation_repository import ConversationRepository, fingerprint
 from .errors import CoworkerError
+from .access_policy import require_work_access
 from .models import Conversation, Document, Project, ProjectResource, FlyPatchProposal, FlyPatchReview, FlyWorkspaceManifest, GitHubConnectAttempt, GitHubRepositoryBinding, utcnow
 from .repository import iso, not_found
 
@@ -63,6 +64,7 @@ class ProjectRepository:
                 if row.deleted or row.fingerprint != digest:
                     raise CoworkerError("idempotency_conflict", "This request key belongs to another project or a deleted project.", 409)
                 return self._dto(row), False
+            require_work_access(db, self.settings, owner, operation="project.create")
             if db.scalar(select(func.count()).select_from(Project).where(Project.owner_id == owner)) >= 100:
                 raise CoworkerError("project_limit", "This workspace reached its project limit.", 429)
             row = Project(id=str(uuid4()), owner_id=owner, idempotency_key=key, fingerprint=digest, name=request.name,
@@ -104,6 +106,7 @@ class ProjectRepository:
             ConversationRepository._lock_account(db, owner)
             row = self._project(db, owner, project_id, True)
             if row.name == request.name and row.description == request.description: return self._dto(row)
+            require_work_access(db, self.settings, owner, operation="project.edit")
             self._check_revision(row, request.expected_revision)
             row.name, row.description = request.name, request.description
             self._touch(row)
@@ -119,6 +122,7 @@ class ProjectRepository:
             if self._resource(db, owner, kind, resource_id) is None: raise not_found()
             current = db.get(ProjectResource, (project_id, kind, resource_id))
             if current is not None: return self._detail(db, owner, row)
+            require_work_access(db, self.settings, owner, operation="project.link")
             self._check_revision(row, request.expected_revision)
             if db.scalar(select(func.count()).select_from(ProjectResource).where(ProjectResource.project_id == project_id)) >= 1000:
                 raise CoworkerError("project_resource_limit", "This project reached its resource limit.", 429)

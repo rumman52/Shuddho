@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar, copy_context
 import hashlib
 import json
 import uuid
@@ -13,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
@@ -63,6 +64,60 @@ from shared.schemas.python_models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+# Authenticated execution context is copied into queued writing jobs. A profile
+# ID is never used as subscription authority. Local rule/spelling work remains
+# available when identity or entitlement is unavailable.
+_writing_access_context: ContextVar[tuple | None] = ContextVar("writing_access", default=None)
+
+
+async def writing_access_context(request: Request):
+    container = getattr(request.app.state, "coworker", None)
+    enabled = bool(container and container.settings.access_policy_enabled) or os.getenv("SHUDDHO_ACCESS_POLICY_ENABLED", "false").lower() == "true"
+    principal = None
+    auth_error = None
+    if enabled and request.headers.get("authorization"):
+        from services.coworker.auth import require_principal
+        from services.coworker.errors import CoworkerError
+        try:
+            principal = await require_principal(request)
+        except CoworkerError as exc:
+            auth_error = (exc.status_code, exc.code)
+    token = _writing_access_context.set((enabled, container, principal, auth_error))
+    try:
+        yield
+    finally:
+        _writing_access_context.reset(token)
+
+
+def _require_writing_paid_access() -> str | None:
+    context = _writing_access_context.get()
+    enabled = bool(context and context[0]) or os.getenv("SHUDDHO_ACCESS_POLICY_ENABLED", "false").lower() == "true"
+    if not enabled:
+        return None
+    if context is None or context[1] is None:
+        raise HTTPException(503, detail={"code": "entitlement_unavailable", "message": "Writing AI access is temporarily unavailable."})
+    _, container, principal, auth_error = context
+    if auth_error:
+        raise HTTPException(auth_error[0], detail={"code": auth_error[1], "message": "Sign-in verification is unavailable."})
+    if principal is None or principal.expires_at <= int(time.time()):
+        raise HTTPException(401, detail={"code": "sign_in_required", "message": "Sign in to use Writing AI review."})
+    if container.settings.cohort_enforced and principal.account_id not in container.settings.cohort_account_ids:
+        raise HTTPException(403, detail={"code": "cohort_not_enabled", "message": "Writing AI is not enabled for this account yet."})
+    from services.coworker.access_policy import require_chat_access, resolve_entitlement
+    from services.coworker.errors import CoworkerError
+    try:
+        with container.repository.sessions() as db:
+            require_chat_access(resolve_entitlement(db, container.settings, principal.account_id), "premium")
+    except CoworkerError as exc:
+        raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message}) from None
+    return principal.account_id
+
+
+def _writing_job_owner() -> str | None:
+    context = _writing_access_context.get()
+    return context[2].account_id if context and context[2] is not None else None
 
 
 def _load_dotenv_file(path: Path) -> bool:
@@ -515,7 +570,7 @@ def put_api_preferences(payload: ApiPreferences, user_id: str = Query(min_length
     return stored
 
 @app.post("/api/check", response_model=CanonicalCheckResponse)
-def check_canonical(payload: ApiCheckRequest) -> CanonicalCheckResponse:
+def check_canonical(payload: ApiCheckRequest, _access=Depends(writing_access_context)) -> CanonicalCheckResponse:
     normalized = _normalize_api_check_payload(payload)
     all_options = normalized.get("options") or {}
     include_llm = _should_run_llm(all_options)
@@ -559,6 +614,12 @@ def check_canonical(payload: ApiCheckRequest) -> CanonicalCheckResponse:
     if llm_requested and not include_llm and llm_env_mode in {"always", "true"} and llm_mode in {"none", "fast"}:
         llm_mode = "review_candidates"
     llm_allowed, llm_reason = _llm_allowed_on_check(llm_requested)
+    if llm_requested and llm_allowed:
+        try:
+            _require_writing_paid_access()
+        except HTTPException as exc:
+            llm_allowed = False
+            llm_reason = exc.detail["code"]
     ai = AiCheckResponse(provider=config.provider, model=config.model, llm_enabled=config.enabled, configured=config.configured, warnings=list(config.warnings), status="skipped")
     validated_ai: list[dict[str, Any]] = []
     merge_warnings: list[str] = []
@@ -765,7 +826,8 @@ def check_canonical(payload: ApiCheckRequest) -> CanonicalCheckResponse:
 
 
 @app.post("/api/ai/check", response_model=AiCheckResponse)
-def ai_check(payload: AiCheckRequest) -> AiCheckResponse:
+def ai_check(payload: AiCheckRequest, _access=Depends(writing_access_context)) -> AiCheckResponse:
+    _require_writing_paid_access()
     request_id = datetime.now(timezone.utc).isoformat()
     logger.info("CHECK_START request_id=%s text_length=%s includeLLM=%s asyncLLM=%s mode=%s", request_id, len(payload.text), True, False, "review_candidates")
     return _run_ai_check(payload.text, request_id)
@@ -780,17 +842,20 @@ class LlmReviewRequest(BaseModel):
 
 
 @app.post("/api/llm/review")
-def create_llm_review(payload: LlmReviewRequest) -> dict:
+def create_llm_review(payload: LlmReviewRequest, _access=Depends(writing_access_context)) -> dict:
     return _create_llm_review_job(payload.text, payload.language, payload.local_suggestions, payload.mode, payload.request_id)
 
 
 @app.get("/api/llm/review/{job_id}")
-def get_llm_review(job_id: str) -> dict:
+def get_llm_review(job_id: str, _access=Depends(writing_access_context)) -> dict:
     _cleanup_llm_jobs()
     with llm_jobs_lock:
         job = llm_jobs.get(job_id)
         if job:
-            normalized = dict(job)
+            context = _writing_access_context.get()
+            if context and context[0] and (not _writing_job_owner() or job.get("_access_owner") != _writing_job_owner()):
+                raise HTTPException(404, detail="Review job not found.")
+            normalized = {key: value for key, value in job.items() if not key.startswith("_access_")}
             normalized["status"] = _normalize_job_status(str(normalized.get("status") or normalized.get("llm_status") or "running"))
             normalized["llm_status"] = _normalize_job_status(str(normalized.get("llm_status") or normalized["status"]))
             return normalized
@@ -1335,6 +1400,7 @@ def _canonical_llm_job_payload(
     return payload
 
 def _run_provider_chain(config: Any, text: str, request_id: str, sentences: list[dict[str, Any]], local_suggestions: list[dict[str, Any]], candidates: list[dict[str, Any]], timeout: float) -> dict[str, Any]:
+    _require_writing_paid_access()
     started = time.monotonic()
     total_deadline = max(1.0, float(timeout))
     primary_env = "SHUDDHO_DEEPSEEK_TIMEOUT_SECONDS" if config.provider == "deepseek" else "SHUDDHO_GEMMA_TIMEOUT_SECONDS"
@@ -1356,6 +1422,7 @@ def _run_ai_check(
     local_suggestions: list[dict[str, Any]] | None = None,
     timeout_seconds: float | None = None,
 ) -> AiCheckResponse:
+    _require_writing_paid_access()
     config = resolve_llm_config(os.environ)
     base = {"provider": config.provider, "model": config.model, "llm_enabled": config.enabled, "configured": config.configured, "warnings": list(config.warnings), "status": config.status if config.status != "completed" else "attempted"}
     if not config.enabled:
@@ -1418,9 +1485,12 @@ def _update_llm_job(job_id: str, patch: dict[str, Any]) -> None:
 
 
 def _create_llm_review_job(text: str, language: str, local_suggestions: list[dict], mode: str, request_id: str | None = None) -> dict:
+    owner = _require_writing_paid_access()
     request_id = request_id or datetime.now(timezone.utc).isoformat()
     config = resolve_llm_config(os.environ)
     active_key = _active_job_key(text, local_suggestions, config.provider, config.model, config.fallback_provider, config.fallback_model, mode)
+    if owner is not None:
+        active_key = owner + ":" + active_key
     with llm_jobs_lock:
         existing_id = llm_active_job_keys.get(active_key)
         existing = llm_jobs.get(existing_id or "") if existing_id else None
@@ -1451,10 +1521,13 @@ def _create_llm_review_job(text: str, language: str, local_suggestions: list[dic
         timings={"queue_ms": 0, "llm_ms": 0, "total_ms": 0},
     )
     job.update({"created_at": now, "updated_at": now, "created_at_iso": _now_iso(), "updated_at_iso": _now_iso(), "request_id": request_id, "mode": mode, "language": language, "candidate_count": len(candidates), "active_key": active_key})
+    if owner is not None:
+        job["_access_owner"] = owner
     with llm_jobs_lock:
         llm_jobs[job_id] = job
         llm_active_job_keys[active_key] = job_id
-    future = llm_executor.submit(_run_llm_job, job_id, text, candidates, local_suggestions, request_id)
+    execution_context = copy_context()
+    future = llm_executor.submit(execution_context.run, _run_llm_job, job_id, text, candidates, local_suggestions, request_id)
     future.add_done_callback(lambda fut, jid=job_id, rid=request_id: _llm_job_done_callback(jid, rid, fut))
     return {k: job[k] for k in ("job_id", "status", "llm_status", "llm_requested", "llm_attempted", "llm_used", "llm_provider", "llm_model", "llm_response_mode", "suggestions", "local_suggestion_count", "ai_suggestion_count", "ai_raw_suggestion_count", "ai_valid_suggestion_count", "ai_rejected_suggestion_count", "rejected_ai_suggestion_count", "ai_empty_reason", "correctedText", "documentAssessment", "warnings", "usage", "timings", "provider_attempts", "llm") } | {"estimated_seconds": 3, "candidate_count": len(candidates)}
 

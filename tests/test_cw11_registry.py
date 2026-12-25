@@ -1104,7 +1104,7 @@ def test_worker_registration_persists_complete_release_identity(container):
         if item["id"] == worker_id
     )
     assert len(row["build_digest"]) == 64
-    assert row["schema_revision"] == "0073_worker_runtime_identity"
+    assert row["schema_revision"] == "0074_chat_access_and_capacity"
     assert row["model_provider"] == container.settings.chat_provider
     assert row["model_id"] == container.settings.deepseek_model
     assert len(row["runtime_identity_sha256"]) == 64

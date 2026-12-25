@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from .config import Settings
 from .errors import CoworkerError
+from .access_policy import require_work_access
 from .fly_code_schemas import FlyWorkspaceFileInput
 from .github_app import safe_repository_path
 from .models import (
@@ -357,6 +358,7 @@ class FlyWorkspaceService:
             same_manifest = manifest is not None and manifest.sha256 == manifest_sha
             if current_revision != payload.expected_revision and not (same_manifest and payload.expected_revision < current_revision):
                 raise CoworkerError("fly_workspace_revision_conflict", "The Fly workspace changed. Reload it before syncing.", 409)
+            require_work_access(db, self.settings, owner, operation="fly.workspace_sync")
             candidate = FlyWorkspaceManifest(
                 owner_id=owner, project_id=project_id, repository=payload.repository,
                 branch=payload.branch, commit_sha=payload.commit_sha, files=files, sha256=manifest_sha,

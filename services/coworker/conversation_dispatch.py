@@ -22,6 +22,7 @@ from .agent_schemas import AgentRunCreate
 from .conversation_context import require_current_selected_sources
 from .conversation_task_briefs import ConversationTaskBriefService
 from .errors import CoworkerError
+from .access_policy import require_work_access
 from .memory_repository import require_current_memory_pins
 from .task_brief_schemas import MEMORY_BOUND_BRIEF_VERSION, MemoryPin, TaskBriefMemorySelection, TaskBrief
 from .models import (
@@ -223,6 +224,7 @@ class ConversationDispatchService:
                     )
                 return {"run_id": run.id, "state": run.state, "message_id": message.id,
                         "conversation_id": conversation.id, "replayed": True}, False
+            require_work_access(db, self.settings, owner, operation="conversation.work_dispatch")
             if conversation.message_sequence != expected_sequence or message.sequence != expected_sequence:
                 raise CoworkerError(
                     "conversation_revision_conflict", "The conversation changed. Review the latest message.", 409,
@@ -429,6 +431,7 @@ class ConversationDispatchService:
                     "Agent instructions changed. Refresh the task before steering again.",
                     409,
                 )
+            require_work_access(db, self.settings, owner, operation="agent.steer")
             history = list(run.steering_instructions or [])
             if len(history) >= 20 or sum(
                 len(str(item.get("instruction", "")).encode("utf-8")) for item in history

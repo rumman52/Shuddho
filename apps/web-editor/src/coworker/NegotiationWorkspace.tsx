@@ -1,3 +1,4 @@
+import { useWorkspaceAccess } from "./workspaceAccess";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   CoworkerClient,
@@ -43,6 +44,7 @@ const parseTerms = (value: string): NegotiationOfferTerm[] => {
 };
 
 export default function NegotiationWorkspace({ client, reviewAction }: { client: CoworkerClient; reviewAction: (action: ExternalAction) => void }) {
+  const { canStartWork } = useWorkspaceAccess();
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [cases, setCases] = useState<NegotiationCase[]>([]);
   const [proposalsEnabled, setProposalsEnabled] = useState(false);
@@ -121,6 +123,7 @@ export default function NegotiationWorkspace({ client, reviewAction }: { client:
   }
 
   async function run(name: string, operation: () => Promise<void>) {
+    if (!canStartWork && !["paused", "closed", "cancelled", "dismiss-proposal-", "review-promoted-", "record-promoted-"].some(prefix => name === prefix || name.startsWith(prefix))) return;
     if (busy) return;
     setBusy(name);
     setError("");
@@ -267,7 +270,7 @@ export default function NegotiationWorkspace({ client, reviewAction }: { client:
       <label>Subject<input value={subject} required maxLength={300} onChange={event => setSubject(event.target.value)} /></label>
       <label>Objective<textarea rows={3} value={objective} required maxLength={4000} onChange={event => setObjective(event.target.value)} /></label>
       <label>User limits<textarea rows={4} value={limits} onChange={event => setLimits(event.target.value)} placeholder={"at_most | Price | USD 5,000\nat_most | Delivery | 30 days"} /><small>One limit per line. Comparisons: at_most, at_least, exact, avoid.</small></label>
-      <button className="cw-primary" type="submit" disabled={Boolean(busy) || !connectionId}>Create case</button>
+      <button className="cw-primary" type="submit" disabled={!canStartWork || Boolean(busy) || !connectionId}>Create case</button>
     </form>
 
     {cases.length > 0 && <label>Saved cases<select value={selected?.id ?? ""} onChange={event => setSelectedId(event.target.value)}>
@@ -289,10 +292,10 @@ export default function NegotiationWorkspace({ client, reviewAction }: { client:
         <label>Subject<input value={editSubject} maxLength={300} onChange={event => setEditSubject(event.target.value)} /></label>
         <label>Objective<textarea rows={3} value={editObjective} maxLength={4000} onChange={event => setEditObjective(event.target.value)} /></label>
         <label>User limits<textarea rows={4} value={editLimits} onChange={event => setEditLimits(event.target.value)} /></label>
-        <button className="cw-secondary" type="button" disabled={Boolean(busy)} onClick={saveCase}>Save strategy</button>
+        <button className="cw-secondary" type="button" disabled={!canStartWork || Boolean(busy)} onClick={saveCase}>Save strategy</button>
         {selected.state === "active"
           ? <button className="cw-secondary" type="button" disabled={Boolean(busy)} onClick={() => transition("paused")}>Pause</button>
-          : <button className="cw-secondary" type="button" disabled={Boolean(busy)} onClick={() => transition("active")}>Resume</button>}
+          : <button className="cw-secondary" type="button" disabled={!canStartWork || Boolean(busy)} onClick={() => transition("active")}>Resume</button>}
         <button className="cw-secondary" type="button" disabled={Boolean(busy)} onClick={() => transition("closed")}>Close</button>
         <button className="cw-text-button" type="button" disabled={Boolean(busy)} onClick={() => transition("cancelled")}>Cancel case</button>
       </>}
@@ -304,7 +307,7 @@ export default function NegotiationWorkspace({ client, reviewAction }: { client:
           <option value="proposal">Proposal</option><option value="counteroffer">Counteroffer</option><option value="response">Response</option>
         </select></label>
         <label>Language<input value={proposalLanguage} maxLength={35} onChange={event => setProposalLanguage(event.target.value)} /></label>
-        <button className="cw-secondary" type="button" disabled={Boolean(busy)} onClick={generateProposal}>Prepare draft</button>
+        <button className="cw-secondary" type="button" disabled={!canStartWork || Boolean(busy)} onClick={generateProposal}>Prepare draft</button>
         <p className="cw-fineprint">Generated drafts are nonbinding suggestions. They cannot send email, accept terms, choose an account, or approve an external action. When separately enabled, you may explicitly promote the exact reviewed draft into an immutable commitment preview.</p>
       </div>}
       {selected.proposals.length === 0 ? <p>No reviewable drafts saved yet.</p> : <ol>
@@ -316,7 +319,7 @@ export default function NegotiationWorkspace({ client, reviewAction }: { client:
           <small>Case revision {item.case_revision} · history #{item.history_sequence} · expires {new Date(item.expires_at).toLocaleString()}</small>
           {item.risk_notes.length > 0 && <ul>{item.risk_notes.map(note => <li key={note}>{note}</li>)}</ul>}
           {item.state === "suggested" && <>
-            {promotionEnabled && item.terms.length > 0 && <button className="cw-secondary" type="button" disabled={Boolean(busy)} onClick={() => promoteProposal(item.id)}>Prepare commitment preview</button>}
+            {promotionEnabled && item.terms.length > 0 && <button className="cw-secondary" type="button" disabled={!canStartWork || Boolean(busy)} onClick={() => promoteProposal(item.id)}>Prepare commitment preview</button>}
             <button className="cw-text-button" type="button" disabled={Boolean(busy)} onClick={() => dismissProposal(item.id)}>Dismiss draft</button>
           </>}
           {item.state === "promoted" && item.promoted_action_id && <>
@@ -348,7 +351,7 @@ export default function NegotiationWorkspace({ client, reviewAction }: { client:
         </select></label>
         <label>Summary<textarea rows={3} required maxLength={4000} value={offerSummary} onChange={event => setOfferSummary(event.target.value)} /></label>
         <label>Terms<textarea rows={4} value={offerTerms} onChange={event => setOfferTerms(event.target.value)} placeholder={"Price=USD 5,100\nDelivery=28 days"} /><small>One term per line as Name=Value.</small></label>
-        <button className="cw-secondary" type="submit" disabled={Boolean(busy)}>Record offer</button>
+        <button className="cw-secondary" type="submit" disabled={!canStartWork || Boolean(busy)}>Record offer</button>
         <p className="cw-fineprint">Recording history never sends a message. Binding commitments still require the existing immutable action preview and explicit approval.</p>
       </form>}
     </div>}

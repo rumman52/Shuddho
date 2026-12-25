@@ -6,6 +6,7 @@ from uuid import uuid4
 from sqlalchemy import select
 
 from .action_registry import stable_digest
+from .access_policy import require_work_access
 from .errors import CoworkerError
 from .models import (
     Transaction,
@@ -222,6 +223,8 @@ class TravelQuoteService:
 
         intent = self._intent(owner, transaction_id)
         quote = TravelQuoteRequest.model_validate(dict(intent.quote))
+        with self.sessions() as db:
+            require_work_access(db, self.settings, owner, operation="travel.verify")
         observation = await verifier.verify_quote(
             provider_quote_id=quote.provider_quote_id,
             travel_kind=quote.travel_kind,
@@ -582,6 +585,7 @@ class TravelQuoteService:
                     409,
                 )
 
+            require_work_access(db, self.settings, owner, operation="travel.bind")
             row = TravelBookingBinding(
                 id=str(uuid4()),
                 transaction_id=transaction.id,

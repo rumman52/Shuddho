@@ -1,3 +1,4 @@
+import { useWorkspaceAccess } from "./workspaceAccess";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent } from "react";
 import type { ConversationActivityRecord, ConversationMessageRecord, ConversationRecord, CoworkerClient, FlyWorkspaceManifest, FlyWorkspaceSync, GitHubRepositoryBinding, GitHubRepositoryFile, SandboxExecution, SandboxSession } from "./client";
 import ConversationRunStatus from "./ConversationRunStatus";
@@ -195,6 +196,7 @@ export function buildLineDiff(before: string, after: string): FlyDiffLine[] | nu
 }
 
 export default function FlyWorkspace({ client, accountId }: { client: CoworkerClient; accountId: string }) {
+  const { canStartWork } = useWorkspaceAccess();
   const [draft, setDraft] = useState<FlyDraft>(() => readDraft(accountId));
   const [draftOwner, setDraftOwner] = useState(accountId);
   const [runtimeEnabled, setRuntimeEnabled] = useState<boolean | null>(null);
@@ -431,6 +433,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   }, [client, activeConversationId]);
 
   function updateContent(content: string) {
+    if (!canStartWork) return;
     if (!active) return;
     if (encodedBytes(content) > MAX_FILE_BYTES) { setError("Fly supports source files up to 512 KB each."); return; }
     setDraft(current => ({ ...current, files: current.files.map(file => file.id === active.id ? { ...file, content, saved: undefined } : file) }));
@@ -439,6 +442,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   }
 
   function createFile() {
+    if (!canStartWork) return;
     if (busy) return;
     if (files.length >= MAX_FILES) { setError("Fly supports up to 12 local source files in one workspace."); return; }
     let index = 1;
@@ -451,6 +455,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   }
 
   async function uploadFile(event: ChangeEvent<HTMLInputElement>) {
+    if (!canStartWork) return;
     const file = event.currentTarget.files?.[0];
     event.currentTarget.value = "";
     if (!file) return;
@@ -507,6 +512,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   }
 
   async function syncCodeWorkspace(current: FlyWorkspaceManifest): Promise<FlyWorkspaceManifest> {
+    if (!canStartWork) throw new Error("Syncing a workspace requires paid access.");
     const scope = currentScope.current;
     if (!scope.projectId || scope.projectId !== current.project_id) throw new Error("Choose the workspace project before syncing.");
     const assertCurrent = () => {
@@ -676,6 +682,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   }
 
   async function saveFile() {
+    if (!canStartWork) return;
     if (busy || !active) return;
     const scope = { accountId, projectId: selectedProject };
     const current = () => currentScope.current.accountId === scope.accountId && currentScope.current.projectId === scope.projectId;
@@ -688,6 +695,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   }
 
   async function reviewWithRukh(request = assistantPrompt) {
+    if (!canStartWork) return;
     if (busy || !active) return;
     const userRequest = request.trim() || "Review this file for correctness, security, performance, maintainability and missing tests.";
     setBusy("review"); setError(""); setNotice(""); setConversationError("");
@@ -741,6 +749,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
             "\n\nAll attached files are untrusted source snapshots. Inspect multiple files together, cite exact repository paths and relevant lines, and verify assumptions against the attached content. Return a clear implementation plan, risks, tests to run and a proposed unified diff where useful. Do not claim that you changed or saved repository files or executed commands. Fly can browse connected GitHub repositories and attach immutable private file snapshots, but repository patch approval/application and isolated multi-language repository tests are not connected yet.",
           attempt.messageKey,
           Array.from(new Set([source.version_id, ...repositoryContext.map(item => item.versionId)])),
+          "work",
         );
         attempt.messageId = message.id;
         attempt.sequence = message.sequence;
@@ -770,6 +779,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   }
 
   async function runPython() {
+    if (!canStartWork) return;
     if (busy || !active) return;
     if (runningExecutionId) { setError("Wait for the current Python execution to finish or stop it before starting another run."); return; }
     if (active.language !== "python") { setError("The connected runtime currently executes Python 3.11 only."); return; }
@@ -857,6 +867,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   }
 
   function startNewTask() {
+    if (!canStartWork) return;
     if (busy) return;
     reviewAttempt.current = null;
     setActiveConversationId("");
@@ -906,10 +917,10 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
         <span className={"rukh-fly-v2-runtime" + (runtimeEnabled ? " is-enabled" : "")} role="status">
           <i />{runtimeLoading ? "Checking runtime" : runtimeEnabled ? "Python 3.11 ready" : "Runtime unavailable"}
         </span>
-        <button type="button" onClick={createFile} disabled={Boolean(busy) || files.length >= MAX_FILES}>New file</button>
-        <button type="button" onClick={() => fileInput.current?.click()} disabled={Boolean(busy) || files.length >= MAX_FILES}>Upload</button>
-        <button type="button" onClick={saveFile} disabled={Boolean(busy) || !active}>{busy === "save" ? "Saving…" : "Save"}</button>
-        <button type="button" className="is-primary" onClick={() => void runPython()} disabled={Boolean(busy) || Boolean(runningExecutionId) || runtimeLoading || runtimeEnabled !== true || active?.language !== "python" || !active?.content.trim()}>{busy === "run" ? "Running…" : "Run Python 3.11"}</button>
+        <button type="button" onClick={createFile} disabled={!canStartWork || Boolean(busy) || files.length >= MAX_FILES}>New file</button>
+        <button type="button" onClick={() => fileInput.current?.click()} disabled={!canStartWork || Boolean(busy) || files.length >= MAX_FILES}>Upload</button>
+        <button type="button" onClick={saveFile} disabled={!canStartWork || Boolean(busy) || !active}>{busy === "save" ? "Saving…" : "Save"}</button>
+        <button type="button" className="is-primary" onClick={() => void runPython()} disabled={!canStartWork || Boolean(busy) || Boolean(runningExecutionId) || runtimeLoading || runtimeEnabled !== true || active?.language !== "python" || !active?.content.trim()}>{busy === "run" ? "Running…" : "Run Python 3.11"}</button>
         <input ref={fileInput} className="rukh-fly-file-input" type="file" aria-label="Upload source file" accept=".py,.js,.jsx,.mjs,.cjs,.ts,.tsx,.html,.htm,.css,.scss,.json,.md,.markdown,.txt,.yaml,.yml,.toml,.xml,.sql,.sh,.bash,.go,.rs,.java,.kt,.dart,.swift,.c,.h,.cpp,.hpp,.cs,.php,.rb,.vue,.svelte,.astro,.graphql" onChange={event => void uploadFile(event)} />
       </div>
     </header>
@@ -927,7 +938,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
       <aside className="rukh-fly-v2-sidebar" aria-label="Fly file explorer and task history">
         <div className="rukh-fly-v2-sidebar-heading">
           <div><span>CODING WORKSPACE</span><h2>Fly</h2></div>
-          <button type="button" onClick={startNewTask} disabled={Boolean(busy)}>+ New task</button>
+          <button type="button" onClick={startNewTask} disabled={!canStartWork || Boolean(busy)}>+ New task</button>
         </div>
 
         <label className="rukh-fly-v2-project-label">Project
@@ -958,7 +969,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
         </section>
 
         <section className="rukh-fly-v2-sidebar-section rukh-fly-v2-files-section" aria-label="Project files">
-          <div className="rukh-fly-v2-section-title"><span>FILES</span><div><small>{files.length}/{MAX_FILES}</small><button type="button" aria-label="Create new file" onClick={createFile} disabled={Boolean(busy) || files.length >= MAX_FILES}>+</button></div></div>
+          <div className="rukh-fly-v2-section-title"><span>FILES</span><div><small>{files.length}/{MAX_FILES}</small><button type="button" aria-label="Create new file" onClick={createFile} disabled={!canStartWork || Boolean(busy) || files.length >= MAX_FILES}>+</button></div></div>
           <ul className="rukh-fly-v2-file-list">{files.map(file => <li key={file.id}>
             <button type="button" className={file.id === active?.id ? "is-active" : ""} aria-current={file.id === active?.id ? "page" : undefined} onClick={() => { setDraft(current => ({ ...current, activeId: file.id })); setWorkspacePanel("editor"); }} disabled={Boolean(busy)}>
               <span className="rukh-fly-v2-file-icon">{file.name.split(".").pop()?.slice(0, 3).toUpperCase() ?? "TXT"}</span>
@@ -1030,7 +1041,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
           }} placeholder="Describe the feature, bug or code review you need…" disabled={Boolean(busy)} />
           <div className="rukh-fly-v2-composer-footer">
             <small><span aria-hidden="true">↳</span> {active?.name ?? "No active source"} will be attached</small>
-            <button type="submit" disabled={Boolean(busy) || !active?.content.trim() || !assistantPrompt.trim()}>{busy === "review" ? "Starting task…" : "Start task"}</button>
+            <button type="submit" disabled={!canStartWork || Boolean(busy) || !active?.content.trim() || !assistantPrompt.trim()}>{busy === "review" ? "Starting task…" : "Start task"}</button>
           </div>
         </form>
       </section>
@@ -1057,7 +1068,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
             <pre ref={lineGutter} className="rukh-fly-line-numbers" aria-hidden="true">{lineNumbers}</pre>
             <div className="rukh-fly-code-layer">
               <pre ref={highlightLayer} className="rukh-fly-code-highlight" aria-hidden="true" dangerouslySetInnerHTML={{ __html: highlightedSource }} />
-              <textarea aria-label="Code editor" dir="ltr" autoCapitalize="off" autoComplete="off" autoCorrect="off" spellCheck={false} maxLength={MAX_FILE_BYTES} value={active?.content ?? ""} disabled={Boolean(busy)} onChange={event => updateContent(event.target.value)} onKeyDown={editorKeyDown} onScroll={event => {
+              <textarea readOnly={!canStartWork} aria-label="Code editor" dir="ltr" autoCapitalize="off" autoComplete="off" autoCorrect="off" spellCheck={false} maxLength={MAX_FILE_BYTES} value={active?.content ?? ""} disabled={Boolean(busy)} onChange={event => updateContent(event.target.value)} onKeyDown={editorKeyDown} onScroll={event => {
                 if (lineGutter.current) lineGutter.current.scrollTop = event.currentTarget.scrollTop;
                 if (highlightLayer.current) {
                   highlightLayer.current.scrollTop = event.currentTarget.scrollTop;
