@@ -1195,3 +1195,25 @@ test("admitted steering is acknowledged when refresh fails", async () => {
     assert.match(JSON.stringify(tree.toJSON()), /Activity unavailable/);
   }, data, {}, "?conversation=conversation-1");
 });
+
+
+test("admitted cancellation is acknowledged when refresh fails", async () => {
+  const data = fixture([{ ...record, message_sequence: 1 }]);
+  const message = { id: "message-cancel", conversation_id: record.id, sequence: 1, text: "Prepare a report", selected_sources: [], resource_links: [{ resource_type: "agent_run", resource_id: "run-cancel" }], created_at: timestamp };
+  let failed = false;
+  let cancellations = 0;
+  data.client.conversationHistory = async () => ({ items: [message] });
+  data.client.conversationActivityHistory = async () => {
+    if (failed) throw new Error("Activity unavailable");
+    return { items: [{ message_id: message.id, sequence: 1, run_id: "run-cancel", state: "running", phase: "planning", cancel_requested: false, event_sequence: 4, steering_revision: 2, runtime_version: 3, updated_at: timestamp, detail: "Planning the report" }] };
+  };
+  Object.assign(data.client, { cancelConversationAgent: async () => { cancellations++; failed = true; return {}; } });
+  await mount(async tree => {
+    const button = tree.root.findAllByType("button").find(node => node.children.join("") === "Cancel Agent work");
+    assert.ok(button);
+    await act(async () => button.props.onClick());
+    assert.equal(cancellations, 1);
+    assert.match(JSON.stringify(tree.toJSON()), /Agent cancellation recorded/);
+    assert.match(JSON.stringify(tree.toJSON()), /Activity unavailable/);
+  }, data, {}, "?conversation=conversation-1");
+});
