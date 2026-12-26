@@ -8,6 +8,12 @@ import { authCallbackError, authDestination, authModeFromPath, authPageUrl, safe
 
 type AuthCallback = (event: string, session: unknown) => void;
 
+function callbackUrl(destination: string) {
+  const url = new URL("/auth/callback", "https://rukh.test");
+  if (destination !== "/coworker") url.searchParams.set("returnTo", destination);
+  return url.href;
+}
+
 function authFixture() {
   let listener: AuthCallback | undefined;
   const calls = {
@@ -45,6 +51,7 @@ const TestableGate = CoworkerGate as unknown as React.ComponentType<{ authClient
 async function withGate(factory: (() => unknown) | undefined, run: (tree: ReactTestRenderer, auth: ReturnType<typeof authFixture> | null) => Promise<void>, pathname?: string, search = "", options: { hash?: string; configure?: (auth: ReturnType<typeof authFixture>) => void } = {}) {
   const previousWindow = globalThis.window;
   const sessionValues = new Map<string, string>();
+  const localValues = new Map<string, string>();
   const location = {
     origin: "https://rukh.test", pathname: pathname ?? "/", search, hash: options.hash ?? "",
     assign: (url: string) => navigate(url), replace: (url: string) => navigate(url),
@@ -56,6 +63,9 @@ async function withGate(factory: (() => unknown) | undefined, run: (tree: ReactT
   globalThis.window = {
     location,
     history: {
+      pushState: (_state: unknown, _title: string, url?: string | URL | null) => {
+        if (url) navigate(url);
+      },
       replaceState: (_state: unknown, _title: string, url?: string | URL | null) => {
         if (!url) return;
         navigate(url);
@@ -66,8 +76,15 @@ async function withGate(factory: (() => unknown) | undefined, run: (tree: ReactT
       setItem: (key: string, value: string) => { sessionValues.set(key, value); },
       removeItem: (key: string) => { sessionValues.delete(key); },
     },
+    localStorage: {
+      getItem: (key: string) => localValues.get(key) ?? null,
+      setItem: (key: string, value: string) => { localValues.set(key, value); },
+      removeItem: (key: string) => { localValues.delete(key); },
+    },
     setTimeout,
     clearTimeout,
+    setInterval,
+    clearInterval,
   } as unknown as Window & typeof globalThis;
   const auth = factory ? authFixture() : null;
   if (auth) options.configure?.(auth);
@@ -132,7 +149,7 @@ test("Google sign-in uses the configured Supabase OAuth provider", async () => {
     await act(async () => tree.root.findByProps({ "aria-label": "Start a conversation" }).props.onSubmit({ preventDefault() {} }));
     await act(async () => tree.root.findByProps({ className: "rukh-login-google" }).props.onClick());
     assert.deepEqual(auth!.calls.oauthProviders, ["google"]);
-    assert.deepEqual(auth!.calls.redirectUrls, ["https://rukh.test/coworker"]);
+    assert.deepEqual(auth!.calls.redirectUrls, [callbackUrl("/coworker")]);
     assert.equal(tree.root.findByProps({ id: "rukh-login-email" }).props.value, "");
   });
 });
@@ -142,7 +159,7 @@ test("Fly sign-in returns OAuth callbacks to the Fly workspace", async () => {
     await act(async () => tree.root.findByProps({ className: "rukh-fly-entry-primary" }).props.onClick());
     await act(async () => tree.root.findByProps({ className: "rukh-login-google" }).props.onClick());
     assert.deepEqual(auth!.calls.oauthProviders, ["google"]);
-    assert.deepEqual(auth!.calls.redirectUrls, ["https://rukh.test/fly"]);
+    assert.deepEqual(auth!.calls.redirectUrls, [callbackUrl("/fly")]);
   }, "/fly");
 });
 
@@ -155,9 +172,10 @@ test("signed-out Projects entry opens sign-in and preserves the Projects destina
     assert.equal(projects!.props.disabled, false);
     await act(async () => projects!.props.onClick());
     assert.ok(tree.root.findByProps({ className: "rukh-login-page" }));
-    assert.equal((globalThis.window as unknown as Window).location.search, "?view=projects");
+    assert.equal(window.location.pathname, "/login");
+    assert.equal(new URLSearchParams(window.location.search).get("returnTo"), "/coworker?view=projects");
     await act(async () => tree.root.findByProps({ className: "rukh-login-google" }).props.onClick());
-    assert.deepEqual(auth!.calls.redirectUrls, ["https://rukh.test/coworker?view=projects"]);
+    assert.deepEqual(auth!.calls.redirectUrls, [callbackUrl("/coworker?view=projects")]);
   });
 });
 
@@ -167,7 +185,7 @@ test("direct Projects deep links open Projects sign-in and preserve the destinat
     assert.match(tree.root.findByProps({ id: "rukh-login-description" }).children.join(""), /Projects/);
     assert.equal(tree.root.findAllByProps({ id: "rukh-first-message" }).length, 0);
     await act(async () => tree.root.findByProps({ className: "rukh-login-google" }).props.onClick());
-    assert.deepEqual(auth!.calls.redirectUrls, ["https://rukh.test/coworker?view=projects"]);
+    assert.deepEqual(auth!.calls.redirectUrls, [callbackUrl("/coworker?view=projects")]);
   }, "/coworker", "?view=projects");
 });
 
@@ -187,7 +205,8 @@ test("Back from Projects sign-in returns to the Projects entry without losing th
     await act(async () => tree.root.findByProps({ className: "rukh-login-back" }).props.onClick());
     assert.ok(tree.root.findByProps({ "aria-label": "Rukh AI Projects" }));
     assert.ok(tree.root.findByProps({ id: "rukh-project-entry-title" }));
-    assert.equal((globalThis.window as unknown as Window).location.search, "?view=projects");
+    assert.equal(window.location.pathname, "/coworker");
+    assert.equal(window.location.search, "?view=projects");
   }, "/coworker", "?view=projects");
 });
 
@@ -304,7 +323,7 @@ test("Plugins, Files, Goals and Automations retain their selected view through G
     await withGate(() => ({}), async (tree, auth) => {
       await act(async () => buttonWithText(tree, label).props.onClick());
       await act(async () => tree.root.findByProps({ className: "rukh-login-google" }).props.onClick());
-      assert.deepEqual(auth!.calls.redirectUrls, [`https://rukh.test/coworker?view=${view}`]);
+      assert.deepEqual(auth!.calls.redirectUrls, [callbackUrl(`/coworker?view=${view}`)]);
     });
   }
 });
@@ -313,7 +332,7 @@ test("Google signup retains a conversation, project and Fly GitHub setup destina
   for (const [destination, expected] of [["/coworker/conversations/conversation-1?project=project-1", "/coworker?conversation=conversation-1&project=project-1"], ["/fly?project=project-1&setup=github", "/fly?project=project-1&setup=github"]]) {
     await withGate(() => ({}), async (tree, auth) => {
       await act(async () => tree.root.findByProps({ className: "rukh-login-google" }).props.onClick());
-      assert.deepEqual(auth!.calls.redirectUrls, ["https://rukh.test" + expected]);
+      assert.deepEqual(auth!.calls.redirectUrls, [callbackUrl(expected)]);
     }, "/signup", "?" + new URLSearchParams({ returnTo: destination }));
   }
 });
@@ -321,7 +340,7 @@ test("Google signup retains a conversation, project and Fly GitHub setup destina
 test("unsafe login return URLs fall back to Coworker for Google", async () => {
   await withGate(() => ({}), async (tree, auth) => {
     await act(async () => tree.root.findByProps({ className: "rukh-login-google" }).props.onClick());
-    assert.deepEqual(auth!.calls.redirectUrls, ["https://rukh.test/coworker"]);
+    assert.deepEqual(auth!.calls.redirectUrls, [callbackUrl("/coworker")]);
   }, "/login", "?returnTo=https%3A%2F%2Fevil.test%2Fsteal");
 });
 
@@ -337,7 +356,7 @@ test("signup checks matching passwords and offers a confirmation email with a bo
     await fill(tree, "rukh-login-confirmation", "A long test password");
     await submitAccount(tree);
     assert.equal(auth!.calls.signUps.length, 1);
-    assert.equal(auth!.calls.signUps[0].options.emailRedirectTo, "https://rukh.test/coworker?view=library&project=project-1");
+    assert.equal(auth!.calls.signUps[0].options.emailRedirectTo, callbackUrl("/coworker?view=library&project=project-1"));
     assert.ok(tree.root.findByProps({ "aria-label": "Email link requested" }));
     assert.equal(tree.root.findAllByProps({ id: "rukh-login-password" }).length, 0);
     const resend = buttonWithText(tree, "Resend email in 60s");
@@ -348,7 +367,7 @@ test("signup checks matching passwords and offers a confirmation email with a bo
     assert.equal(buttonWithText(tree, "Resend email").props.disabled, false);
     await act(async () => buttonWithText(tree, "Resend email").props.onClick());
     assert.equal(auth!.calls.resends.length, 1);
-    assert.equal(auth!.calls.resends[0].options.emailRedirectTo, "https://rukh.test/coworker?view=library&project=project-1");
+    assert.equal(auth!.calls.resends[0].options.emailRedirectTo, callbackUrl("/coworker?view=library&project=project-1"));
     assert.equal(buttonWithText(tree, "Resend email in 60s").props.disabled, true);
     await act(async () => buttonWithText(tree, "Back to sign in").props.onClick());
     assert.equal(tree.root.findByProps({ id: "rukh-login-password" }).props.value, "");
@@ -522,4 +541,58 @@ test("an expired recovery session cannot keep presenting an enabled password upd
   }, "/reset-password", "", { configure: auth => {
     auth.client.auth.updateUser = async () => ({ error: Object.assign(new Error("Session expired"), { code: "session_not_found" }) });
   } });
+});
+
+test("restored sessions open the requested conversation path through its canonical query route", async () => {
+  const conversationId = "00000000-0000-4000-8000-000000000003";
+  const projectId = "00000000-0000-4000-8000-000000000004";
+  await withGate(() => ({}), async tree => {
+    assert.ok(tree.root.findByType(CoworkerWorkspace));
+    assert.equal(window.location.pathname, "/coworker");
+    assert.equal(new URLSearchParams(window.location.search).get("conversation"), conversationId);
+    assert.equal(new URLSearchParams(window.location.search).get("project"), projectId);
+  }, "/coworker/conversations/" + conversationId, "?project=" + projectId, { configure: auth => {
+    auth.client.auth.getSession = async () => ({ data: { session: { user: { id: "restored-owner" } } }, error: null });
+  } });
+});
+
+test("a late logout response cannot clear a more recent account session", async () => {
+  let complete!: (result: { error: null }) => void;
+  await withGate(() => ({}), async (tree, auth) => {
+    await act(async () => auth!.emit({ user: { id: "first-owner", email: "first@example.test" } }));
+    let pending!: Promise<void>;
+    await act(async () => { pending = tree.root.findByType(CoworkerWorkspace).props.signOut(); });
+    await act(async () => auth!.emit(null, "SIGNED_OUT"));
+    await act(async () => auth!.emit({ user: { id: "second-owner", email: "second@example.test" } }));
+    await act(async () => { complete({ error: null }); await pending; });
+    assert.equal(tree.root.findByType(CoworkerWorkspace).props.email, "second@example.test");
+  }, "/login", "", { configure: auth => {
+    auth.client.auth.signOut = () => new Promise(resolve => { complete = resolve; });
+  } });
+});
+
+test("signing out after workspace navigation keeps the current destination for the next login", async () => {
+  await withGate(() => ({}), async (tree, auth) => {
+    await act(async () => auth!.emit({ user: { id: "first-owner", email: "first@example.test" } }));
+    assert.equal(window.location.pathname, "/fly");
+    // This is the same same-document navigation used by the signed-in sidebar.
+    window.history.pushState({}, "", "/coworker?view=projects");
+    await act(async () => auth!.emit(null, "SIGNED_OUT"));
+    assert.match(tree.root.findByProps({ id: "rukh-login-description" }).children.join(""), /Projects/);
+    await act(async () => tree.root.findByProps({ className: "rukh-login-google" }).props.onClick());
+    assert.deepEqual(auth!.calls.redirectUrls, [callbackUrl("/coworker?view=projects")]);
+  }, "/login", "?returnTo=%2Ffly");
+});
+
+test("signing in with malformed resource context keeps the workspace available with a safe project error", async () => {
+  const returnTo = "/coworker?project=invalid-project&conversation=invalid-conversation";
+  await withGate(() => ({}), async (tree, auth) => {
+    await act(async () => auth!.emit({ user: { id: "current-owner" } }));
+    assert.ok(tree.root.findByType(CoworkerWorkspace));
+    const context = tree.root.findByProps({ "aria-label": "Project context" });
+    assert.equal(context.props["aria-busy"], false);
+    assert.equal(context.findByType("strong").children.join(""), "Project unavailable");
+    assert.equal(context.findByProps({ role: "alert" }).children.join(""), "This workspace item is invalid.");
+    assert.ok(context.findByProps({ className: "cw-text-button rukh-project-chat-back" }));
+  }, "/login", "?" + new URLSearchParams({ returnTo }));
 });

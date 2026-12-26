@@ -291,7 +291,8 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     setProjectContext(null);
     setProjectContextLoading(true);
     setProjectContextError("");
-    client.project(projectId, controller.signal).then(detail => {
+    // Identifier validation can throw before the client returns its Promise.
+    Promise.resolve().then(() => client.project(projectId, controller.signal)).then(detail => {
       if (!controller.signal.aborted) setProjectContext(detail);
     }).catch(cause => {
       if (!controller.signal.aborted) {
@@ -428,7 +429,10 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       if (!controller.signal.aborted && selectedRef.current === id)
         setReplyErrors(current => ({ ...current, [item.id]: cause instanceof Error ? cause.message : "Could not load the AI reply." }));
     } finally {
-      if (replyController.current === controller) setReplyingId("");
+      if (replyController.current === controller) {
+        replyController.current = null;
+        setReplyingId("");
+      }
     }
   }
 
@@ -476,13 +480,19 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   async function reloadConversation(id: string) {
     if (selectedRef.current !== id) return;
     const revision = refreshOrder.current.start();
-    const [messagesResponse, activityResponse, listResponse] = await Promise.all([
-      client.conversationHistory(id), client.conversationActivityHistory(id), client.conversations(),
+    const [messagesResponse, activityResponse, listResponse] = await Promise.allSettled([
+      client.conversationHistory(id).then(messages => {
+        if (selectedRef.current === id && refreshOrder.current.isCurrent(revision)) setMessages(messages.items);
+      }),
+      client.conversationActivityHistory(id),
+      client.conversations(),
     ]);
     if (selectedRef.current !== id || !refreshOrder.current.isCurrent(revision)) return;
-    setMessages(messagesResponse.items);
-    setActivity(activityResponse.items);
-    setConversations(listResponse.items);
+
+    if (activityResponse.status === "fulfilled") setActivity(activityResponse.value.items);
+    if (listResponse.status === "fulfilled") setConversations(listResponse.value.items);
+    const failed = [messagesResponse, activityResponse, listResponse].find(result => result.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
   }
 
   useEffect(() => {
@@ -500,16 +510,23 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       polling = true;
       const revision = refreshOrder.current.start();
       try {
-        const [chat, projection, latestList] = await Promise.all([
-          client.conversationHistory(selected, controller.signal),
+        const [chat, projection, latestList] = await Promise.allSettled([
+          client.conversationHistory(selected, controller.signal).then(chat => {
+            if (controller.signal.aborted || selectedRef.current !== selected || !refreshOrder.current.isCurrent(revision)) return;
+            // Stored history can still have an empty generating snapshot while
+            // live tokens arrive. Keep the live view until this reader settles.
+            if (replyController.current && !replyController.current.signal.aborted) return;
+            setMessages(chat.items);
+          }),
           client.conversationActivityHistory(selected, controller.signal),
           client.conversations(controller.signal),
         ]);
         if (!controller.signal.aborted && selectedRef.current === selected
             && refreshOrder.current.isCurrent(revision)) {
-          setMessages(chat.items);
-          setActivity(projection.items);
-          setConversations(latestList.items);
+          if (projection.status === "fulfilled") setActivity(projection.value.items);
+          if (latestList.status === "fulfilled") setConversations(latestList.value.items);
+          const failure = [chat, projection, latestList].find((result) => result.status === "rejected");
+          if (failure?.status === "rejected") throw failure.reason;
         }
       } catch (cause) {
         if (!controller.signal.aborted && refreshOrder.current.isCurrent(revision))
@@ -786,7 +803,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     setWorking(true); setError(""); setNotice("");
     try {
       await client.cancelConversationAgent(selected, item.id, selectedConversation.message_sequence, run.event_sequence);
-      await reloadConversation(selected);
+      await reloadConversation(selected).catch(cause => { setError(cause instanceof Error ? cause.message : "Conversation refresh failed."); });
       setNotice("Agent cancellation recorded. Continue with a new reviewed message.");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Agent cancellation was not accepted.");
@@ -802,7 +819,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
         run.steering_revision, steeringDraft.trim(),
       );
       setSteeringMessageId(""); setSteeringDraft("");
-      await reloadConversation(selected);
+      await reloadConversation(selected).catch(cause => { setError(cause instanceof Error ? cause.message : "Conversation refresh failed."); });
       setNotice("Instruction added. Rukh will apply it at the next planning checkpoint.");
     } catch (cause) {
       await reloadConversation(selected).catch(() => undefined);
@@ -1276,7 +1293,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
               <p>Keep a private note without a reply or a task.</p>
             </div></details>
             <VoiceDictation key={selected} draft={draft} onDraftChange={setDraft} onListeningChange={setDictating} disabled={composerDisabled} compact />
-            {replyingId && <button type="button" className="rukh-stop-stream" onClick={() => { replyController.current?.abort(); setNotice("Stopped receiving the response. A saved reply may still finish; reopen this conversation to recover it."); }}>Stop response</button>}
+            {replyingId && <button type="button" className="rukh-stop-stream" onClick={() => { replyController.current?.abort(); setNotice("Stopped receiving the response. A saved reply may still finish; reopen this conversation to recover it."); }}>Stop receiving</button>}
             <button className="rukh-design-send" type="submit"
               aria-label={replyingId ? "Replying…" : working ? "Saving…" : intent === "chat" ? "Send message" : intent === "work" ? "Prepare work" : "Save message"}
               disabled={composerDisabled || dictating || Boolean(unavailable) || !draft.trim()}><NavigationIcon name="arrow" /></button>

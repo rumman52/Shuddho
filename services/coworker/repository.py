@@ -73,6 +73,17 @@ class Repository(DocumentLifecycleRepository):
         self.sessions = sessions
         self.settings = settings
 
+    def _require_task_execution_enabled(self) -> None:
+        # The legacy report_email service remains available independently of
+        # WORK_SERVICES. Explicitly disabling the provider must still close new
+        # Task execution without closing private documents or retained history.
+        if self.settings.chat_provider == "disabled":
+            raise CoworkerError(
+                "task_execution_disabled",
+                "AI task execution is disabled for this workspace.",
+                409,
+            )
+
     def _lock_worker_queue_membership(self, db, *, task_queue: str) -> None:
         """Serialize queue membership changes with reviewed-skill fleet controls.
 
@@ -1276,11 +1287,16 @@ class Repository(DocumentLifecycleRepository):
             return self._document_dto(document, version)
 
     def _document_dto(self, document, version):
+        # A fresh write and a replay may use different PostgreSQL session
+        # offsets. Emit one canonical representation for each instant.
+        def timestamp(value):
+            return aware(value).astimezone(timezone.utc).isoformat()
+
         return {"id": document.id, "version_id": version.id, "filename": document.filename,
                 "kind": version.kind, "byte_size": version.byte_size, "sha256": version.sha256,
-                "state": version.state, "created_at": iso(version.created_at or document.created_at), "expires_at": iso(version.expires_at),
+                "state": version.state, "created_at": timestamp(version.created_at or document.created_at), "expires_at": timestamp(version.expires_at),
                 "version": version.version, "revision": document.lifecycle_revision,
-                "trashed_at": iso(document.trashed_at) if document.trashed_at else None,
+                "trashed_at": timestamp(document.trashed_at) if document.trashed_at else None,
                 "restorable": version.state == "uploaded" and aware(version.expires_at) > utcnow()}
 
     def get_upload(self, owner, document_id, version_id=None):
@@ -1597,6 +1613,7 @@ class Repository(DocumentLifecycleRepository):
                     self._reviewed_research_worker_task(db, previous)
                 return self._task_dto(db, previous), False
             require_work_access(db, self.settings, owner, operation="task.create")
+            self._require_task_execution_enabled()
             enabled = service_enabled(request.skill_id, self.settings.work_services_enabled,
                                       self.settings.artifact_services_enabled, self.settings.research_services_enabled)
             if not enabled:
@@ -1791,12 +1808,13 @@ class Repository(DocumentLifecycleRepository):
                 "created_at": iso(item.created_at),
             } for item in rows]
 
-    def artifact(self, owner, artifact_id):
+    def artifact(self, owner, artifact_id, *, record_access=True):
         with self.sessions.begin() as db:
             item = db.scalar(select(Artifact).where(Artifact.id == artifact_id, Artifact.owner_id == owner))
             if item is None or item.expires_at is not None and aware(item.expires_at) <= utcnow():
                 raise not_found()
-            self._audit(db, owner, artifact_id, "artifact_downloaded")
+            if record_access:
+                self._audit(db, owner, artifact_id, "artifact_downloaded")
             return {"filename": item.filename, "content_type": item.content_type, "object_key": item.object_key,
                     "byte_size": item.byte_size, "sha256": item.sha256, "artifact_class": item.artifact_class}
 
@@ -2011,6 +2029,7 @@ class Repository(DocumentLifecycleRepository):
                 return completed.output
             if phase in {"extract", "research", "draft"}:
                 require_work_access(db, self.settings, task.owner_id, operation="task." + phase)
+                self._require_task_execution_enabled()
             if phase in {"research", "draft", "export", "complete"}:
                 self._require_task_memory_pins(db, task)
             if task.phase != phase or task.state != "running":
@@ -2083,6 +2102,7 @@ class Repository(DocumentLifecycleRepository):
             if db.get(Step, (task_id, "search_attempt")):
                 raise CoworkerError("search_outcome_unknown", "The previous search could not be recovered. Create a new task to search again.", 409)
             require_work_access(db, self.settings, task.owner_id, operation="research.dispatch")
+            self._require_task_execution_enabled()
             self._require_task_memory_pins(db, task)
             db.add(Step(task_id=task_id, phase="search_attempt", output={
                 "provider": self.settings.search_provider, "state": "reserved", "reserved_credits": 1,
@@ -2126,6 +2146,7 @@ class Repository(DocumentLifecycleRepository):
             task = db.scalar(select(Task).where(Task.id == task_id).with_for_update())
             self._check_live(task)
             require_work_access(db, self.settings, owner, operation="task.model_dispatch")
+            self._require_task_execution_enabled()
             self._require_task_memory_pins(db, task)
             if (
                 task.workflow_version == REVIEWED_RESEARCH_WORKFLOW_VERSION
@@ -2275,7 +2296,8 @@ class Repository(DocumentLifecycleRepository):
 
     def claim_outbox(self, limit=10, *, worker_id: str | None = None):
         # Dispatch without a registered worker identity is never authorized.
-        if worker_id is None:
+        # Leave queued work untouched while execution is explicitly disabled.
+        if worker_id is None or self.settings.chat_provider == "disabled":
             return []
         with self.sessions.begin() as db:
             now = utcnow()
@@ -2335,6 +2357,7 @@ class Repository(DocumentLifecycleRepository):
 
     def require_task_dispatch_access(self, task_id):
         """Recheck a queued dispatch without changing prior provider results."""
+        self._require_task_execution_enabled()
         if not getattr(self.settings, "access_policy_enabled", False):
             return
         with self.sessions() as db:

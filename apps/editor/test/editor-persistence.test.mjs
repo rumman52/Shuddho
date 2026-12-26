@@ -6,8 +6,10 @@ import {
   editorDraftStorageKey,
   persistEditorCopy,
   readEditorDraft,
+  readLocalEditorDraft,
   sha256Hex,
   writeEditorDraft,
+  writeLocalEditorDraft,
 } from "../src/persistence.mjs";
 
 function memoryStorage() {
@@ -18,6 +20,15 @@ function memoryStorage() {
     removeItem: key => values.delete(key),
   };
 }
+
+test("local draft recovery round-trips the supported text bound after JSON escaping", () => {
+  const storage = memoryStorage();
+  for (const escaped of ["\n", "\u0000"]) {
+    const text = "A" + escaped.repeat(1024 * 1024 - 1);
+    writeLocalEditorDraft(storage, text);
+    assert.equal(readLocalEditorDraft(storage) === text, true, "every accepted local checkpoint can be restored");
+  }
+});
 
 test("editor drafts are isolated by authenticated user", () => {
   const storage = memoryStorage();

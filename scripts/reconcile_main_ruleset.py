@@ -1,7 +1,8 @@
 """Administrator-only, fail-closed reconciliation of the EXISTING main ruleset.
 
-Dry-run is the default. This never creates a replacement ruleset, deletes a rule,
-changes deployment state, or declares release qualification. Operated negative
+Dry-run is the default. This never creates a replacement ruleset, changes
+deployment state, or declares release qualification. It restores only the original
+required test-and-build check under the reviewed operating policy. Operated negative
 and positive merge controls and independent review remain separate requirements.
 
 The existing creation-only operator deliberately refuses to update a weak
@@ -24,7 +25,6 @@ from scripts.apply_main_ruleset import (
     ApplyMainRulesetError,
     _is_compliant_existing,
     _list_main_target_rulesets,
-    _matches_review_policy,
     _request_json,
     _validate_candidate,
     _verify_applied_state,
@@ -61,8 +61,8 @@ def ruleset_fingerprint(ruleset: dict) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
-def _require_unambiguous_existing_checks(existing: dict, reviewed: dict) -> None:
-    """Do not treat ambiguous native checks as configured or safe to replace."""
+def _require_unambiguous_existing_checks(existing: dict) -> None:
+    """Inspect every check before restoring the original required CI check."""
     rules = existing.get("rules")
     if not isinstance(rules, list):
         raise ApplyMainRulesetError("existing rules are not inspectable")
@@ -87,13 +87,6 @@ def _require_unambiguous_existing_checks(existing: dict, reviewed: dict) -> None
     ):
         raise ApplyMainRulesetError("unknown status-check constraints require manual reconciliation")
     rows = params.get("required_status_checks")
-    target_rows = next(
-        item["parameters"]["required_status_checks"]
-        for item in reviewed["rules"] if item["type"] == "required_status_checks"
-    )
-    approved_publishers = {
-        row["context"]: row["integration_id"] for row in target_rows
-    }
     if not isinstance(rows, list):
         raise ApplyMainRulesetError("additional required status checks must be preserved manually")
     observed_contexts: set[str] = set()
@@ -102,7 +95,7 @@ def _require_unambiguous_existing_checks(existing: dict, reviewed: dict) -> None
             not isinstance(row, dict)
             or set(row) - {"context", "integration_id"}
             or not isinstance(row.get("context"), str)
-            or row["context"] not in approved_publishers
+            or not row["context"].strip()
             or row["context"] in observed_contexts
         ):
             # Neither an "already configured" short-circuit nor a later PUT
@@ -113,11 +106,10 @@ def _require_unambiguous_existing_checks(existing: dict, reviewed: dict) -> None
         observed_contexts.add(row["context"])
         publisher = row.get("integration_id")
         if publisher is not None and (
-            type(publisher) is not int
-            or publisher != approved_publishers[row["context"]]
+            type(publisher) is not int or publisher < 1
         ):
-            # A different native publisher is not an unscoped check. An
-            # administrator must review it before changing the source binding.
+            # Malformed publisher metadata is still ambiguous. Well-formed
+            # checks are reconciled to the explicitly reviewed original requirement.
             raise ApplyMainRulesetError(
                 "unexpected required status check publisher needs manual reconciliation"
             )
@@ -177,7 +169,7 @@ def _safe_target(existing: dict, reviewed: dict) -> dict:
         if not isinstance(rule, dict) or not isinstance(rule.get("type"), str):
             raise ApplyMainRulesetError("existing rule entry is malformed")
         kind = rule["type"]
-        if kind in by_type or kind not in candidate_types:
+        if kind in by_type or kind not in candidate_types | {"required_status_checks"}:
             raise ApplyMainRulesetError(
                 "unknown, duplicated, or additional existing rule requires manual reconciliation"
             )
@@ -208,13 +200,16 @@ def _safe_target(existing: dict, reviewed: dict) -> dict:
     ):
         raise ApplyMainRulesetError("existing merge-method restrictions are ambiguous")
     if "required_status_checks" in by_type:
-        _require_unambiguous_existing_checks(existing, reviewed)
+        _require_unambiguous_existing_checks(existing)
     target = deepcopy(reviewed)
-    if methods is not None:
-        next_review = next(
-            x["parameters"] for x in target["rules"] if x["type"] == "pull_request"
-        )
-        next_review["allowed_merge_methods"] = list(methods)
+    # CI-policy reconciliation must not lower an existing approval count or
+    # change another review setting. Retain the inspected values while keeping
+    # the existing repair of missing thread-resolution protection.
+    next_review = next(
+        x["parameters"] for x in target["rules"] if x["type"] == "pull_request"
+    )
+    next_review.update(deepcopy(review))
+    next_review["required_review_thread_resolution"] = True
     return target
 
 
@@ -246,11 +241,11 @@ def reconcile_main_ruleset(
         )
     root = f"{API_ROOT}/repos/{EXPECTED_REPOSITORY}"
     existing = _read_unique_existing(root, token, expected_main_sha)
-    _require_unambiguous_existing_checks(existing, reviewed)
+    _require_unambiguous_existing_checks(existing)
     observed = ruleset_fingerprint(existing)
     if expected_current_ruleset_sha256 is not None and observed != expected_current_ruleset_sha256:
         raise ApplyMainRulesetError("ruleset configuration changed since dry-run; restart review")
-    if _is_compliant_existing(existing) and _matches_review_policy(existing, reviewed):
+    if _is_compliant_existing(existing):
         return {
             "status": "already_configured", "ruleset_id": RULESET_ID,
             "observed_sha256": observed, "qualified": False,

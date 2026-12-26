@@ -104,11 +104,7 @@ def _validate_candidate(policy: object) -> dict:
         or not _has_required_rules(policy)
         or policy.get("bypass_actors") != []
     ):
-        raise ApplyMainRulesetError("candidate policy does not satisfy V-01 pull request, required-check, and no-bypass rules")
-    check_rules = [rule for rule in rules if rule.get("type") == "required_status_checks"]
-    check_parameters = check_rules[0].get("parameters") if len(check_rules) == 1 else None
-    if not isinstance(check_parameters, dict) or check_parameters.get("do_not_enforce_on_create") is not False:
-        raise ApplyMainRulesetError("candidate policy must enforce required checks on newly created refs")
+        raise ApplyMainRulesetError("candidate policy does not satisfy V-01 pull request, original test-and-build, and no-bypass rules")
     return policy
 
 
@@ -174,14 +170,10 @@ def _is_compliant_existing(rule: object) -> bool:
     types = [item.get("type") for item in rules]
     if len(types) != len(set(types)):
         return False
-    check_rules = [item for item in rules if item.get("type") == "required_status_checks"]
-    check_parameters = check_rules[0].get("parameters") if len(check_rules) == 1 else None
     return (
         _active_main_ruleset(rule)
         and _has_required_rules(rule)
         and rule.get("bypass_actors") == []
-        and isinstance(check_parameters, dict)
-        and check_parameters.get("do_not_enforce_on_create") is False
     )
 
 

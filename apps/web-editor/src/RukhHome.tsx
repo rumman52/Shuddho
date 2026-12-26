@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import ThemeToggle from "./components/ThemeToggle";
 
 type RukhHomeProps = { coworkerEnabled: boolean };
@@ -25,6 +26,23 @@ function StepArrowIcon() {
 }
 
 export default function RukhHome({ coworkerEnabled }: RukhHomeProps) {
+  const [signedIn, setSignedIn] = useState<boolean | null>(null);
+  useEffect(() => {
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+    // The directory is public. Derive its links from the same SDK subscription
+    // as the workspaces without keeping a second copy of the session.
+    void import("@rukh/auth").then(({ getRukhAuthClient }) => {
+      if (!active) return;
+      const client = getRukhAuthClient(import.meta.env.VITE_SUPABASE_URL, import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY);
+      if (!client) { setSignedIn(false); return; }
+      const { data } = client.auth.onAuthStateChange((_event, session) => {
+        if (active) setSignedIn(Boolean(session));
+      });
+      unsubscribe = () => data.subscription.unsubscribe();
+    }).catch(() => { if (active) setSignedIn(false); });
+    return () => { active = false; unsubscribe?.(); };
+  }, []);
   return (
     <div className="rukh-home">
       <header className="rukh-home-header">
@@ -36,8 +54,10 @@ export default function RukhHome({ coworkerEnabled }: RukhHomeProps) {
           <a href="/coworker">AI Coworker</a>
           <a href="/fly">Fly</a>
           <a href="/writing">Writing Assistant</a>
-          <a href="/login?returnTo=%2Fworkspaces">Sign in</a>
-          <a href="/signup?returnTo=%2Fcoworker">Create account</a>
+          {signedIn === false && <>
+            <a href="/login">Sign in</a>
+            <a href="/signup">Create account</a>
+          </>}
         </nav>
         <ThemeToggle />
         <a className="rukh-home-header-action" href="/coworker">Open AI Coworker <ArrowIcon /></a>
@@ -86,7 +106,7 @@ export default function RukhHome({ coworkerEnabled }: RukhHomeProps) {
               </ol>
             </div>
             <div className="rukh-home-product-footer">
-              <p>Sign in to access your conversations and available workspace services.</p>
+              <p>{signedIn === false ? "Sign in to access your conversations and available workspace services." : "Open your conversations and available workspace services."}</p>
               <a className="rukh-home-action" href="/coworker">Open AI Coworker <ArrowIcon /></a>
             </div>
           </article>

@@ -55,10 +55,10 @@ after(async () => {
 
 async function fixture(viewport = { width: 1440, height: 900 }) {
   const context = await browser.newContext({ viewport });
-  const state = { signIns: [], signUps: [], resets: [], resends: [], updates: [], unexpected: [] };
+  const state = { owner: account, refreshes: 0, exchanges: [], failure: "", signIns: [], signUps: [], resets: [], resends: [], updates: [], unexpected: [] };
   const session = () => ({
     access_token: "auth-browser-owner-token", refresh_token: "auth-browser-refresh-token", token_type: "bearer",
-    expires_in: 3600, expires_at: Math.floor(Date.now() / 1000) + 3600, user: account,
+    expires_in: 3600, expires_at: Math.floor(Date.now() / 1000) + 3600, user: state.owner,
   });
   await context.route(identity + "/auth/v1/**", async route => {
     const request = route.request();
@@ -71,6 +71,17 @@ async function fixture(viewport = { width: 1440, height: 900 }) {
     if (request.method() === "OPTIONS") return route.fulfill({ status: 204, headers });
     const record = { payload: request.postDataJSON(), redirectTo: url.searchParams.get("redirect_to") };
     const json = (value, status = 200) => route.fulfill({ status, headers, contentType: "application/json", body: JSON.stringify(value) });
+    if (url.pathname === "/auth/v1/authorize") return route.fulfill({ status: 200, contentType: "text/html", body: "Synthetic authorization" });
+    if (url.pathname === "/auth/v1/logout") return json({});
+    if (url.searchParams.get("grant_type") === "refresh_token") {
+      state.refreshes++;
+      return json({ error_code: "refresh_token_not_found", message: "expired fixture" }, 400);
+    }
+    if (state.failure === "offline") return route.abort("failed");
+    if (state.failure) return json({ error_code: state.failure, message: "private-provider error" }, 400);
+    if (url.pathname === "/auth/v1/token" && url.searchParams.get("grant_type") === "pkce") {
+      state.exchanges.push(record); return json(session());
+    }
     if (url.pathname === "/auth/v1/token" && url.searchParams.get("grant_type") === "password") {
       state.signIns.push(record); return json(session());
     }
@@ -79,11 +90,13 @@ async function fixture(viewport = { width: 1440, height: 900 }) {
     if (url.pathname === "/auth/v1/resend") { state.resends.push(record); return json({}); }
     if (url.pathname === "/auth/v1/user") {
       if (request.method() === "PUT") state.updates.push(record);
-      return json(account);
+      return json(state.owner);
     }
     state.unexpected.push(request.method() + " " + url.pathname);
     return json({ message: "Unexpected identity request in auth browser test" }, 400);
   });
+  // Isolate identity tests from any API a developer may have running locally.
+  await context.route("**/backend/**", route => route.fulfill({ status: 503, json: { error: { code: "workspace_unavailable" } } }));
   const page = await context.newPage();
   page.setDefaultTimeout(15000);
   const errors = [];
@@ -117,7 +130,14 @@ async function checkLayout(page, width) {
 }
 
 test("direct login and signup keep usable desktop, tablet and mobile layouts", async () => {
-  for (const viewport of [{ width: 1440, height: 900 }, { width: 1024, height: 768 }, { width: 390, height: 844 }]) {
+  for (const viewport of [
+    { width: 375, height: 812 },
+    { width: 390, height: 844 },
+    { width: 768, height: 1024 },
+    { width: 1024, height: 768 },
+    { width: 1366, height: 768 },
+    { width: 1440, height: 900 },
+  ]) {
     const f = await fixture(viewport);
     try {
       for (const path of ["/login", "/signup"]) {
@@ -168,6 +188,46 @@ test("email sign-in rejects an external return URL", async () => {
   } finally { await f.close(); }
 });
 
+test("restored sessions retain the selected conversation deep link across refresh", async () => {
+  const f = await fixture();
+  try {
+    await f.page.goto(authUrl("/login"));
+    await fillAccount(f.page);
+    await f.page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await f.page.waitForURL(url => url.pathname === "/coworker");
+    await f.page.goto(configured.base + `/coworker/conversations/${conversationId}?project=${projectId}`);
+    await f.page.waitForURL(url => url.pathname === "/coworker" && url.searchParams.get("conversation") === conversationId);
+    assert.equal(new URL(f.page.url()).searchParams.get("project"), projectId);
+    await f.page.reload();
+    await f.page.getByRole("button", { name: "Sign out", exact: true }).waitFor();
+    const restored = new URL(f.page.url());
+    assert.equal(restored.pathname, "/coworker");
+    assert.equal(restored.searchParams.get("conversation"), conversationId);
+    assert.equal(restored.searchParams.get("project"), projectId);
+    assert.equal(f.state.signIns.length, 1);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); }
+});
+
+test("unsupported routes show a recovery page and retain the documented editor fallback", async () => {
+  const f = await fixture({ width: 375, height: 812 });
+  try {
+    for (const path of ["/unknown", "/login/missing", "/coworker/missing"]) {
+      await f.page.goto(configured.base + path);
+      await f.page.getByRole("heading", { name: "Page not found", exact: true }).waitFor();
+      assert.equal(await f.page.getByRole("link", { name: "Writing Assistant", exact: true }).getAttribute("href"), "/writing");
+      await f.page.getByRole("link", { name: "Sign in", exact: true }).click();
+      await f.page.getByRole("heading", { name: "Welcome back", exact: true }).waitFor();
+      await f.page.goBack();
+      await f.page.getByRole("heading", { name: "Page not found", exact: true }).waitFor();
+    }
+    await f.page.goto(configured.base + "/editor");
+    await f.page.getByRole("heading", { name: "Think clearly. Move work forward.", exact: true }).waitFor();
+    assert.equal(await f.page.getByRole("heading", { name: "Page not found", exact: true }).count(), 0);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); }
+});
+
 test("signup validates confirmation and enables email resend only after its cooldown", async () => {
   const f = await fixture({ width: 390, height: 844 });
   try {
@@ -182,7 +242,10 @@ test("signup validates confirmation and enables email resend only after its cool
     await f.page.getByRole("button", { name: "Create account", exact: true }).click();
     await f.page.getByRole("heading", { name: "Check your inbox", exact: true }).waitFor();
     assert.equal(f.state.signUps.length, 1);
-    assert.equal(f.state.signUps[0].redirectTo, configured.base + "/coworker?view=library");
+    const signupCallback = new URL(f.state.signUps[0].redirectTo);
+    assert.equal(signupCallback.origin + signupCallback.pathname, configured.base + "/auth/callback");
+    assert.equal(signupCallback.searchParams.get("returnTo"), "/coworker?view=library");
+    assert.equal(f.state.signUps[0].payload.code_challenge_method, "s256");
     assert.ok(await f.page.getByRole("button", { name: /Resend email in \d+s/ }).isDisabled());
     assert.equal(await f.page.getByLabel("Password", { exact: true }).count(), 0);
     await f.page.clock.fastForward(60_000);
@@ -190,7 +253,10 @@ test("signup validates confirmation and enables email resend only after its cool
     assert.equal(f.state.resends.length, 1);
     assert.equal(f.state.resends[0].payload.type, "signup");
     assert.equal(f.state.resends[0].payload.email, account.email);
-    assert.equal(f.state.resends[0].redirectTo, configured.base + "/coworker?view=library");
+    const resendCallback = new URL(f.state.resends[0].redirectTo);
+    assert.equal(resendCallback.origin + resendCallback.pathname, configured.base + "/auth/callback");
+    assert.equal(resendCallback.searchParams.get("returnTo"), "/coworker?view=library");
+    assert.equal(f.state.resends[0].payload.code_challenge_method, "s256");
     assert.ok(await f.page.getByRole("button", { name: /Resend email in \d+s/ }).isDisabled());
     assert.deepEqual(f.errors, []);
   } finally { await f.close(); }
@@ -273,6 +339,246 @@ test("missing public auth configuration shows complete disabled login and signup
       await checkLayout(f.page, 390);
     }
     assert.equal(f.state.signIns.length + f.state.signUps.length + f.state.resets.length, 0);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); }
+});
+
+test("account navigation survives reload, back and forward without retaining passwords", async () => {
+  const f = await fixture({ width: 390, height: 844 });
+  try {
+    const { page } = f;
+    await page.goto(configured.base + "/fly");
+    await page.getByRole("button", { name: "Sign in to open Fly" }).click();
+    assert.equal(page.url(), authUrl("/login", "/fly"));
+    await fillAccount(page);
+    await page.getByRole("button", { name: "Forgot password?" }).click();
+    assert.equal(page.url(), authUrl("/forgot-password", "/fly"));
+    await page.goBack();
+    assert.equal(await page.getByLabel("Password", { exact: true }).inputValue(), "");
+    await page.goForward();
+    await page.getByRole("heading", { name: "Reset your password" }).waitFor();
+    await page.reload();
+    await page.getByRole("button", { name: "Send reset link" }).waitFor();
+    await page.getByRole("button", { name: "New here? Create an account" }).click();
+    await page.goBack();
+    await page.getByRole("heading", { name: "Reset your password" }).waitFor();
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); }
+});
+
+test("Google PKCE callback is exchanged once by the originating browser before returning to the directory", async () => {
+  const f = await fixture();
+  try {
+    const { page, state } = f;
+    await page.goto(authUrl("/login", "/workspaces"));
+    const request = page.waitForRequest(request => new URL(request.url()).pathname === "/auth/v1/authorize");
+    await page.getByRole("button", { name: "Continue with Google" }).click();
+    const authorize = new URL((await request).url());
+    assert.equal(authorize.searchParams.get("provider"), "google");
+    assert.equal(authorize.searchParams.get("code_challenge_method"), "s256");
+    const callback = new URL(authorize.searchParams.get("redirect_to"));
+    assert.equal(callback.origin, configured.base);
+    assert.equal(callback.pathname, "/auth/callback");
+    assert.equal(callback.searchParams.get("returnTo"), "/workspaces");
+    callback.searchParams.set("code", "short-lived-test-code");
+    await page.goto(callback.href);
+    await page.getByRole("heading", { name: "Think clearly. Move work forward." }).waitFor();
+    assert.equal(page.url(), configured.base + "/workspaces");
+    await page.getByText("Open your conversations and available workspace services.", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("link", { name: "Sign in", exact: true }).count(), 0);
+    assert.equal(state.exchanges.length, 1);
+    assert.equal(state.exchanges[0].payload.auth_code, "short-lived-test-code");
+    assert.ok(state.exchanges[0].payload.code_verifier);
+    await page.goto(authUrl("/login"));
+    await page.waitForURL(configured.base + "/coworker");
+    assert.equal(state.signIns.length, 0);
+    assert.deepEqual(state.unexpected, []);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); }
+});
+
+test("recovery code needs its own verifier and is removed before password update", async () => {
+  const f = await fixture();
+  try {
+    const { page, state } = f;
+    await page.goto(authUrl("/forgot-password", "/writing"));
+    await page.getByLabel("Email address").fill(account.email);
+    await page.getByRole("button", { name: "Send reset link" }).click();
+    await page.getByRole("heading", { name: "Check your inbox" }).waitFor();
+    const callback = new URL(state.resets[0].redirectTo);
+    assert.equal(state.resets[0].payload.code_challenge_method, "s256");
+    callback.searchParams.set("code", "recovery-fixture");
+    await page.goto(callback.href);
+    await page.getByLabel("New password", { exact: true }).waitFor();
+    assert.equal(page.url(), authUrl("/reset-password", "/writing"));
+    assert.equal(state.exchanges.length, 1);
+    await page.reload();
+    await page.getByRole("region", { name: "Account link recovery" }).waitFor();
+    assert.equal(await page.getByLabel("New password", { exact: true }).count(), 0);
+    assert.equal(state.exchanges.length, 1);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); }
+});
+
+test("cancelled OAuth and unusable codes are scrubbed and never show raw provider details", async () => {
+  const f = await fixture();
+  try {
+    const { page } = f;
+    for (const query of ["error=access_denied&error_description=private-text", "code=private-code"]) {
+      await page.goto(authUrl("/auth/callback", "/fly") + "&" + query);
+      await page.getByRole("alert").waitFor();
+      assert.equal(page.url(), authUrl("/login", "/fly"));
+      assert.doesNotMatch(await page.locator("body").innerText(), /private-text|private-code/);
+      assert.ok(await page.getByRole("button", { name: "Continue with Google" }).isEnabled());
+    }
+    assert.deepEqual(f.state.exchanges, []);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); }
+});
+
+test("account failures do not echo server text or disclose an existing registration", async () => {
+  const f = await fixture();
+  try {
+    const { page, state } = f;
+    await page.goto(authUrl("/login"));
+    for (const [code, message] of [["invalid_credentials", /email or password/i], ["over_request_rate_limit", /try again later/i], ["unknown_error", /try again/i]]) {
+      state.failure = code;
+      await fillAccount(page);
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await page.getByRole("alert").filter({ hasText: message }).waitFor();
+      assert.doesNotMatch(await page.locator("body").innerText(), /private-provider/);
+      assert.equal(await page.getByLabel("Password", { exact: true }).inputValue(), "");
+    }
+    state.failure = "user_already_exists";
+    await page.goto(authUrl("/signup"));
+    await fillAccount(page, true);
+    await page.getByRole("button", { name: "Create account" }).click();
+    await page.getByRole("heading", { name: "Check your inbox" }).waitFor();
+    assert.doesNotMatch(await page.locator("body").innerText(), /private-provider|already registered/);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); }
+});
+
+test("logout and account switching propagate across Coworker and Writing tabs", async () => {
+  const f = await fixture();
+  const { page, state } = f;
+  try {
+    await page.goto(authUrl("/login"));
+    await fillAccount(page);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    const logout = page.getByRole("button", { name: "Sign out", exact: true });
+    await logout.waitFor();
+    const writing = await page.context().newPage();
+    writing.setDefaultTimeout(10000);
+    await writing.goto(authUrl("/writing"));
+    const firstOwner = writing.getByTitle(account.email, { exact: true });
+    await firstOwner.waitFor({ state: "attached" });
+    const directory = await page.context().newPage();
+    directory.setDefaultTimeout(10000);
+    await directory.goto(authUrl("/workspaces"));
+    const login = directory.getByRole("link", { name: "Sign in", exact: true });
+    await logout.click();
+    await login.waitFor();
+    assert.equal(await login.getAttribute("href"), "/login");
+    await firstOwner.waitFor({ state: "detached" });
+    await writing.getByRole("link", { name: "Sign in", exact: true }).waitFor();
+    await writing.getByRole("link", { name: "Create account", exact: true }).waitFor();
+    await page.goto(authUrl("/login"));
+    state.owner = { ...account, id: "00000000-0000-4000-8000-000000000004", email: "second@example.test" };
+    await fillAccount(page);
+    await page.getByLabel("Email address", { exact: true }).fill(state.owner.email);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await writing.getByTitle(state.owner.email, { exact: true }).waitFor({ state: "attached" });
+    await login.waitFor({ state: "detached" });
+    assert.equal(await firstOwner.count(), 0);
+    assert.doesNotMatch(await writing.locator("body").innerText(), /account@example\.test/);
+    assert.deepEqual(state.unexpected, []);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); }
+});
+
+test("an expired session and offline identity service leave the form safe to retry", async () => {
+  const f = await fixture();
+  const { page, state } = f;
+  try {
+    await page.goto(authUrl("/login"));
+    await fillAccount(page);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await page.getByRole("button", { name: "Sign out", exact: true }).waitFor();
+    await page.evaluate(() => {
+      const key = Object.keys(localStorage).find(name => name.endsWith("-auth-token"));
+      const prior = JSON.parse(localStorage.getItem(key));
+      localStorage.setItem(key, JSON.stringify({ ...prior, expires_at: 1 }));
+    });
+    await page.goto(authUrl("/login"));
+    await page.getByLabel("Email address", { exact: true }).waitFor();
+    assert.equal(state.refreshes, 1);
+    assert.equal(await page.getByRole("button", { name: "Sign out", exact: true }).count(), 0);
+    state.failure = "offline";
+    await fillAccount(page);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: "Check your connection" }).waitFor();
+    assert.equal(await page.getByLabel("Password", { exact: true }).inputValue(), "");
+    state.failure = "";
+    await fillAccount(page);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await page.getByRole("button", { name: "Sign out", exact: true }).waitFor();
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); }
+});
+
+test("unexpected credential parameters cannot initialize workspace sessions or remain in the URL", async () => {
+  const f = await fixture();
+  try {
+    const fragment = "#access_token=private-fixture&refresh_token=private-fixture&type=recovery&expires_in=3600&token_type=bearer";
+    for (const destination of [authUrl("/workspaces"), authUrl("/writing"), authUrl("/login"), unavailable.base + "/reset-password"]) {
+      await f.page.goto(destination + "?token_hash=private-fixture" + fragment);
+      await f.page.locator("#root > :first-child").waitFor();
+      assert.doesNotMatch(f.page.url(), /private-fixture/);
+      assert.equal(await f.page.evaluate(() => Object.keys(localStorage).some(key => key.endsWith("-auth-token"))), false);
+    }
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); }
+});
+
+test("keyboard focus can reach the login controls with a reduced mobile viewport", async () => {
+  const f = await fixture({ width: 375, height: 440 });
+  const { page } = f;
+  try {
+    await page.goto(authUrl("/login"));
+    await page.getByLabel("Email address").waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement.id), "rukh-login-title");
+    for (const selector of [".rukh-login-google", "#rukh-login-email", "#rukh-login-password", ".rukh-login-password-field button", ".rukh-login-submit"]) {
+      await page.keyboard.press("Tab");
+      const focused = page.locator(selector + ":focus");
+      await focused.waitFor();
+      const bounds = await focused.boundingBox();
+      assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= 440);
+    }
+    await checkLayout(page, 375);
+  } finally { await f.close(); }
+});
+
+test("double registration submits once and the signup code returns to Writing in the original browser", async () => {
+  const f = await fixture();
+  const { page, state } = f;
+  try {
+    await page.goto(authUrl("/signup", "/writing"));
+    await fillAccount(page, true);
+    await page.getByLabel("Email address").fill("  Account@EXAMPLE.test  ");
+    await page.getByRole("form", { name: "Account access" }).evaluate(form => {
+      form.requestSubmit();
+      form.requestSubmit();
+    });
+    await page.getByRole("heading", { name: "Check your inbox" }).waitFor();
+    assert.equal(state.signUps.length, 1);
+    assert.equal(state.signUps[0].payload.email, account.email);
+    const callback = new URL(state.signUps[0].redirectTo);
+    callback.searchParams.set("code", "signup-test-code");
+    await page.goto(callback.href);
+    await page.getByTitle(account.email, { exact: true }).waitFor({ state: "attached" });
+    assert.equal(page.url(), authUrl("/writing"));
+    assert.equal(state.exchanges.length, 1);
     assert.deepEqual(f.errors, []);
   } finally { await f.close(); }
 });

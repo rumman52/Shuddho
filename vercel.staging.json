@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "installCommand": "npm ci",
+  "buildCommand": "cd apps/web-editor && node scripts/check-auth-config.mjs --staging && npm run build",
+  "outputDirectory": "apps/web-editor/dist",
+  "rewrites": [
+    { "source": "/backend/:path*", "destination": "https://shuddho-api-staging.onrender.com/:path*" },
+    { "source": "/(.*)", "destination": "/index.html" }
+  ],
+  "git": { "deploymentEnabled": false }
+}

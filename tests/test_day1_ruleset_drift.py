@@ -25,17 +25,32 @@ def policy():
                 "required_review_thread_resolution": True,
                 "require_code_owner_review": False,
             }},
-            {"type": "required_status_checks", "parameters": {
-                "strict_required_status_checks_policy": True,
-                "do_not_enforce_on_create": False,
-                "required_status_checks": [
-                    {"context": "test-and-build", "integration_id": 15368},
-                    {"context": "coworker", "integration_id": 15368},
-                    {"context": "ci-merge-gate", "integration_id": 15368},
-                ],
-            }},
+            required_status_rule([{ "context": "test-and-build", "integration_id": 15368 }]),
         ],
     }
+
+
+def required_status_rule(rows=None):
+    return {"type": "required_status_checks", "parameters": {
+        "strict_required_status_checks_policy": True,
+        "do_not_enforce_on_create": False,
+        "required_status_checks": rows if rows is not None else [
+            {"context": name, "integration_id": 15368}
+            for name in ("test-and-build", "coworker", "ci-merge-gate")
+        ],
+    }}
+
+
+def legacy_policy():
+    value = policy()
+    value["rules"][-1] = required_status_rule()
+    return value
+
+
+def legacy_live():
+    value = live()
+    value["rules"][-1] = required_status_rule()
+    return value
 
 
 def branch():
@@ -53,7 +68,7 @@ def live():
 
 def test_live_day1_drift_is_explicit_and_never_qualified():
     item = live()
-    item["rules"] = item["rules"][:-1]
+    item["rules"].append(required_status_rule())
     params = item["rules"][2]["parameters"]
     params.update(required_approving_review_count=0, dismiss_stale_reviews_on_push=False,
                   require_last_push_approval=False, required_review_thread_resolution=False)
@@ -63,8 +78,7 @@ def test_live_day1_drift_is_explicit_and_never_qualified():
     assert report["merge_enforcement_verified"] is False
     for gap in ("reviews.independent_approval_count", "reviews.dismiss_stale_reviews_on_push",
                 "reviews.require_last_push_approval", "reviews.required_review_thread_resolution",
-                "ruleset.unique_required_status_checks", "checks.first_party_test-and-build",
-                "checks.first_party_ci-merge-gate"):
+                "checks.original_test_and_build"):
         assert gap in report["drift"]
 
 
@@ -99,10 +113,10 @@ def test_inconsistent_pull_request_settings_are_rejected_before_comparison():
 
 
 def test_status_check_wrong_integration_or_boolean_id_fails_closed():
-    item = live()
+    item = legacy_live()
     item["rules"][-1]["parameters"]["required_status_checks"][0]["integration_id"] = True
     report = analyze(branch(), item, policy(), expected_main_sha=SHA)
-    assert "checks.first_party_test-and-build" in report["drift"]
+    assert "checks.original_test_and_build" in report["drift"]
 
 
 def test_cli_writes_one_private_report_and_will_not_overwrite(tmp_path, capsys):
@@ -169,14 +183,14 @@ def test_cli_rejects_symlinked_input(tmp_path):
     ]) == 2
 
 def test_live_ruleset_missing_mandatory_coworker_cannot_be_ignored():
-    weakened_live = live()
+    weakened_live = legacy_live()
     checks = weakened_live["rules"][-1]["parameters"]["required_status_checks"]
     weakened_live["rules"][-1]["parameters"]["required_status_checks"] = [
         entry for entry in checks if entry["context"] != "coworker"
     ]
     report = analyze(branch(), weakened_live, policy(), expected_main_sha=SHA)
     assert report["status"] == "blocked_configuration"
-    assert "checks.first_party_coworker" in report["drift"]
+    assert "checks.original_test_and_build" in report["drift"]
     assert report["qualified"] is False
 
     good = analyze(branch(), live(), policy(), expected_main_sha=SHA)
@@ -191,7 +205,7 @@ def test_live_ruleset_missing_mandatory_coworker_cannot_be_ignored():
     {"context": "test-and-build", "integration_id": 15368},
 ])
 def test_reviewed_policy_rejects_untrusted_or_duplicate_additional_checks(bad_check):
-    updated_policy = policy()
+    updated_policy = legacy_policy()
     updated_policy["rules"][-1]["parameters"]["required_status_checks"].append(bad_check)
     with pytest.raises(EvidenceError, match="reviewed policy"):
         analyze(branch(), live(), updated_policy, expected_main_sha=SHA)
@@ -221,20 +235,20 @@ def test_cli_rejects_duplicate_json_keys_and_nonfinite_values(
     assert report["status"] == "blocked_input"
 
 
-def test_coworker_is_unconditionally_required_even_if_checked_in_template_is_weakened():
-    # A modified checked-in template cannot make the third Day 1 check
-    # disappear from BOTH the policy and a supplied live snapshot.
-    weakened_policy = policy()
+def test_reviewed_policy_cannot_add_ci_requirements_to_hide_drift():
+    # Reintroducing checks in both the template and captured rule cannot
+    # make additional CI requirements look compliant.
+    weakened_policy = legacy_policy()
     checks = weakened_policy["rules"][-1]["parameters"]["required_status_checks"]
     weakened_policy["rules"][-1]["parameters"]["required_status_checks"] = [
         entry for entry in checks if entry["context"] != "coworker"
     ]
-    weakened_live = live()
+    weakened_live = legacy_live()
     checks = weakened_live["rules"][-1]["parameters"]["required_status_checks"]
     weakened_live["rules"][-1]["parameters"]["required_status_checks"] = [
         entry for entry in checks if entry["context"] != "coworker"
     ]
-    with pytest.raises(EvidenceError, match="mandatory first-party checks"):
+    with pytest.raises(EvidenceError, match="original test-and-build"):
         analyze(branch(), weakened_live, weakened_policy, expected_main_sha=SHA)
 
 
@@ -270,36 +284,34 @@ def test_coworker_is_unconditionally_required_even_if_checked_in_template_is_wea
 )
 def test_live_untrusted_or_ambiguous_extra_status_rows_are_blocked(extra_rows):
     """Offline snapshots must not hide an extra native check that cannot be trusted."""
-    snapshot = live()
+    snapshot = legacy_live()
     snapshot["rules"][-1]["parameters"]["required_status_checks"].extend(extra_rows)
     report = analyze(branch(), snapshot, policy(), expected_main_sha=SHA)
     assert report["status"] == "blocked_configuration"
-    assert "checks.unambiguous_first_party_rows" in report["drift"]
+    assert "checks.original_test_and_build" in report["drift"]
     assert report["qualified"] is False
 
 
 def test_unexpected_keys_on_mandatory_native_status_row_are_detected():
-    snapshot = live()
+    snapshot = legacy_live()
     snapshot["rules"][-1]["parameters"]["required_status_checks"][0]["unknown"] = "ignored-before"
     report = analyze(branch(), snapshot, policy(), expected_main_sha=SHA)
-    assert "checks.unambiguous_first_party_rows" in report["drift"]
+    assert "checks.original_test_and_build" in report["drift"]
 
 
 def test_reviewed_policy_rejects_extra_unrecognized_status_row_keys():
-    altered = policy()
+    altered = legacy_policy()
     altered["rules"][-1]["parameters"]["required_status_checks"][0]["unreviewed"] = True
     with pytest.raises(EvidenceError, match="reviewed policy"):
         analyze(branch(), live(), altered, expected_main_sha=SHA)
 
 
-def test_one_unique_extra_first_party_native_check_remains_nonqualifying_candidate():
+def test_additional_first_party_native_requirements_are_policy_drift():
     snapshot = live()
-    snapshot["rules"][-1]["parameters"]["required_status_checks"].append(
-        {"context": "additional-first-party", "integration_id": 15368}
-    )
+    snapshot["rules"].append(required_status_rule())
     report = analyze(branch(), snapshot, policy(), expected_main_sha=SHA)
-    assert report["status"] == "configuration_candidate"
-    assert report["drift"] == []
+    assert report["status"] == "blocked_configuration"
+    assert "checks.original_test_and_build" in report["drift"]
     assert report["qualified"] is False
     assert report["merge_enforcement_verified"] is False
 
@@ -456,3 +468,19 @@ def test_input_replaced_by_symlink_at_open_is_rejected(
     assert swapped is True
     assert code == 2
     assert json.loads(capsys.readouterr().out)["status"] == "blocked_input"
+
+
+@pytest.mark.parametrize("rules", [None, {}, [{"type": "pull_request"}], [None]])
+def test_malformed_live_rules_fail_with_drift_instead_of_exception(rules):
+    snapshot = live()
+    snapshot["rules"] = rules
+    report = analyze(branch(), snapshot, policy(), expected_main_sha=SHA)
+    assert report["status"] == "blocked_configuration"
+
+
+def test_empty_status_check_rule_is_drift():
+    snapshot = live()
+    check = required_status_rule()
+    check["parameters"]["required_status_checks"] = []
+    snapshot["rules"][-1] = check
+    assert "checks.original_test_and_build" in analyze(branch(), snapshot, policy(), expected_main_sha=SHA)["drift"]

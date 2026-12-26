@@ -101,6 +101,8 @@ class DeepSeekDraftModel:
         )
 
     async def generate(self, messages, language, source_ids):
+        if self.settings.chat_provider == "disabled":
+            raise DraftFailure("task_execution_disabled", "AI task execution is disabled for this workspace.")
         if not self.settings.deepseek_api_key:
             raise DraftFailure("model_not_configured", "Your coworker is temporarily unavailable. Please try again later.")
         started = time.monotonic()

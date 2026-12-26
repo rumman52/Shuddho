@@ -1137,3 +1137,205 @@ for (const available of [true, false]) {
     }, data);
   });
 }
+
+
+test("history remains visible when activity refresh fails", async () => {
+  const data = fixture([{ ...record, message_sequence: 1 }]);
+  data.client.conversationHistory = async () => ({ items: [{ id: "message-1", conversation_id: record.id, sequence: 1, text: "Recovered message", selected_sources: [], resource_links: [], created_at: timestamp }] });
+  data.client.conversationActivityHistory = async () => { throw new Error("Activity unavailable"); };
+  await mount(async tree => {
+    assert.match(JSON.stringify(tree.toJSON()), /Recovered message/);
+    assert.match(JSON.stringify(tree.toJSON()), /Activity unavailable/);
+  }, data);
+});
+
+
+test("post-send reload preserves history when activity fails", async () => {
+  const { data, items } = handoffFixture();
+  const append = data.client.appendConversationMessage;
+  let activityFails = false;
+  data.client.appendConversationMessage = async (id, value, key) => {
+    const saved = await append(id, value, key);
+    items.push({ ...items[0], id: "late", sequence: 4, text: "Recovered on reload" });
+    activityFails = true;
+    return saved;
+  };
+  data.client.conversationActivityHistory = async () => {
+    if (activityFails) throw new Error("Activity unavailable");
+    return { items: [] };
+  };
+  Object.assign(data.client, { replyToConversationMessage: async () => { throw new Error("Lost stream"); } });
+  await mount(async tree => {
+    await send(tree, "Hello");
+    assert.match(JSON.stringify(tree.toJSON()), /Recovered on reload/);
+    assert.match(JSON.stringify(tree.toJSON()), /Reconnecting to conversation history/);
+  }, data);
+});
+
+
+test("admitted steering is acknowledged when refresh fails", async () => {
+  const data = fixture([{ ...record, message_sequence: 1 }]);
+  const message = { id: "message-steer", conversation_id: record.id, sequence: 1, text: "Prepare a report", selected_sources: [], resource_links: [{ resource_type: "agent_run", resource_id: "run-steer" }], created_at: timestamp };
+  let failed = false;
+  let steers = 0;
+  data.client.conversationHistory = async () => ({ items: [message] });
+  data.client.conversationActivityHistory = async () => {
+    if (failed) throw new Error("Activity unavailable");
+    return { items: [{ message_id: message.id, sequence: 1, run_id: "run-steer", state: "running", phase: "planning", cancel_requested: false, event_sequence: 4, steering_revision: 2, runtime_version: 3, updated_at: timestamp, detail: "Planning the report" }] };
+  };
+  Object.assign(data.client, { steerConversationAgent: async () => { steers++; failed = true; return { run_id: "run-steer", steering_revision: 3 }; } });
+  await mount(async tree => {
+    await act(async () => tree.root.findByProps({ "aria-label": "Steer Agent task" }).props.onClick());
+    const input = tree.root.findByProps({ "aria-label": "Instruction for Agent" });
+    await act(async () => input.props.onChange({ target: { value: "Prioritize the Bangla summary." } }));
+    const form = tree.root.findByProps({ "aria-label": "Steer Agent form" });
+    await act(async () => form.props.onSubmit({ preventDefault() {} }));
+    assert.equal(steers, 1);
+    assert.match(JSON.stringify(tree.toJSON()), /Instruction added/);
+    assert.match(JSON.stringify(tree.toJSON()), /Activity unavailable/);
+  }, data, {}, "?conversation=conversation-1");
+});
+
+
+test("admitted cancellation is acknowledged when refresh fails", async () => {
+  const data = fixture([{ ...record, message_sequence: 1 }]);
+  const message = { id: "message-cancel", conversation_id: record.id, sequence: 1, text: "Prepare a report", selected_sources: [], resource_links: [{ resource_type: "agent_run", resource_id: "run-cancel" }], created_at: timestamp };
+  let failed = false;
+  let cancellations = 0;
+  data.client.conversationHistory = async () => ({ items: [message] });
+  data.client.conversationActivityHistory = async () => {
+    if (failed) throw new Error("Activity unavailable");
+    return { items: [{ message_id: message.id, sequence: 1, run_id: "run-cancel", state: "running", phase: "planning", cancel_requested: false, event_sequence: 4, steering_revision: 2, runtime_version: 3, updated_at: timestamp, detail: "Planning the report" }] };
+  };
+  Object.assign(data.client, { cancelConversationAgent: async () => { cancellations++; failed = true; return {}; } });
+  await mount(async tree => {
+    const button = tree.root.findAllByType("button").find(node => node.children.join("") === "Cancel Agent work");
+    assert.ok(button);
+    await act(async () => button.props.onClick());
+    assert.equal(cancellations, 1);
+    assert.match(JSON.stringify(tree.toJSON()), /Agent cancellation recorded/);
+    assert.match(JSON.stringify(tree.toJSON()), /Activity unavailable/);
+  }, data, {}, "?conversation=conversation-1");
+});
+
+
+test("stop control states that only receiving stops", async () => {
+  const data = fixture([record]);
+  const message = { id: "saved-message", conversation_id: record.id, sequence: 1, text: "Explain recursion", assistant_reply: null, selected_sources: [], resource_links: [], created_at: timestamp };
+  let streaming = false;
+  let stopped = false;
+  data.client.conversationHistory = async () => ({ items: [message] });
+  data.client.appendConversationMessage = async () => message;
+  Object.assign(data.client, { runtimeManifest: async () => ({ capabilities: { conversation_replies: true } }), replyToConversationMessageStream: async (_id: string, _messageId: string, _sequence: number, _onUpdate: unknown, signal: AbortSignal) => { streaming = true; await new Promise<void>(resolve => signal.addEventListener("abort", () => { stopped = true; resolve(); }, { once: true })); return { state: "generating", text: "" }; } });
+  await mount(async tree => {
+    await act(async () => { tree.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: "Explain recursion" } }); });
+    await act(async () => { void tree.root.findByProps({ "aria-label": "Message composer" }).props.onSubmit({ preventDefault() {} }); });
+    assert.equal(streaming, true);
+    const button = tree.root.findAllByType("button").find(node => node.children.join("") === "Stop receiving");
+    assert.ok(button);
+    await act(async () => { button.props.onClick(); });
+    assert.equal(stopped, true);
+    assert.match(JSON.stringify(tree.toJSON()), /Stopped receiving the response/);
+  }, data);
+});
+
+test("history renders before a slow activity refresh finishes", async () => {
+  const data = fixture([{ ...record, message_sequence: 1 }]);
+  let finishActivity: () => void = () => {};
+  data.client.conversationHistory = async () => ({ items: [{ id: "message-slow", conversation_id: record.id, sequence: 1, text: "Recovered promptly", selected_sources: [], resource_links: [], created_at: timestamp }] });
+  Object.assign(data.client, { conversationActivityHistory: () => new Promise(resolve => { finishActivity = () => resolve({ items: [], message_sequence: 1 }); }) });
+  await mount(async tree => {
+    try {
+      assert.match(JSON.stringify(tree.toJSON()), /Recovered promptly/);
+    } finally {
+      await act(async () => { finishActivity(); });
+    }
+  }, data);
+});
+
+
+test("post-send history renders before a slow activity reload finishes", async () => {
+  const { data, items } = handoffFixture();
+  const append = data.client.appendConversationMessage;
+  let slow = false;
+  let pending = false;
+  let finishActivity: () => void = () => {};
+  data.client.appendConversationMessage = async (id, value, key) => {
+    const saved = await append(id, value, key);
+    items.push({ ...items[0], id: "late-slow", sequence: 4, text: "Recovered before activity" });
+    slow = true;
+    return saved;
+  };
+  data.client.conversationActivityHistory = async () => {
+    if (!slow) return { items: [] };
+    pending = true;
+    return await new Promise(resolve => { finishActivity = () => resolve({ items: [] }); });
+  };
+  Object.assign(data.client, { replyToConversationMessage: async () => { throw new Error("Lost stream"); } });
+  await mount(async tree => {
+    try {
+      await act(async () => tree.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: "Hello" } }));
+      await act(async () => { void tree.root.findByProps({ "aria-label": "Message composer" }).props.onSubmit({ preventDefault() {} }); });
+      assert.equal(pending, true);
+      assert.match(JSON.stringify(tree.toJSON()), /Recovered before activity/);
+    } finally {
+      await act(async () => { finishActivity(); });
+    }
+  }, data);
+});
+
+
+test("reconnect preserves message identity and mode after a lost response", async () => {
+  const { data } = handoffFixture();
+  const requests: Array<Parameters<CoworkerClient["replyToConversationMessage"]>> = [];
+  Object.assign(data.client, { replyToConversationMessage: async (...args: Parameters<CoworkerClient["replyToConversationMessage"]>) => { requests.push(args); throw new Error("Lost response"); } });
+  await mount(async tree => {
+    await send(tree, "What was agreed?");
+    await act(async () => tree.root.findByProps({ "aria-label": "Retry AI reply" }).props.onClick());
+    assert.ok(requests.length >= 1);
+    if (requests.length > 1) {
+      assert.deepEqual(requests[1]?.slice(0, 3), requests[0]?.slice(0, 3));
+      assert.equal(requests[1]?.[5], requests[0]?.[5]);
+    }
+    assert.equal(data.calls.messages.length, 1);
+  }, data);
+});
+
+test("a history poll cannot erase an in-flight delta and resumes after the reply closes", async context => {
+  context.mock.timers.enable({ apis: ["setInterval"] });
+  const data = fixture([record]);
+  const message = { id: "saved-message", conversation_id: record.id, sequence: 1, text: "Hello",
+    selected_sources: [], resource_links: [], created_at: timestamp };
+  const complete = { state: "completed" as const, text: "Delta_44বাংলা উত্তর" };
+  let finish!: () => void;
+  let settled = false;
+  let reads = 0;
+  data.client.conversationHistory = async () => {
+    reads++;
+    return { items: [{ ...message, assistant_reply: settled ? complete : undefined }] };
+  };
+  data.client.appendConversationMessage = async () => message;
+  Object.assign(data.client, {
+    runtimeManifest: async () => ({ capabilities: { conversation_replies: true } }),
+    replyToConversationMessageStream: async (_id: string, _mid: string, _seq: number,
+      update: (reply: { state: "generating"; text: string }) => void) => {
+      update({ state: "generating", text: "Delta_44বাংলা" });
+      await new Promise<void>(resolve => { finish = resolve; });
+      settled = true;
+      return complete;
+    },
+  });
+  await mount(async tree => {
+    await act(async () => { tree.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: message.text } }); });
+    await act(async () => { void tree.root.findByProps({ "aria-label": "Message composer" }).props.onSubmit({ preventDefault() {} }); });
+    try {
+      assert.match(JSON.stringify(tree.toJSON()), /Delta_44বাংলা/);
+      await act(async () => { context.mock.timers.tick(5000); });
+      assert.match(JSON.stringify(tree.toJSON()), /Delta_44বাংলা/);
+    } finally { await act(async () => { finish(); }); }
+    const before = reads;
+    await act(async () => { context.mock.timers.tick(5000); });
+    assert.ok(reads > before);
+    assert.match(JSON.stringify(tree.toJSON()), /Delta_44বাংলা উত্তর/);
+  }, data);
+});

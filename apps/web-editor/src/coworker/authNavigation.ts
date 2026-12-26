@@ -45,8 +45,8 @@ export function authDestination(pathname: string, search: string, origin: string
   return safeAuthReturnTo(requested ?? (pathname + search), origin);
 }
 
-export function authPageUrl(mode: AuthMode, returnTo = "/coworker"): string {
-  const path = { signin: "/login", signup: "/signup", reset: "/forgot-password", recovery: "/reset-password", confirm: "/verify-email" }[mode];
+export function authPageUrl(mode: AuthMode | "callback", returnTo = "/coworker"): string {
+  const path = { callback: "/auth/callback", signin: "/login", signup: "/signup", reset: "/forgot-password", recovery: "/reset-password", confirm: "/verify-email" }[mode];
   const safe = safeAuthReturnTo(returnTo, "https://rukh.invalid");
   return safe === "/coworker" ? path : `${path}?${new URLSearchParams({ returnTo: safe })}`;
 }
@@ -58,7 +58,10 @@ export function authCallbackError(pathname: string, search: string, hash: string
   const fragment = new URLSearchParams(hash.replace(/^#/, ""));
   const code = query.get("error_code") ?? fragment.get("error_code");
   const error = query.get("error") ?? fragment.get("error");
-  if (!code && !error) return null;
+  if (!code && !error && !query.has("error_description") && !fragment.has("error_description")) return null;
+  if (error === "access_denied" && !code && pathname.startsWith("/auth/callback")) {
+    return "Sign-in was cancelled. Try again or use email.";
+  }
   return code === "otp_expired" || error === "access_denied"
     ? "This account link is invalid or has expired. Request a new link to continue."
     : "Sign-in could not finish. Try again or request a new account link.";

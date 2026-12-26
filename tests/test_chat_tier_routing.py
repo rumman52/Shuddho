@@ -275,6 +275,60 @@ def test_disabled_free_route_does_not_resolve_or_fall_through_to_paid(container)
     assert not calls["free"] and not calls["premium"]
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("tier", ["FREE", "PAID"])
+def test_disabled_provider_closes_free_chat_at_the_http_boundary(container, signed_client, tier, streaming):
+    service, owner, conversation, calls = configured(container, tier, settings_changes={"chat_provider": "disabled"})
+    message = append(container, owner, conversation)
+    client, headers = signed_client
+    path = f'/api/v1/conversations/{conversation["id"]}/messages/{message["id"]}/reply'
+    if streaming:
+        path += "/stream"
+
+    response = client.post(path, headers=headers(), json={"expected_sequence": 1, "reply_mode": "free"})
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "free_chat_unavailable"
+    assert not calls["free"] and not calls["premium"]
+    with service.sessions() as db:
+        assert db.get(ConversationMessage, message["id"]).assistant_reply is None
+        assert db.scalar(select(ProviderLease)) is None
+        assert db.scalar(select(ProviderQuotaWindow)) is None
+    profile = client.get("/api/v1/me", headers=headers())
+    assert profile.status_code == 200
+    assert profile.json()["access"]["allowed_reply_modes"] == []
+    assert profile.json()["access"]["default_reply_mode"] is None
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_disabled_provider_blocks_direct_free_transport(container, streaming):
+    from services.coworker.conversation_groq import GroqReplyError
+
+    service, _owner, _conversation, calls = configured(container, settings_changes={"chat_provider": "disabled"})
+    messages = [{"role": "system", "content": "Fixture policy."}, {"role": "user", "content": "Hello."}]
+
+    async def attempt():
+        if streaming:
+            return [part async for part in service.groq_model.stream(messages)]
+        return await service.groq_model.generate(messages)
+
+    with pytest.raises(GroqReplyError):
+        asyncio.run(attempt())
+    assert not calls["free"] and not calls["premium"]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_disabled_provider_preserves_completed_free_reply_without_redispatch(container, streaming):
+    service, owner, conversation, calls = configured(container)
+    message = append(container, owner, conversation)
+    first = asyncio.run(invoke(service, owner, conversation, message, "free"))
+    service.settings = replace(service.settings, chat_provider="disabled")
+    service.entitlement_resolver = lambda *_args: pytest.fail("Stored reply requested new access")
+
+    assert asyncio.run(invoke(service, owner, conversation, message, "free", streaming)) == first
+    assert len(calls["free"]) == 1 and not calls["premium"]
+
+
 def test_project_reply_replays_after_project_and_reply_flags_close(container):
     service, owner, conversation, calls = configured(container)
     service.settings = replace(service.settings, projects_enabled=True)
@@ -602,3 +656,48 @@ def test_unpaid_work_intent_is_denied_without_denying_plain_save(container):
     saved = append(container, owner, conversation, intent="save")
     assert saved["intent"] == "save" and saved["assistant_reply"] is None
     assert not calls["free"] and not calls["premium"]
+
+
+def test_private_provisioning_updates_existing_profile_without_exposing_a_public_grant(container, signed_client):
+    from services.coworker.provisioning import ingest_receipt
+
+    client, headers = signed_client
+    settings = replace(container.settings, access_policy_enabled=True, chat_tier_routing_enabled=True,
+                       entitlement_source="fixture-authority", entitlement_source_version="v1",
+                       conversations_enabled=True, conversation_replies_enabled=True, deepseek_api_key="fixture")
+    container.settings = settings
+
+    def access():
+        response = client.get("/api/v1/me", headers=headers())
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        return response.json()["access"]
+
+    sessions = container.repository.sessions
+    assert access()["status"] == "unknown"
+    now = utcnow()
+    original = dict(issuer=ISSUER, subject="alice", tier="PAID", source="fixture-authority", source_version="v1",
+                    revision="one", sequence=1, observed_at=now.isoformat(), expires_at=(now + timedelta(seconds=120)).isoformat())
+
+    def publish_record(**changes):
+        ingest_receipt(sessions, settings, json.dumps(original | changes).encode())
+
+    for invalid in ({"subject": "missing"}, {"issuer": "https://different.example"}, {"source": "browser"},
+                    {"source_version": "v2"}, {"tier": "TRIAL"}, {"sequence": True}, {"owner": "alice"},
+                    {"observed_at": now.replace(tzinfo=None).isoformat()},
+                    {"expires_at": (now + timedelta(seconds=301)).isoformat()}):
+        with pytest.raises(ValueError):
+            publish_record(**invalid)
+    with pytest.raises(ValueError):
+        ingest_receipt(sessions, settings, b'{"tier":"FREE",' + json.dumps(original).encode()[1:])
+    assert access()["status"] == "unknown"
+    publish_record()
+    publish_record()
+    assert access()["can_start_work"] and "premium" in access()["allowed_reply_modes"]
+    with sessions() as db:
+        assert len(db.scalars(select(AuditEvent).where(AuditEvent.action == "access.entitlement_published")).all()) == 1
+    publish_record(tier="FREE", revision="two", sequence=2)
+    with pytest.raises(ValueError):
+        publish_record()
+    assert access()["tier"] == "free" and not access()["can_start_work"]
+    publish_record(tier="UNKNOWN", revision="three", sequence=3)
+    assert access()["status"] == "unknown"

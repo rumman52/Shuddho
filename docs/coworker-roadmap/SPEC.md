@@ -109,7 +109,10 @@ success. Provider confirmation needs exact receipt validation.
 
 Separate statuses: planned, implemented, repository-verified, staging-verified,
 production-qualified and activated. A status change carries exact revision and evidence.
-CI must run mandatory safety tests with required dependencies and zero skips.
+CI provides test results with the relevant dependencies. The owner's latest
+26 December 2026 instruction restores only the original `test-and-build` merge
+check. Add no further required checks. Staging source validation does not wait
+for CI results. Record failures, skips and unrun tests accurately.
 
 Define all 16 Phase 11 outcomes in ROADMAP.md. Prove dispatch/recovery through actual
 public API, PostgreSQL, Temporal and process interruption where relevant. Pure model

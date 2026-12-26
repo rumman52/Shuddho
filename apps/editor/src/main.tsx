@@ -1,4 +1,5 @@
 import React from "react";
+import { prepareAuthLocation } from "@rukh/auth/location";
 import { createRoot } from "react-dom/client";
 import "@rukh/design-system/tokens.css";
 import "../../web-editor/src/styles.css";
@@ -9,6 +10,7 @@ import WorkspaceShell from "../../web-editor/src/WorkspaceShell";
 import { getStandaloneAppRoute } from "../../web-editor/src/appRoutes.mjs";
 import { initializeRukhTheme } from "../../web-editor/src/lib/theme";
 
+prepareAuthLocation(import.meta.env.VITE_SUPABASE_URL, import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY);
 initializeRukhTheme();
 
 const root = document.getElementById("root");

@@ -129,7 +129,7 @@ def test_ci_merge_gate_finishes_without_review_events_or_credentials():
     workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "pull_request_review:" not in workflow
     gate = workflow.split("\n  ci-merge-gate:\n", 1)[1].split("\n\n  ", 1)[0]
-    assert "Require complete CI success" in gate
+    assert "Report CI verification results" in gate
     assert "permissions: {}" in gate
     assert "scripts.independent_review_gate" not in gate
     assert "GITHUB_TOKEN" not in gate

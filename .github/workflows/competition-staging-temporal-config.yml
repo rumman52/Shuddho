@@ -19,15 +19,14 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Require exact main CI before protected credentials
+      - name: Verify current main source before protected credentials
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 -m scripts.pa10_source_gate --repository "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --ci-only
+        run: python3 -m scripts.pa10_source_gate --repository "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --source-only
   configure:
     needs: source_gate
     if: ${{ needs.source_gate.result == 'success' && github.repository == 'rumman52/Shuddho' && github.ref == 'refs/heads/main' }}

@@ -86,7 +86,7 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
   initialDraft?: string;
   onInitialDraftChange?: (draft: string) => void;
 }) {
-  const [newChatRevision, setNewChatRevision] = useState(0);
+  const [chatEntry, setChatEntry] = useState({ revision: 0, startEmpty: false });
   const [projectEntryRevision, setProjectEntryRevision] = useState(0);
   const [projectCreateMode, setProjectCreateMode] = useState(false);
   const [view, setView] = useState<CoworkerView>(() => {
@@ -143,6 +143,8 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
   const [notice, setNotice] = useState("");
   const [connection, setConnection] = useState("");
   const [reload, setReload] = useState(0);
+  const [dataError, setDataError] = useState("");
+  const [catalogReady, setCatalogReady] = useState(false);
   const submission = useRef<{ fingerprint: string; key: string }>();
   const accountEmail = useRef(email);
   const notesInput = useRef<HTMLTextAreaElement>(null);
@@ -209,6 +211,9 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
     }
     setRecentSearch("");
     setRecentSearchOpen(false);
+    // A new-chat request applies only to that entry. Opening saved history
+    // must load its URL even after an earlier empty chat was requested.
+    setChatEntry(current => ({ revision: current.revision + 1, startEmpty: false }));
     setView("conversations");
     setNavigationOpen(false);
   }
@@ -253,6 +258,8 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
   }, [refreshAccess]);
 
   useEffect(() => {
+    setDataError("");
+    setCatalogReady(false);
     // Free Chat must not depend on paid catalogs or task/document bootstrap.
     // An explicit history view may still load the owner's retained records.
     if (!workspace || profileOwner?.client !== client || profileOwner.email !== email ||
@@ -264,17 +271,29 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
       if (error instanceof WorkspaceError && error.status === 404) return { skills: [originalService], upload_formats: ["txt", "docx", "pdf"] };
       throw error;
     }) : Promise.resolve({ skills: [originalService], upload_formats: ["txt", "docx", "pdf"] });
-    Promise.all([client.list(controller.signal), client.documents(controller.signal), catalog]).then(([tasks, files, catalog]) => {
+    // A slow catalog must not delay retained history or active-task controls.
+    const failed = (error: unknown) => {
+      if (!controller.signal.aborted) setDataError(message(error));
+    };
+    catalog.then(result => {
       if (controller.signal.aborted) return;
-      setHistory(tasks.tasks); setDocuments(files.documents); setSkills(catalog.skills);
-      setUploadFormats((catalog.upload_formats ?? ["txt", "docx", "pdf"]).filter(format => ["txt", "docx", "pdf", "csv", "xlsx", "pptx"].includes(format)));
+      setSkills(result.skills);
+      setUploadFormats((result.upload_formats ?? ["txt", "docx", "pdf"]).filter(format => ["txt", "docx", "pdf", "csv", "xlsx", "pptx"].includes(format)));
+      setCatalogReady(access.canStartWork);
+    }).catch(failed);
+    client.documents(controller.signal).then(files => {
+      if (!controller.signal.aborted) setDocuments(files.documents);
+    }).catch(failed);
+    client.list(controller.signal).then(tasks => {
+      if (controller.signal.aborted) return;
+      setHistory(tasks.tasks);
       setSelected(current => {
         if (current && tasks.tasks.some(item => item.id === current)) return current;
         let saved = "";
         try { saved = sessionStorage.getItem("shuddho:coworker:" + workspace.account_id) ?? ""; } catch { /* Storage is optional. */ }
         return tasks.tasks.some(item => item.id === saved) ? saved : tasks.tasks[0]?.id ?? "";
       });
-    }).catch(error => { if (!controller.signal.aborted) setError(message(error)); });
+    }).catch(failed);
     return () => controller.abort();
   }, [client, email, reload, workspace?.account_id, profileOwner, access.canStartWork, view === "drafts"]);
 
@@ -303,7 +322,7 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (busy || !access.canStartWork) return;
+    if (busy || !access.canStartWork || !catalogReady || !activeSkill) return;
     setBusy("submit"); setError(""); setNotice("");
     const input = { ...(skillId === "report_email" ? {} : { skill_id: skillId }), instruction, notes, document_ids: selectedDocs, output_language: language === "custom" ? customLanguage : language,
       ...(skillId === "research" ? { research } : {}) };
@@ -364,6 +383,7 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
       const isProjects = new URLSearchParams(window.location.search).get("view") === "projects";
       const nextView = path === "/fly" ? "sandbox" : getInitialCoworkerViewFromLocation(path, window.location.search);
       if (isProjects) setProjectEntryRevision(value => value + 1);
+      if (nextView === "conversations") setChatEntry(current => ({ revision: current.revision + 1, startEmpty: false }));
       setProjectCreateMode(false);
       setView(nextView);
     };
@@ -385,7 +405,8 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
         </div>
       </details>
     </header>
-    {error && <div className="cw-error cw-banner" role="alert">{error} {!workspace && <button className="cw-text-button" onClick={() => setReload(value => value + 1)}>Try again</button>}</div>}
+    {error && <div className="cw-error cw-banner" role="alert">{error} {!workspace && <button className="cw-text-button" onClick={refreshAccess}>Try again</button>}</div>}
+    {dataError && <div className="cw-error cw-banner" role="alert">{dataError} <button className="cw-text-button" type="button" onClick={() => setReload(value => value + 1)}>Retry workspace data</button></div>}
     {notice && <p className="cw-notice cw-banner" role="status">{notice}</p>}
     <div className={"rukh-cw-shell" + (view === "conversations" ? " rukh-cw-shell-chat" : "")}>
       {view !== "conversations" && <>
@@ -393,7 +414,7 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
         <aside ref={navigationRef} id="rukh-cw-sidebar" className={"rukh-cw-sidebar rukh-design-sidebar" + (navigationOpen ? " rukh-cw-sidebar-open is-open" : "")}
           aria-label="Coworker navigation" role={navigationOpen ? "dialog" : undefined} aria-modal={navigationOpen ? true : undefined}>
           <a href="/coworker" className="rukh-design-brand"><RukhCompanionMark /><strong>rukh<sup>AI</sup></strong></a>
-          <button type="button" className="rukh-design-new" onClick={() => { onInitialDraftChange?.(""); setNewChatRevision(value => value + 1); navigateView("conversations"); }}>+ New chat</button>
+          <button type="button" className="rukh-design-new" onClick={() => { onInitialDraftChange?.(""); setChatEntry(current => ({ revision: current.revision + 1, startEmpty: true })); navigateView("conversations"); }}>+ New chat</button>
           <WorkspaceNavigation active={view} settingsInFooter onNavigate={nextView => { if (nextView === "agent") setFocusAgentRunId(null); navigateView(nextView); }} />
           <section className="rukh-design-history" aria-label="Recent chats">
             <div className="rukh-design-history-heading"><span className="rukh-design-section-label">RECENT CHATS</span>
@@ -424,7 +445,7 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
     {view === "transactions" && workspace && <TransactionWorkspace client={client} reviewAction={action => { setFocusActionId(action.id); setView("actions"); }} />}
     {view === "negotiations" && workspace && <NegotiationWorkspace client={client} reviewAction={action => { setFocusActionId(action.id); setView("actions"); }} />}
     {view === "actions" && workspace && <PluginsWorkspace client={client} openForReview={Boolean(focusActionId || actionDraft || socialActionDraft)}>{(onConnectionsChanged, connectionFocus) => <ActionWorkspace onConnectionsChanged={onConnectionsChanged} connectionFocus={connectionFocus} client={client} account={workspace.account_id} emailDraft={actionDraft} socialDraft={socialActionDraft} focusActionId={focusActionId} onFocused={() => setFocusActionId(null)} />}</PluginsWorkspace>}
-    {view === "conversations" && <ConversationWorkspace key={`${email}:${newChatRevision}`} startEmpty={newChatRevision > 0} client={client} email={email} signOut={async () => { try { await signOut(); } catch (error) { setError(message(error)); } }} initialDraft={initialDraft} onInitialDraftChange={onInitialDraftChange} onNavigate={navigateView} openAgent={runId => { setFocusAgentRunId(runId); navigateView("agent"); }} />}
+    {view === "conversations" && <ConversationWorkspace key={`${email}:${chatEntry.revision}`} startEmpty={chatEntry.startEmpty} client={client} email={email} signOut={async () => { try { await signOut(); } catch (error) { setError(message(error)); } }} initialDraft={initialDraft} onInitialDraftChange={onInitialDraftChange} onNavigate={navigateView} openAgent={runId => { setFocusAgentRunId(runId); navigateView("agent"); }} />}
     {view === "agent" && workspace && <AgentWorkspace key={focusAgentRunId ?? "recent"} client={client} focusRunId={focusAgentRunId} documents={documents} openActions={() => setView("actions")} reviewAction={action => { setFocusActionId(action.id); setView("actions"); }} />}
     <div className="cw-layout" hidden={view !== "drafts"}><section className="cw-compose" aria-label="Create a coworker task">
       <div className="cw-card-title"><span className="cw-step-number">01</span><div><h2>Give your coworker a brief</h2><p>Bring the facts. Describe the outcome.</p></div></div>
@@ -445,8 +466,8 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
           </select></label><p className="cw-fineprint">Research uses up to five pages. A date range excludes pages without a usable publication or update date.</p>
         </fieldset>}
         <label>Your notes{skillId !== "report_email" && " (optional)"}<textarea ref={notesInput} dir="auto" rows={8} maxLength={20000} value={notes} required={skillId === "report_email" && !selectedDocs.length} onChange={event => setNotes(event.target.value)} placeholder="Paste notes, useful facts, or details you would like your coworker to use…" /><span className="cw-field-meta">{notes.length.toLocaleString()} / 20,000 characters</span></label>
-        <label className="cw-upload">Add source files<input type="file" multiple accept={uploadFormats.map(format => "." + format).join(",")} disabled={!access.canStartWork || Boolean(busy) || selectedDocs.length >= 5 || !workspace} onChange={async event => {
-          if (!access.canStartWork) return;
+        <label className="cw-upload">Add source files<input type="file" multiple accept={uploadFormats.map(format => "." + format).join(",")} disabled={!access.canStartWork || !catalogReady || Boolean(busy) || selectedDocs.length >= 5 || !workspace} onChange={async event => {
+          if (!access.canStartWork || !catalogReady) return;
           const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = "";
           if (files.length + selectedDocs.length > 5) { setError("Use up to five source files per task."); return; }
           setBusy("upload"); setError("");
@@ -474,7 +495,7 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
         <OutputLanguagePicker choice={language} customTag={customLanguage}
           onChoice={setLanguage} onCustomTag={setCustomLanguage} />
         {activeSkill && skills.length > 1 && <p className="cw-output-formats">{activeSkill.output}</p>}
-        <button className="cw-primary" type="submit" disabled={!access.canStartWork || Boolean(busy) || !workspace || !activeSkill || skillId === "report_email" && !notes.trim() && selectedDocs.length === 0}>{busy === "submit" ? "Starting your task…" : skillId === "report_email" ? "Create report & email draft" : "Create draft"}<span aria-hidden="true">↗</span></button>
+        <button className="cw-primary" type="submit" disabled={!access.canStartWork || !catalogReady || Boolean(busy) || !workspace || !activeSkill || skillId === "report_email" && !notes.trim() && selectedDocs.length === 0}>{busy === "submit" ? "Starting your task…" : skillId === "report_email" ? "Create report & email draft" : "Create draft"}<span aria-hidden="true">↗</span></button>
         <p className="cw-fineprint">Once submitted, your task continues if you close this page. You review the results before using them.</p>
         {workspace && <p className="cw-usage">{workspace.usage.tasks_today} of {workspace.limits.daily_tasks} daily coworker tasks used</p>}
       </form>

@@ -278,7 +278,7 @@ def test_failed_readback_does_not_report_success_or_attempt_rollback(monkeypatch
 
 def test_invalid_candidate_policy_is_rejected_before_network(monkeypatch):
     broken = candidate()
-    broken["rules"] = [r for r in broken["rules"] if r.get("type") != "required_status_checks"]
+    broken["rules"] = [r for r in broken["rules"] if r.get("type") != "pull_request"]
 
     def never_call(*_args, **_kwargs):
         raise AssertionError("invalid policy must fail before API access")
@@ -342,8 +342,24 @@ def test_ruleset_writer_never_replays_bearer_on_cross_origin_redirect():
 
     assert recipient_auth == []
 
-def test_day1_policy_template_requires_first_party_coworker_job():
+def test_policy_template_preserves_branch_safeguards_with_only_original_ci():
     policy = candidate()
-    check_rule = next(rule for rule in policy["rules"] if rule["type"] == "required_status_checks")
-    checks = check_rule["parameters"]["required_status_checks"]
-    assert any(entry == {"context": "coworker", "integration_id": 15368} for entry in checks)
+    assert {rule["type"] for rule in policy["rules"]} == {
+        "deletion", "non_fast_forward", "pull_request", "required_status_checks",
+    }
+    check = next(rule["parameters"] for rule in policy["rules"] if rule["type"] == "required_status_checks")
+    assert check == {
+        "strict_required_status_checks_policy": True,
+        "do_not_enforce_on_create": False,
+        "required_status_checks": [{"context": "test-and-build", "integration_id": 15368}],
+    }
+    assert policy["bypass_actors"] == []
+
+
+def test_operator_cannot_add_required_ci_checks():
+    from scripts.apply_main_ruleset import _validate_candidate
+    policy = candidate()
+    checks = next(rule["parameters"]["required_status_checks"] for rule in policy["rules"] if rule["type"] == "required_status_checks")
+    checks.append({"context": "coworker", "integration_id": 15368})
+    with pytest.raises(ApplyMainRulesetError, match="original test-and-build"):
+        _validate_candidate(policy)

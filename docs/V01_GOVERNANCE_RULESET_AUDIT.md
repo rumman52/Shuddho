@@ -5,7 +5,7 @@
 GitHub deliberately **redacts `bypass_actors`** from the GET
 `/repos/{owner}/{repo}/rulesets/{id}` response unless the caller has
 **write access to that ruleset**. A standard `GITHUB_TOKEN` with
-`contents: read` can see the required checks and approvals while still
+`contents: read` can see the configured rules while still
 being unable to verify that bypass actors are absent. The source audit
 must **fail closed** in that case; never interpret a missing
 `bypass_actors` field as an empty list.
@@ -14,21 +14,27 @@ Official documentation: https://docs.github.com/en/rest/repos/rules#get-a-reposi
 
 ## Main CI and release qualification
 
-The protected `main` push in `ci.yml` selects `main-ci`. Its native status
-check minimum is the strict, GitHub Actions-owned `test-and-build` check.
-`coworker` and `ci-merge-gate` still report CI results. The repository
-does not require either as a condition for merging under this policy.
-The audit still requires a protected main branch, an active repository
+The owner's latest 26 December 2026 instruction restores the original
+**`test-and-build`** entry with nothing extra. The live ruleset `27324410` and
+checked-in `infra/github/main-ruleset.json` contain exactly that GitHub Actions
+check (`15368`), with the original strict/up-to-date policy and no creation
+exception. No new workflow, job or additional check is required. Staging source
+validation continues without a successful-CI prerequisite.
+
+The protected `main` push in `ci.yml` selects `main-ci`; staging callers retain
+the `release` selector for compatibility. Both modes verify the same single-check
+policy. The audit still requires a protected main branch, an active repository
 ruleset with the exact main selector, an explicitly empty bypass list,
 pull requests, resolved review conversations and protection against
-deletion and force pushes. Missing credentials and failed audits fail CI.
+deletion and force pushes. Missing credentials and failed audits remain visible
+as failed diagnostics; only the original `test-and-build` result is a required
+native merge check.
 
-All other callers default to `release`. PA-10 and the V-01 release tools
-still require all three status checks in the native ruleset. The stricter
-`infra/github/main-ruleset.json` is the release target. The drift report
-will flag the two additional checks while the current merge policy is in
-effect. A green main push always reports `qualified=false`. It grants no
-staging or production authority.
+The drift report flags missing, changed or additional required checks. A green main
+push always reports `qualified=false`. It grants no staging or production
+authority. Historical release qualification receipts remain evidence of the
+checks actually performed; restoring one check does not manufacture a passing
+receipt or complete hosted acceptance.
 
 ## Operator-controlled credential prerequisite
 
@@ -36,18 +42,19 @@ staging or production authority.
    environments using the [infrastructure runbook](../infra/README.md#authorize-the-github-ruleset-audit).
 2. The main-push audit mints a short-lived installation token restricted to
    Shuddho. The audit uses it to read the protected branch and ruleset details.
-3. PA-10 `source_gate` uses `github.token` to check exact-head CI. A separate
+3. PA-10 `source_gate` uses `github.token` to check the exact current `main` SHA.
+   It does not query Actions runs/jobs or require a completed or successful run.
+   A separate
    live ruleset audit in `v01-governance` must pass before the workflow enters
    `pa10-staging`. After staging approval, the workflow repeats the audit
    before accessing the database or invoking Render and other providers.
-4. Verify the audit result on the exact protected `main` SHA, then
-   verify `test-and-build`, `coworker`, `governance-audit` and
-   `ci-merge-gate` conclusions are successful on that same run.
-   Staging source validation must reject pending/old/failed runs.
-5. Verify the effective native protection with a harmless negative-control PR
-   whose checks are pending or failing and a positive-control PR with green
-   current-head checks and zero approvals. Record evidence in
-   issue #484. No CI result or audit can replace this operator test.
+4. Verify the native policy audit against the exact protected `main` SHA before
+   staging operations. Pending, failed, cancelled, skipped or absent CI results
+   are not source-validation blockers; a wrong repository, ref or stale SHA is.
+5. Inspect effective native protection to confirm only `test-and-build` is required,
+   zero required approvals and retained review-thread, deletion and force-push
+   rules. Do not describe a read-only configuration check as an actual merge
+   exercise. No merge is required to adopt this policy.
 
 ## Missing App inputs and existing main ruleset: operator checklist
 
@@ -82,14 +89,14 @@ staging or production authority.
   `infra/github/main-ruleset.json`.
 - Keep the current **Shuddho main review and CI** ruleset at zero required
   approvals, with stale-review dismissal and last-push approval off. Keep the
-  main CI protections above. Adding `coworker` and `ci-merge-gate` to native
-  requirements needs a separate release decision. Review the offline drift
-  report before any future change.
+  single-check policy above. Keep the existing `test-and-build` entry; do not add
+  `coworker`, `ci-merge-gate` or other status-check requirements without a new explicit owner
+  instruction. Review the offline drift report before any future change.
 - Re-run the protected main governance audit only once the App inputs are
   configured. The read-only audit is not native merge-control proof. Verify
-  pending or failed required checks and unresolved threads block merges. Verify eligibility
-  with a harmless PR that has green current-head checks and zero approvals.
-  Record the rule, SHA and check IDs without secrets in #484 and #727.
+  that unresolved threads and the original `test-and-build` check retain their
+  existing merge behavior. Other CI checks are informational.
+  Record the rule and source identity without secrets in the existing task note.
   No actual merge or production activation is authorized by this checklist.
 
 ## Staging work remains separately gated
@@ -103,8 +110,8 @@ approved spending boundary.
 
 If an audit fails with "redacted bypass_actors", correct the GitHub
 credential's **ruleset inspection access**. Do not change the code to
-assume an empty bypass list, add an undocumented bypass actor, or remove
-a required check just to obtain a green pipeline.
+assume an empty bypass list or add an undocumented bypass actor. Restoring only
+the original build check does not imply that failed or unrun tests passed.
 
 
 ## Day 1: reproducible, non-mutating ruleset drift evidence
@@ -131,14 +138,13 @@ uv run --extra coworker python -m scripts.day1_ruleset_drift \
 The tool exits **1** for configuration drift, **2** for untrusted/malformed
 input, and **0** only for a configuration *candidate*. Even a zero exit
 prints \`qualified=false\`: administrator-authenticated effective-rule
-inspection, protected GitHub App audit credentials, exact-head CI,
-and native denied/permitted merge-control exercises are
-still required. This is a diagnostic complement to
+inspection and protected GitHub App audit credentials remain separate evidence.
+Only the original `test-and-build` check is required for merging. This is a diagnostic complement to
 \`main_protection_audit.py\`, not an alternate release gate.
 
 The compared policy is always loaded from the checked-in
 \`infra/github/main-ruleset.json\` by default. The diagnostic rejects policies
-with inconsistent review settings or weaker required checks. Inputs are bounded and output is
+with inconsistent review settings or checks beyond the original build entry. Inputs are bounded and output is
 created once with private permissions. Never commit the captured
 administrator readbacks or evidence files.
 
@@ -169,7 +175,7 @@ requested inventory ID, and continues to refuse a potentially truncated page.
 A matched saved inventory is **only** a consistency check of the supplied
 snapshots. It does not prove the capture is complete, current, administrator
 authenticated, correctly applied or enforced; independent effective-rule and
-review/CI evidence remain mandatory. The diagnostic stays nonzero (2 for
+native protection evidence remain separate. Additional CI checks are advisory. The diagnostic stays nonzero (2 for
 blocked, 3 for a configuration candidate) and `enforcement_verified=false`.
 It never changes a rule, approval, credential, branch, merge or deployment.
 Keep raw administrator snapshots private.

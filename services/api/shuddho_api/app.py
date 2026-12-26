@@ -77,13 +77,18 @@ async def writing_access_context(request: Request):
     enabled = bool(container and container.settings.access_policy_enabled) or os.getenv("SHUDDHO_ACCESS_POLICY_ENABLED", "false").lower() == "true"
     principal = None
     auth_error = None
-    if enabled and request.headers.get("authorization"):
-        from services.coworker.auth import require_principal
-        from services.coworker.errors import CoworkerError
-        try:
-            principal = await require_principal(request)
-        except CoworkerError as exc:
-            auth_error = (exc.status_code, exc.code)
+    # Retained owner-bound jobs stay private even after paid admission closes.
+    # Optional identity therefore cannot depend on the current plan-policy flag.
+    if request.headers.get("authorization"):
+        if container is None:
+            auth_error = (503, "coworker_unavailable")
+        else:
+            from services.coworker.auth import require_principal
+            from services.coworker.errors import CoworkerError
+            try:
+                principal = await require_principal(request)
+            except CoworkerError as exc:
+                auth_error = (exc.status_code, exc.code)
     token = _writing_access_context.set((enabled, container, principal, auth_error))
     try:
         yield
@@ -93,14 +98,19 @@ async def writing_access_context(request: Request):
 
 def _require_writing_paid_access() -> str | None:
     context = _writing_access_context.get()
+    principal = context[2] if context else None
+    auth_error = context[3] if context else None
+    if auth_error:
+        raise HTTPException(auth_error[0], detail={"code": auth_error[1], "message": "Sign-in verification is unavailable."})
+    if principal is not None and principal.expires_at <= int(time.time()):
+        raise HTTPException(401, detail={"code": "sign_in_required", "message": "Sign in to use Writing AI review."})
     enabled = bool(context and context[0]) or os.getenv("SHUDDHO_ACCESS_POLICY_ENABLED", "false").lower() == "true"
     if not enabled:
-        return None
+        # Retain authenticated result ownership independently of plan admission.
+        return principal.account_id if principal is not None else None
     if context is None or context[1] is None:
         raise HTTPException(503, detail={"code": "entitlement_unavailable", "message": "Writing AI access is temporarily unavailable."})
     _, container, principal, auth_error = context
-    if auth_error:
-        raise HTTPException(auth_error[0], detail={"code": auth_error[1], "message": "Sign-in verification is unavailable."})
     if principal is None or principal.expires_at <= int(time.time()):
         raise HTTPException(401, detail={"code": "sign_in_required", "message": "Sign in to use Writing AI review."})
     if container.settings.cohort_enforced and principal.account_id not in container.settings.cohort_account_ids:
@@ -117,7 +127,8 @@ def _require_writing_paid_access() -> str | None:
 
 def _writing_job_owner() -> str | None:
     context = _writing_access_context.get()
-    return context[2].account_id if context and context[2] is not None else None
+    principal = context[2] if context else None
+    return principal.account_id if principal is not None and principal.expires_at > int(time.time()) else None
 
 
 def _load_dotenv_file(path: Path) -> bool:
@@ -853,7 +864,8 @@ def get_llm_review(job_id: str, _access=Depends(writing_access_context)) -> dict
         job = llm_jobs.get(job_id)
         if job:
             context = _writing_access_context.get()
-            if context and context[0] and (not _writing_job_owner() or job.get("_access_owner") != _writing_job_owner()):
+            owner_required = job.get("_access_owner") is not None or bool(context and context[0])
+            if owner_required and (not _writing_job_owner() or job.get("_access_owner") != _writing_job_owner()):
                 raise HTTPException(404, detail="Review job not found.")
             normalized = {key: value for key, value in job.items() if not key.startswith("_access_")}
             normalized["status"] = _normalize_job_status(str(normalized.get("status") or normalized.get("llm_status") or "running"))

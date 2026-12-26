@@ -27,13 +27,14 @@ import re
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from scripts.main_protection_audit import _review_settings_valid
+from scripts.main_protection_audit import _may_target_main, _original_check_policy_valid, _review_settings_valid
 from scripts.day1_ruleset_drift import _read_json_value
 
+# Historical release-evidence schema; current native policy requires only test-and-build.
+# day10_release_decision consumes this constant for existing receipt validation.
 REQUIRED_JOBS = frozenset({'test-and-build', 'coworker', 'ci-merge-gate'})
 REPO_PATTERN = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z')
 BRANCH = 'main'
-GITHUB_ACTIONS_APP_ID = 15368  # GitHub Actions first-party app; pinned CI status source
 
 
 def _enabled(value: object) -> bool:
@@ -66,35 +67,17 @@ def _review_fields(review: object, *, ruleset: bool) -> list[str]:
     return issues
 
 
-def _missing_status_checks(policy: object, *, ruleset: bool) -> list[str]:
-    issues = []
-    if not isinstance(policy, dict):
+def _required_checks_findings(policy: object, *, ruleset: bool = False) -> list[str]:
+    """Require the existing test-and-build check without adding other jobs."""
+    if policy is None:
         return ['required_status_checks_missing']
-    strict_key = 'strict_required_status_checks_policy' if ruleset else 'strict'
-    if policy.get(strict_key) is not True:
-        issues.append('strict_required_checks_missing')
-    source_key = 'integration_id' if ruleset else 'app_id'
-    checks = policy.get('required_status_checks' if ruleset else 'checks')
-    listed = [item for item in checks if isinstance(item, dict)] if isinstance(checks, list) else []
-    contexts = [item.get('context') for item in listed]
-    if not ruleset and isinstance(policy.get('contexts'), list):
-        contexts += policy['contexts']
-    for name in sorted(REQUIRED_JOBS):
-        if name not in contexts:
-            issues.append(f'missing_required_checks:{name}')
-            continue
-        matching = [item for item in listed if item.get('context') == name]
-        if not matching or any(
-            type(item.get(source_key)) is not int
-            or item[source_key] != GITHUB_ACTIONS_APP_ID for item in matching
-        ):
-            issues.append(f'required_check_source_unpinned:{name}')
-    return issues
+    return [] if _original_check_policy_valid(policy, ruleset=ruleset) else ['required_checks_must_match_original_test_and_build']
+
 
 def _branch_protection_findings(protection: object) -> list[str]:
     if not isinstance(protection, dict) or protection.get('message'):
         return ['native_branch_protection_unreadable']
-    issues = _missing_status_checks(protection.get('required_status_checks'), ruleset=False)
+    issues = _required_checks_findings(protection.get('required_status_checks'))
     issues.extend(_review_fields(protection.get('required_pull_request_reviews'), ruleset=False))
     if not _enabled(protection.get('required_conversation_resolution')):
         issues.append('review_threads_not_required_resolved')
@@ -134,7 +117,8 @@ def _ruleset_findings(ruleset: object, branch: str) -> list[str]:
             return issues + ['malformed_or_duplicate_rules']
         grouped[item['type']] = item.get('parameters', {})
     issues.extend(_review_fields(grouped.get('pull_request'), ruleset=True))
-    issues.extend(_missing_status_checks(grouped.get('required_status_checks'), ruleset=True))
+    if _may_target_main(ruleset):
+        issues.extend(_required_checks_findings(grouped.get('required_status_checks'), ruleset=True))
     for rule in ('non_fast_forward', 'deletion'):
         if rule not in grouped:
             issues.append(f'missing_ruleset_rule:{rule}')
@@ -165,7 +149,8 @@ def assess_native_policy(*, branch_protection: object = None, rulesets: object =
                     findings.extend(problems)
     if branch_protection is None and rulesets is None:
         findings.append('no_readable_native_policy')
-    candidate = candidates[0] if candidates else None
+    # Another applicable policy must not hide additional CI requirements.
+    candidate = candidates[0] if candidates and 'required_checks_must_match_original_test_and_build' not in findings else None
     return {
         'classification': 'configuration_candidate' if candidate else 'blocked',
         'candidate_source': candidate,
@@ -174,7 +159,7 @@ def assess_native_policy(*, branch_protection: object = None, rulesets: object =
         'enforcement_verified': False,
         'remaining_gates': ['independent_negative_control_required',
                             'administrator_effective_permissions_required',
-                            'unreviewed_or_failed_ci_merges_must_be_blocked'],
+                            'retained_branch_safeguards_must_be_verified'],
         'warning': 'Read-only settings inspection is not a live merge lock or production release authorization.',
     }
 
