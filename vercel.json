@@ -3,6 +3,12 @@
   "buildCommand": "npm run build:web-editor",
   "outputDirectory": "apps/web-editor/dist",
   "installCommand": "npm install",
+  "functions": {
+    "api/chat.mjs": {
+      "maxDuration": 60,
+      "supportsCancellation": true
+    }
+  },
   "rewrites": [
     {
       "source": "/backend/:path*",
