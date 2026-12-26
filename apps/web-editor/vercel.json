@@ -4,6 +4,12 @@
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "installCommand": "npm install",
+  "functions": {
+    "api/chat.mjs": {
+      "maxDuration": 120,
+      "supportsCancellation": true
+    }
+  },
   "rewrites": [
     {
       "source": "/backend/:path*",

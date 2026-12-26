@@ -1,0 +1,25 @@
+.rukh-temporary { display: flex; flex-direction: column; height: 100dvh; background: var(--rukh-bg); color: var(--rukh-text); }
+.rukh-temporary .rukh-design-brand { margin: 0 auto 0 0; padding: 0; }
+.rukh-temporary .rukh-design-new { width: auto; flex: none; margin: 0; padding: 0 14px; }
+.rukh-temporary .rukh-saved { color: var(--rukh-muted); font-size: 13px; margin-inline-end: 8px; }
+.rukh-temporary .rukh-chat-welcome { flex: 1; display: grid; justify-items: center; align-content: center; padding: 28px 16px; text-align: center; }
+.rukh-chat-welcome h1 { margin: 22px 0 10px; font-size: clamp(26px, 3vw, 36px); font-weight: 650; letter-spacing: -.6px; line-height: 1.25; }
+.rukh-chat-welcome p { margin: 0; color: var(--rukh-muted); font-size: 14px; line-height: 1.6; }
+.rukh-temporary .rukh-chat-log, .rukh-temporary .rukh-entry-bottom { width: min(100% - 32px, 780px); }
+.rukh-temporary .rukh-chat-log { list-style: none; margin: 0 auto; padding: 24px 6px 12px; flex: 1; overflow-y: auto; min-height: 0; }
+.rukh-chat-log li { display: block; line-height: 1.7; font-size: 15px; overflow-wrap: anywhere; }
+.rukh-chat-log li + li { margin-top: 24px; }
+.rukh-chat-user { margin-left: auto; max-width: 85%; width: fit-content; padding: 10px 16px; border-radius: 18px 18px 4px; background: var(--rukh-accent-soft); }
+.rukh-chat-user p { margin: 0; white-space: pre-wrap; }
+.rukh-chat-assistant > strong { display: block; margin-bottom: 5px; color: var(--rukh-accent); font-size: 13px; }
+.rukh-chat-log li[role=status], .rukh-chat-log small, .rukh-temporary .rukh-entry-composer-footer span { color: var(--rukh-muted); font-size: 13px; }
+.rukh-temporary .rukh-entry-composer-footer { justify-content: space-between; padding-left: 6px; }
+.rukh-temporary .rukh-entry-bottom { flex: none; padding-top: 12px; }
+.rukh-temporary .rukh-entry-hint { font-size: 12px; }
+@media (max-width: 520px) {
+  .rukh-temporary .rukh-design-brand { gap: 6px; }
+  .rukh-temporary .rukh-design-brand strong { font-size: 19px; }
+  .rukh-temporary .rukh-design-new { padding: 0 8px; font-size: 12px; }
+  .rukh-temporary .rukh-saved { font-size: 12px; margin-inline-end: 4px; }
+  .rukh-temporary .rukh-theme-toggle-label { display: none; }
+}

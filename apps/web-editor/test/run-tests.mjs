@@ -7,6 +7,8 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const outdir = join(root, ".test-dist");
 const tests = [
   "test/app-routes.test.mjs",
+  "test/temporary-chat-api.test.mjs",
+  "src/coworker/TemporaryChat.test.tsx",
   "test/auth-config.test.mjs",
   "test/policy-page.test.tsx",
   "test/rukh-home.test.tsx",
