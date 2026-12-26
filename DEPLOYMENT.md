@@ -4,6 +4,16 @@ The new writing runtime defaults to **DeepSeek**. This supersedes the earlier co
 
 This change has not been deployed. Use an access-restricted staging service first. The legacy profile ID and in-memory job APIs are not an authenticated multi-user SaaS boundary; Part 2 adds that boundary before a public coworker launch.
 
+## Manual releases
+
+Pushing to GitHub no longer starts CI, refreshes another pull request or deploys the frontend.
+The former CI and PR refresh workflows are archived in `.github/disabled-workflows/`.
+Both Vercel configurations disable Git deployments. Keep Render auto-deploy off.
+Run the relevant tests locally and deploy the reviewed revision manually when ready.
+
+Staging and release checks that require a GitHub CI run on the exact commit will
+stay blocked without that evidence. A local test run cannot satisfy those checks.
+
 ## Render: native Python (recommended)
 
 Configure the existing service in the Render dashboard; this repository does not use a Blueprint.

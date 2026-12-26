@@ -125,7 +125,7 @@ def test_write_uses_github_update_branch_with_head_guard(monkeypatch):
 
 
 def test_trusted_workflow_and_progress_instructions():
-    workflow = Path(".github/workflows/refresh-next-pr.yml").read_text()
+    workflow = Path(".github/disabled-workflows/refresh-next-pr.yml").read_text()
     assert "github.ref == 'refs/heads/main'" in workflow
     assert "github.repository == 'rumman52/Shuddho'" in workflow
     assert "ref: ${{ github.sha }}" in workflow
