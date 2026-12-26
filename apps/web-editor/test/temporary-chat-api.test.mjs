@@ -109,3 +109,96 @@ test("a new chat can cancel before provider dispatch", async () => {
   assert.equal((await handle(request(prompt, {}, controller.signal))).status, 499);
   assert.equal(calls.length, 0);
 });
+
+test("verification timeout settles without dispatching after a late verification", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const verification = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const { handle, calls } = fixture({ verify: () => { started.resolve(); return verification.promise; } });
+  let result;
+  const pending = handle(request()).then(response => { result = response; });
+  await started.promise;
+  t.mock.timers.tick(8000);
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    assert.equal(result?.status, 504);
+    assert.equal(calls.length, 0);
+  } finally {
+    verification.resolve(true);
+    await pending;
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("canceling during a hung verification settles before verification returns", async () => {
+  const verification = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const controller = new AbortController();
+  const { handle, calls } = fixture({ verify: () => { started.resolve(); return verification.promise; } });
+  let result;
+  const pending = handle(request(prompt, {}, controller.signal)).then(response => { result = response; });
+  await started.promise;
+  controller.abort();
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    assert.equal(result?.status, 499);
+  } finally {
+    verification.resolve(true);
+    await pending;
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("diagnostics identify the failed stage without content, credentials or raw errors", async () => {
+  for (const options of [
+    { verify: async () => { throw Error("private verification details"); } },
+    { send: async () => new Response("private upstream details", { status: 401 }) },
+  ]) {
+    const events = [];
+    const { handle, secret } = fixture({ ...options, observe: event => events.push(event) });
+    assert.equal((await handle(request())).status, 503);
+    assert.ok(events.some(event => event.stage === "verification"));
+    const last = events.at(-1);
+    assert.equal(last.outcome, "failed");
+    assert.equal(last.status, 503);
+    assert.ok(last.elapsed_ms >= 0);
+    assert.deepEqual(Object.keys(last).sort(), ["elapsed_ms", "event", "outcome", "reason", "stage", "status", ...(options.send ? ["upstream_status"] : [])].sort());
+    const serialized = JSON.stringify(events);
+    for (const forbidden of [secret, user.content, "private verification details", "private upstream details"]) {
+      assert.equal(serialized.includes(forbidden), false);
+    }
+  }
+});
+
+test("provider body wait uses the single 90-second deadline and records received headers", async t => {
+  const deadline = new AbortController();
+  t.mock.method(AbortSignal, "timeout", milliseconds => {
+    assert.equal(milliseconds, 90000);
+    return deadline.signal;
+  });
+  const bodyStarted = Promise.withResolvers();
+  const events = [];
+  let dispatches = 0;
+  const { handle } = fixture({
+    observe: event => events.push(event),
+    send: async (_, options) => {
+      dispatches++;
+      return {
+        ok: true, status: 200,
+        json: () => {
+          bodyStarted.resolve();
+          return new Promise((_, reject) => options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true }));
+        },
+      };
+    },
+  });
+  const pending = handle(request());
+  await bodyStarted.promise;
+  deadline.abort(new DOMException("Timed out", "TimeoutError"));
+  assert.equal((await pending).status, 504);
+  assert.equal(dispatches, 1);
+  assert.ok(events.some(event => event.stage === "provider_headers" && event.outcome === "received" && event.upstream_status === 200));
+  assert.equal(events.at(-1).stage, "provider_body");
+  assert.equal(events.at(-1).reason, "timeout");
+  assert.equal(events.at(-1).upstream_status, 200);
+});

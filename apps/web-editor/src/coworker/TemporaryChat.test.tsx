@@ -3,7 +3,8 @@ import test from "node:test";
 import React from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import TemporaryChat from "./TemporaryChat";
-import { isChatEntry, recentMessages, type ChatMessage } from "./temporaryChatClient";
+import { isChatEntry, recentMessages, requestReply, type ChatMessage } from "./temporaryChatClient";
+import { FetchTimeoutError } from "../lib/fetchWithTimeout";
 
 test("temporary chat never takes over account links, projects or saved conversations", () => {
   for (const path of ["/", "/chat", "/coworker/"]) assert.ok(isChatEntry(new URL(path, "https://rukh.test")));
@@ -99,4 +100,56 @@ test("double submit sends once and a late reply cannot overwrite a new chat", as
     await act(async () => { resolve!(Response.json({ reply: "stale" })); await pending; });
     assert.doesNotMatch(text(tree), /stale|this message/);
   });
+});
+
+test("cancel settles while browser verification is still waiting and prevents late native dispatch", async () => {
+  const previous = globalThis.fetch;
+  const verification = Promise.withResolvers<void>();
+  let dispatches = 0;
+  let failure: unknown;
+  const controller = new AbortController();
+  globalThis.fetch = async (_, options) => {
+    await verification.promise;
+    options!.signal!.throwIfAborted();
+    dispatches++;
+    return Response.json({ reply: "late" });
+  };
+  const pending = requestReply([], { role: "user", content: "hello" }, controller.signal).catch(error => { failure = error; });
+  controller.abort();
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    assert.equal((failure as Error)?.name, "AbortError");
+    assert.equal(dispatches, 0);
+  } finally {
+    verification.resolve();
+    await pending;
+    globalThis.fetch = previous;
+  }
+  assert.equal(dispatches, 0);
+});
+
+test("the chat deadline settles even when browser verification ignores abort until it returns", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const previous = globalThis.fetch;
+  const verification = Promise.withResolvers<void>();
+  let dispatches = 0;
+  let failure: unknown;
+  globalThis.fetch = async (_, options) => {
+    await verification.promise;
+    options!.signal!.throwIfAborted();
+    dispatches++;
+    return Response.json({ reply: "late" });
+  };
+  const pending = requestReply([], { role: "user", content: "hello" }, new AbortController().signal).catch(error => { failure = error; });
+  t.mock.timers.tick(100000);
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    assert.ok(failure instanceof FetchTimeoutError);
+    assert.equal(dispatches, 0);
+  } finally {
+    verification.resolve();
+    await pending;
+    globalThis.fetch = previous;
+  }
+  assert.equal(dispatches, 0);
 });

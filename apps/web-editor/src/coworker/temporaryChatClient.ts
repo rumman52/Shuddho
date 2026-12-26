@@ -1,4 +1,4 @@
-import { fetchWithTimeout, FetchTimeoutError } from "../lib/fetchWithTimeout";
+import { FetchTimeoutError } from "../lib/fetchWithTimeout";
 
 export type ChatMessage = { role: "user" | "assistant"; content: string; truncated?: boolean };
 
@@ -20,15 +20,36 @@ export function recentMessages(history: ChatMessage[], current: ChatMessage): Ch
 }
 
 export async function requestReply(history: ChatMessage[], current: ChatMessage, signal: AbortSignal): Promise<ChatMessage> {
-  const response = await fetchWithTimeout("/api/chat", {
-    method: "POST", signal, redirect: "error", mode: "same-origin", cache: "no-store",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ messages: recentMessages(history, current) }),
-  }, 55000);
-  if (!response.ok) throw new ChatError(response.status);
-  const result = await response.json();
-  if (typeof result?.reply !== "string" || !result.reply.trim()) throw new ChatError(502);
-  return { role: "assistant", content: result.reply, truncated: result.truncated === true };
+  signal.throwIfAborted();
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
+  const timeout = setTimeout(() => controller.abort(new FetchTimeoutError(100000)), 100000);
+  let rejectAborted: () => void;
+  const interrupted = new Promise<never>((_, reject) => {
+    rejectAborted = () => reject(controller.signal.reason);
+    controller.signal.addEventListener("abort", rejectAborted, { once: true });
+  });
+  // BotID can wait for a browser challenge before native fetch observes its signal.
+  // Settle the UI on abort too; the same aborted signal prevents a late dispatch.
+  const reply = async (): Promise<ChatMessage> => {
+    const response = await fetch("/api/chat", {
+      method: "POST", signal: controller.signal, redirect: "error", mode: "same-origin", cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messages: recentMessages(history, current) }),
+    });
+    if (!response.ok) throw new ChatError(response.status);
+    const result = await response.json();
+    if (typeof result?.reply !== "string" || !result.reply.trim()) throw new ChatError(502);
+    return { role: "assistant", content: result.reply, truncated: result.truncated === true };
+  };
+  try {
+    return await Promise.race([reply(), interrupted]);
+  } finally {
+    clearTimeout(timeout);
+    signal.removeEventListener("abort", abort);
+    controller.signal.removeEventListener("abort", rejectAborted!);
+  }
 }
 
 class ChatError extends Error {

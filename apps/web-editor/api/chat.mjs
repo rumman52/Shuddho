@@ -11,6 +11,7 @@ const chat = createChatHandler({
     return result.isBot === false && !result.isVerifiedBot;
   },
   send: (url, options) => fetch(url, options),
+  observe: event => console.info(JSON.stringify(event)),
 });
 
 export async function POST(request) {
