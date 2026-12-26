@@ -20,7 +20,7 @@ def test_lightweight_ci_installs_and_preserves_runtime_import_group():
     for prefix in ("sqlalchemy", "alembic", "PyJWT[crypto]", "cryptography", "boto3"):
         assert next(item for item in coworker if item.startswith(prefix)) in requirements
 
-    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    workflow = (ROOT / ".github/disabled-workflows/ci.yml").read_text(encoding="utf-8")
     job = workflow.split("  test-and-build:\n", 1)[1].split("\n  frontend:", 1)[0]
     assert "uv sync --frozen --group dev --group ci-runtime-imports" in job
     assert "--extra coworker" not in job
@@ -102,7 +102,7 @@ def test_main_ci_recognizes_only_complete_rsa_bodies_without_exporting_keys(tmp_
 
 
 def test_coworker_broad_suite_uses_locked_dependencies_and_reports_opt_in_skip_reasons():
-    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    workflow = (ROOT / ".github/disabled-workflows/ci.yml").read_text(encoding="utf-8")
     step = workflow.split(
         "      - name: Test accounts, real exports, PostgreSQL races, and Temporal recovery\n", 1
     )[1].split("\n      - name:", 1)[0]
@@ -120,7 +120,7 @@ def test_coworker_broad_suite_uses_locked_dependencies_and_reports_opt_in_skip_r
     "test_v01_remaining_governance_auth_redirects",
 ])
 def test_native_governance_modules_are_explicitly_required_without_skips(module):
-    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    workflow = (ROOT / ".github/disabled-workflows/ci.yml").read_text(encoding="utf-8")
     step_name = "      - name: Require runtime import and governance diagnostic contracts without skips"
     assert workflow.count(step_name) == 1
     step = workflow.split(step_name, 1)[1].split("\n      - name:", 1)[0]

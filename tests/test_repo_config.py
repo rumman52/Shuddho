@@ -44,7 +44,6 @@ def test_vercel_config_deploys_web_editor_spa_from_repo_root() -> None:
     assert config["installCommand"] == "npm install"
     assert config["buildCommand"] == "npm run build:web-editor"
     assert config["outputDirectory"] == "apps/web-editor/dist"
-    assert config["git"] == {"deploymentEnabled": {"*": False, "main": True}}
     assert config["rewrites"] == [
         {
             "source": "/backend/:path*",
@@ -52,18 +51,14 @@ def test_vercel_config_deploys_web_editor_spa_from_repo_root() -> None:
         },
         {"source": "/(.*)", "destination": "/index.html"},
     ]
-    assert "ignoreCommand" not in config
-    assert config["git"]["deploymentEnabled"] == {
-        "*": False,
-        "main": True,
-    }
 
-    app_config = json.loads(Path("apps/web-editor/vercel.json").read_text(encoding="utf-8"))
-    assert "ignoreCommand" not in app_config
-    assert app_config["git"]["deploymentEnabled"] == {
-        "*": False,
-        "main": True,
-    }
+
+def test_vercel_git_deployments_are_disabled_for_both_project_roots() -> None:
+    for path in ("vercel.json", "apps/web-editor/vercel.json"):
+        config = json.loads(Path(path).read_text(encoding="utf-8"))
+        assert config["git"]["deploymentEnabled"] is False, path
+        assert "ignoreCommand" not in config, path
+
 
 def test_windows_backend_script_uses_repo_root_before_starting_uvicorn() -> None:
     script = Path("run_backend_windows.bat").read_text(encoding="utf-8")
@@ -108,8 +103,14 @@ def test_lock_metadata_matches_current_dependency_groups() -> None:
     assert {"torch", "sentencepiece", "temporalio", "weasyprint"}.isdisjoint(ci_imports)
 
 
+def test_automatic_workflows_are_outside_github_actions() -> None:
+    for name in ("ci.yml", "refresh-next-pr.yml"):
+        assert not (Path(".github/workflows") / name).exists()
+        assert (Path(".github/disabled-workflows") / name).is_file()
+
+
 def test_ci_sync_excludes_optional_ml_without_invalid_no_extra_flag() -> None:
-    workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    workflow = Path(".github/disabled-workflows/ci.yml").read_text(encoding="utf-8")
 
     assert "uv sync --frozen --group dev --group ci-runtime-imports\n" in workflow
     assert "uv sync --frozen --group dev --no-extra ml" not in workflow
@@ -165,8 +166,3 @@ def test_root_workspace_includes_gateway_web_and_packages() -> None:
     assert "dev:python-api" in root_package["scripts"]
     assert "build:agent" not in root_package["scripts"]
     assert "start:agent" not in root_package["scripts"]
-
-
-def test_app_local_vercel_config_matches_production_only_git_policy() -> None:
-    config = json.loads(Path("apps/web-editor/vercel.json").read_text(encoding="utf-8"))
-    assert config["git"] == {"deploymentEnabled": {"*": False, "main": True}}

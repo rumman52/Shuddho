@@ -27,7 +27,7 @@ def test_unrelated_success_cannot_replace_mandatory_safety_collection(tmp_path: 
 
 
 def test_coworker_requires_evolution_and_owner_binding_evidence():
-    workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
+    workflow = (Path(__file__).resolve().parents[1] / ".github/disabled-workflows/ci.yml").read_text()
     job = workflow.split("\n  coworker:\n", 1)[1].split("\n  browser-qualification:\n", 1)[0]
     section = job.split("      - name: Require Evolution and staging owner-binding coverage\n", 1)
     assert len(section) == 2, "The Coworker job must gate Evolution and staging owner-binding coverage"

@@ -126,7 +126,7 @@ def test_reviewer_comment_does_not_withdraw_previous_approval():
 def test_ci_merge_gate_finishes_without_review_events_or_credentials():
     from pathlib import Path
 
-    workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    workflow = Path(".github/disabled-workflows/ci.yml").read_text(encoding="utf-8")
     assert "pull_request_review:" not in workflow
     gate = workflow.split("\n  ci-merge-gate:\n", 1)[1].split("\n\n  ", 1)[0]
     assert "Require complete CI success" in gate

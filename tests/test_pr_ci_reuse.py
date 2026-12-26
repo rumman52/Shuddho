@@ -99,7 +99,7 @@ def test_reuse_rejects_untrusted_scope_evidence(name, conclusion):
 
 
 def test_pull_request_ci_keeps_the_native_required_check_names():
-    workflow = Path(".github/workflows/ci.yml").read_text()
+    workflow = Path(".github/disabled-workflows/ci.yml").read_text()
     for name in ("test-and-build", "frontend", "coworker", "browser-qualification", "postgres-18-qualification"):
         job = workflow.split(f"\n  {name}:\n", 1)[1].split("    steps:\n", 1)[0]
         assert "needs: pr-base-ancestry" in job

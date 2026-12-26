@@ -4,7 +4,7 @@ import re
 
 import pytest
 
-WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github/disabled-workflows/ci.yml"
 
 
 def _job():

@@ -1,4 +1,4 @@
-"""V-01 defense in depth: detect absent main branch governance on every push.
+"""V-01 audit behavior and the archived CI workflow contract.
 
 These are *configuration-read* assertions, not proof that the GitHub merge
 button blocks an unreviewed or pending-check PR. Owner-run negative controls
@@ -149,7 +149,7 @@ def test_only_main_push_opts_in_to_main_ci_policy():
     assert "AUDIT_POLICY: ${{ inputs.policy }}" in action
     assert '--policy "$AUDIT_POLICY"' in action
     workflows = Path(".github/workflows")
-    ci = (workflows / "ci.yml").read_text().split("\n  governance-audit:\n", 1)[1]
+    ci = Path(".github/disabled-workflows/ci.yml").read_text().split("\n  governance-audit:\n", 1)[1]
     assert "policy: main-ci" in ci
     for name in ("pa10-staging-prerequisite-preflight.yml", "provision-pa10-staging-worker.yml"):
         assert "policy: main-ci" not in (workflows / name).read_text()
@@ -338,7 +338,7 @@ def test_bad_repo_identifiers_are_rejected_before_fetch(monkeypatch):
 
 def test_day1_baseline_trio_runs_in_one_existing_fail_closed_coworker_gate():
     """Preserve the workbook's exact baseline without duplicating Fly tests."""
-    workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    workflow = Path(".github/disabled-workflows/ci.yml").read_text(encoding="utf-8")
     step_name = "      - name: Verify Fly repository coding contracts without skips"
     assert workflow.count(step_name) == 1
     gate = workflow.split(step_name, 1)[1].split("\n      - name:", 1)[0]
@@ -356,7 +356,7 @@ def test_day1_baseline_trio_runs_in_one_existing_fail_closed_coworker_gate():
 
 
 def test_main_push_gate_depends_on_governance_without_privileged_pr_access():
-    workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    workflow = Path(".github/disabled-workflows/ci.yml").read_text(encoding="utf-8")
     job = workflow.split("\n  governance-audit:\n", 1)[1]
     assert "github.event_name == 'push'" in job
     assert "github.repository == 'rumman52/Shuddho'" in job
@@ -416,7 +416,7 @@ def test_ruleset_audit_action_scopes_credential_to_one_repo_and_rechecks_protect
 
 def _run_ci_result_gate(results: dict[str, str]) -> subprocess.CompletedProcess:
     """Execute the actual workflow shell, not a reimplementation of its policy."""
-    workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    workflow = Path(".github/disabled-workflows/ci.yml").read_text(encoding="utf-8")
     gate = workflow.split("\n  ci-merge-gate:\n", 1)[1].split("\n\n  ", 1)[0]
     body = gate.split("        run: |\n", 1)[1]
     return subprocess.run(
