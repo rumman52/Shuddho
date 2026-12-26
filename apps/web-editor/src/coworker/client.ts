@@ -1043,7 +1043,11 @@ export class CoworkerClient {
           !Number.isFinite(profile.limits?.upload_bytes)) throw unavailable();
       return profile;
     } catch (cause) {
-      if (cause instanceof SyntaxError || (cause instanceof WorkspaceError && cause.status === 404)) throw unavailable();
+      if (cause instanceof WorkspaceError && cause.status === 401) {
+        throw new WorkspaceError("Please sign in again to continue.", 401, "sign_in_required");
+      }
+      if (cause instanceof TypeError || cause instanceof SyntaxError ||
+          (cause instanceof WorkspaceError && cause.status === 404)) throw unavailable();
       throw cause;
     }
   }

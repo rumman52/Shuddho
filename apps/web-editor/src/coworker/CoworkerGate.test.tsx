@@ -8,6 +8,12 @@ import { authCallbackError, authDestination, authModeFromPath, authPageUrl, safe
 
 type AuthCallback = (event: string, session: unknown) => void;
 
+function callbackUrl(destination: string) {
+  const url = new URL("/auth/callback", "https://rukh.test");
+  if (destination !== "/coworker") url.searchParams.set("returnTo", destination);
+  return url.href;
+}
+
 function authFixture() {
   let listener: AuthCallback | undefined;
   const calls = {
@@ -143,7 +149,7 @@ test("Google sign-in uses the configured Supabase OAuth provider", async () => {
     await act(async () => tree.root.findByProps({ "aria-label": "Start a conversation" }).props.onSubmit({ preventDefault() {} }));
     await act(async () => tree.root.findByProps({ className: "rukh-login-google" }).props.onClick());
     assert.deepEqual(auth!.calls.oauthProviders, ["google"]);
-    assert.deepEqual(auth!.calls.redirectUrls, ["https://rukh.test/coworker"]);
+    assert.deepEqual(auth!.calls.redirectUrls, [callbackUrl("/coworker")]);
     assert.equal(tree.root.findByProps({ id: "rukh-login-email" }).props.value, "");
   });
 });
@@ -153,7 +159,7 @@ test("Fly sign-in returns OAuth callbacks to the Fly workspace", async () => {
     await act(async () => tree.root.findByProps({ className: "rukh-fly-entry-primary" }).props.onClick());
     await act(async () => tree.root.findByProps({ className: "rukh-login-google" }).props.onClick());
     assert.deepEqual(auth!.calls.oauthProviders, ["google"]);
-    assert.deepEqual(auth!.calls.redirectUrls, ["https://rukh.test/fly"]);
+    assert.deepEqual(auth!.calls.redirectUrls, [callbackUrl("/fly")]);
   }, "/fly");
 });
 
@@ -166,9 +172,10 @@ test("signed-out Projects entry opens sign-in and preserves the Projects destina
     assert.equal(projects!.props.disabled, false);
     await act(async () => projects!.props.onClick());
     assert.ok(tree.root.findByProps({ className: "rukh-login-page" }));
-    assert.equal((globalThis.window as unknown as Window).location.search, "?view=projects");
+    assert.equal(window.location.pathname, "/login");
+    assert.equal(new URLSearchParams(window.location.search).get("returnTo"), "/coworker?view=projects");
     await act(async () => tree.root.findByProps({ className: "rukh-login-google" }).props.onClick());
-    assert.deepEqual(auth!.calls.redirectUrls, ["https://rukh.test/coworker?view=projects"]);
+    assert.deepEqual(auth!.calls.redirectUrls, [callbackUrl("/coworker?view=projects")]);
   });
 });
 
@@ -178,7 +185,7 @@ test("direct Projects deep links open Projects sign-in and preserve the destinat
     assert.match(tree.root.findByProps({ id: "rukh-login-description" }).children.join(""), /Projects/);
     assert.equal(tree.root.findAllByProps({ id: "rukh-first-message" }).length, 0);
     await act(async () => tree.root.findByProps({ className: "rukh-login-google" }).props.onClick());
-    assert.deepEqual(auth!.calls.redirectUrls, ["https://rukh.test/coworker?view=projects"]);
+    assert.deepEqual(auth!.calls.redirectUrls, [callbackUrl("/coworker?view=projects")]);
   }, "/coworker", "?view=projects");
 });
 
@@ -198,7 +205,8 @@ test("Back from Projects sign-in returns to the Projects entry without losing th
     await act(async () => tree.root.findByProps({ className: "rukh-login-back" }).props.onClick());
     assert.ok(tree.root.findByProps({ "aria-label": "Rukh AI Projects" }));
     assert.ok(tree.root.findByProps({ id: "rukh-project-entry-title" }));
-    assert.equal((globalThis.window as unknown as Window).location.search, "?view=projects");
+    assert.equal(window.location.pathname, "/coworker");
+    assert.equal(window.location.search, "?view=projects");
   }, "/coworker", "?view=projects");
 });
 
@@ -315,7 +323,7 @@ test("Plugins, Files, Goals and Automations retain their selected view through G
     await withGate(() => ({}), async (tree, auth) => {
       await act(async () => buttonWithText(tree, label).props.onClick());
       await act(async () => tree.root.findByProps({ className: "rukh-login-google" }).props.onClick());
-      assert.deepEqual(auth!.calls.redirectUrls, [`https://rukh.test/coworker?view=${view}`]);
+      assert.deepEqual(auth!.calls.redirectUrls, [callbackUrl(`/coworker?view=${view}`)]);
     });
   }
 });
@@ -324,7 +332,7 @@ test("Google signup retains a conversation, project and Fly GitHub setup destina
   for (const [destination, expected] of [["/coworker/conversations/conversation-1?project=project-1", "/coworker?conversation=conversation-1&project=project-1"], ["/fly?project=project-1&setup=github", "/fly?project=project-1&setup=github"]]) {
     await withGate(() => ({}), async (tree, auth) => {
       await act(async () => tree.root.findByProps({ className: "rukh-login-google" }).props.onClick());
-      assert.deepEqual(auth!.calls.redirectUrls, ["https://rukh.test" + expected]);
+      assert.deepEqual(auth!.calls.redirectUrls, [callbackUrl(expected)]);
     }, "/signup", "?" + new URLSearchParams({ returnTo: destination }));
   }
 });
@@ -332,7 +340,7 @@ test("Google signup retains a conversation, project and Fly GitHub setup destina
 test("unsafe login return URLs fall back to Coworker for Google", async () => {
   await withGate(() => ({}), async (tree, auth) => {
     await act(async () => tree.root.findByProps({ className: "rukh-login-google" }).props.onClick());
-    assert.deepEqual(auth!.calls.redirectUrls, ["https://rukh.test/coworker"]);
+    assert.deepEqual(auth!.calls.redirectUrls, [callbackUrl("/coworker")]);
   }, "/login", "?returnTo=https%3A%2F%2Fevil.test%2Fsteal");
 });
 
@@ -348,7 +356,7 @@ test("signup checks matching passwords and offers a confirmation email with a bo
     await fill(tree, "rukh-login-confirmation", "A long test password");
     await submitAccount(tree);
     assert.equal(auth!.calls.signUps.length, 1);
-    assert.equal(auth!.calls.signUps[0].options.emailRedirectTo, "https://rukh.test/coworker?view=library&project=project-1");
+    assert.equal(auth!.calls.signUps[0].options.emailRedirectTo, callbackUrl("/coworker?view=library&project=project-1"));
     assert.ok(tree.root.findByProps({ "aria-label": "Email link requested" }));
     assert.equal(tree.root.findAllByProps({ id: "rukh-login-password" }).length, 0);
     const resend = buttonWithText(tree, "Resend email in 60s");
@@ -359,7 +367,7 @@ test("signup checks matching passwords and offers a confirmation email with a bo
     assert.equal(buttonWithText(tree, "Resend email").props.disabled, false);
     await act(async () => buttonWithText(tree, "Resend email").props.onClick());
     assert.equal(auth!.calls.resends.length, 1);
-    assert.equal(auth!.calls.resends[0].options.emailRedirectTo, "https://rukh.test/coworker?view=library&project=project-1");
+    assert.equal(auth!.calls.resends[0].options.emailRedirectTo, callbackUrl("/coworker?view=library&project=project-1"));
     assert.equal(buttonWithText(tree, "Resend email in 60s").props.disabled, true);
     await act(async () => buttonWithText(tree, "Back to sign in").props.onClick());
     assert.equal(tree.root.findByProps({ id: "rukh-login-password" }).props.value, "");
@@ -572,7 +580,7 @@ test("signing out after workspace navigation keeps the current destination for t
     await act(async () => auth!.emit(null, "SIGNED_OUT"));
     assert.match(tree.root.findByProps({ id: "rukh-login-description" }).children.join(""), /Projects/);
     await act(async () => tree.root.findByProps({ className: "rukh-login-google" }).props.onClick());
-    assert.deepEqual(auth!.calls.redirectUrls, ["https://rukh.test/coworker?view=projects"]);
+    assert.deepEqual(auth!.calls.redirectUrls, [callbackUrl("/coworker?view=projects")]);
   }, "/login", "?returnTo=%2Ffly");
 });
 

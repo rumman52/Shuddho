@@ -44,8 +44,9 @@ function isEditableSourceDocument(source: SourceDocument): boolean {
 
 
 export default function App() {
-  const writingSignInUrl = authPageUrl("signin", typeof window === "undefined" ? "/writing"
-    : safeAuthReturnTo("/writing" + window.location.search, window.location.origin, "/writing"));
+  const writingDestination = typeof window === "undefined" ? "/writing"
+    : safeAuthReturnTo("/writing" + window.location.search, window.location.origin, "/writing");
+  const writingSignInUrl = authPageUrl("signin", writingDestination);
   const coworkerEnabled = import.meta.env.VITE_COWORKER_ENABLED !== "false";
   const auth = useMemo(() => coworkerEnabled
     ? getRukhAuthClient(import.meta.env.VITE_SUPABASE_URL, import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY)
@@ -1253,7 +1254,10 @@ export default function App() {
                     <p>{documentSearch.trim() ? "Try another search term or clear your search." : client ? "Create a new document or upload a file to start your writing library." : "Create a local draft now, or sign in to upload and access saved workspace files."}</p>
                     {!documentSearch.trim() && <div className="rukh-document-empty-state__actions">
                       <button type="button" className="rukh-document-button rukh-document-button--primary" onClick={createNewDocument}>Create a document</button>
-                      <button type="button" className="rukh-document-button rukh-document-button--secondary" onClick={() => uploadInputRef.current?.click()} disabled={!canStartWork || !client || authLoading}>Upload a file</button>
+                      {auth && !authLoading && !session ? <>
+                        <a className="rukh-document-button rukh-document-button--secondary" href={writingSignInUrl}>Sign in</a>
+                        <a className="rukh-document-button rukh-document-button--secondary" href={authPageUrl("signup", writingDestination)}>Create account</a>
+                      </> : <button type="button" className="rukh-document-button rukh-document-button--secondary" onClick={() => uploadInputRef.current?.click()} disabled={!canStartWork || !client || authLoading}>Upload a file</button>}
                     </div>}
                   </div>
                 )}

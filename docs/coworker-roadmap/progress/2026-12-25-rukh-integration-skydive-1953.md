@@ -1,5 +1,53 @@
 # Rukh frontend-to-backend integration | PR #1228
 
+## Authentication and deployment audit, 26 December 2026, Asia/Dhaka
+
+### Baseline and decision
+
+The checkout started clean. The default branch `main` was `7e73a1fa7967156a67c3a6c19137128a49a95eda`, the merge of #1227. The existing open #1228 already contained it at `1941179d540b35c1931b6304c9ae3e52b57a3300`. This update continues that branch. Earlier preview and CI reports in this note describe other revisions. GitHub Actions on the resulting commit are the source for its current checks.
+
+The login implementation exists. The public frontend runs a commit before that merge. A separate build configuration failure disables account access. Both deployed APIs also lack the expected account endpoint. Correcting the UI alone cannot restore authenticated work.
+
+| Read-only observation | Result |
+| --- | --- |
+| Production frontend | `bbde4863695175416febcb6988dc4ce499d40686`. The v1 manifest enables Coworker, disables Microsoft actions and omits the auth flag. At `/login` Chromium showed the directory and zero email fields. Coworker displayed the configuration warning. On that source the default route maps to home. Both arguments to the Supabase factory in the served Coworker bundle compiled to undefined. |
+| Production API | `1f6dae72e1de6f38ec4d9cf60180d856dbecb403`. Health and version returned 200. Direct and proxied anonymous `/api/v1/me` returned 404. The service environment inventory lacked the Coworker mount, database and issuer/audience names. Its source mounts the router only when explicitly enabled. |
+| Protected preview | `646e23b8c587ac963aae3c8bec8933612117b47f`. The observed preview had a configured public pair, Coworker enabled and Microsoft actions disabled. The login URL returned 200. Its proxy identified the staging API and the profile returned 404. Configuration shape alone cannot prove provider validity. |
+| Staging API | `0e0b662fad0a02817a79a4514abba8f94e0ad022`. Health and version returned 200. The anonymous profile returned 404. Mount, issuer, audience and colocated-worker setting names existed. Effective values and a working worker were unverified. Both Render services were manually deployed. No separate worker was visible. |
+| Browser origins | Direct authorization preflights from the branded origin and the observed protected preview to their respective APIs returned 400 without an allow-origin response. The old builds omit these origins by default. The candidate includes the branded origin and retains scoped CORS. The working same-origin rewrites do not explain the missing route. |
+| Hosted identity | Only the staging Supabase project was visible. Its public Auth settings enabled email and registration, required confirmation and disabled Google. The public signing key used ES256. Google credentials, callback allowlists, Site URL, password policy and mail delivery remain unverified. |
+| Hosted schema | The staging revision was `0070` with accounts, workspaces and documents, without the newer entitlement and lifecycle schema. Zero worker registrations were recorded. Browser roles could read zero of 84 tables. The candidate application role had no schema CREATE, elevated role flags or TRUNCATE, TRIGGER or REFERENCES grants. Runtime connection identity and production schema remain unverified. |
+
+The production Vercel project was outside the connected team's visible projects. Production, Preview and Development dashboard variables cannot be inferred from the current build. The historical missing-secret report needs a fresh protected-environment check. A disabled or omitted router is consistent with the 404s. A specific staging setting value or deployment failure cause cannot be inferred from a setting name.
+
+### Architecture and corrective work
+
+All three entry points use the shared router and Supabase client. Public Writing remains local when signed out. The directory now reacts to login/logout without storing tokens. Authentication uses explicit destinations, history navigation, focus after restoration, and a default of Coworker. A validated Writing, Fly, project or conversation destination survives the round trip. The form follows the desktop and mobile Figma frames 3:145 and 4:1674 with a usable Back action, explicit policy links, keyboard controls and improved dark-theme contrast.
+
+FastAPI authenticates the bearer token with issuer-bound JWKS, bounded refresh, RS256/ES256, audience, expiry and required identity claims. It rejects anonymous identities and maps issuer plus subject to an owner. Protected requests use current same-owner tokens and disallow redirects. With access enforcement on, stale or unknown decisions block new work with 503 and Free cannot start paid work or premium Chat (403). Legacy flag-off behavior still exists. Verify enforcement, the trusted provisioning source and actual capabilities before admitting accounts. No backend policy, feature flag, migration, approval or billing change was made here.
+
+| Severity and scope | How the issue was checked | Correction and evidence |
+| --- | --- | --- |
+| High, deployment availability | Read the served manifest and login, compare API revisions and request a signed-out profile. The previous diagnostic rejected the newer manifest shape and liveness alone missed absent account routes. | The diagnostic recognizes both strict v1 shapes. `--require-auth` checks the anonymous denial and the paired frontend flag where requested. Fixture checks pass. Live qualification still fails. |
+| High potential impact, build isolation | Synthetic privileged settings and a staging endpoint could pass a production build check. No actual secret exposure was established. | The shared validator and build guard reject malformed or mixed settings and known privileged inputs. Negative tests check diagnostics for disclosure. |
+| Medium, session and URL handling | Synthetic unexpected fragment and query credentials persisted on a public route. Old implicit session detection was not scoped to reset links. | New Google, confirmation and recovery flows use PKCE. Explicit callbacks consume a code once. Unrelated pages remove account tokens before mounting. Legacy reset links are limited to their intended screen. Browser tests cover missing verifiers, cancellation, replay and expired links. |
+| Medium, privacy and reliability | Synthetic identity errors, duplicate registration and failed account transport exposed inconsistent handling. | Fixed-copy errors, neutral registration responses, single submission, cooldowns, password cleanup and distinct 401, 403, 503 and abort behavior are tested. Server rate limiting and enumeration resistance still need hosted verification. |
+| Medium, navigation and accessibility | Form history and initial keyboard focus failed under browser tests. The old split layout diverged from the approved frames. | Back, forward, reload, focus order, password visibility, responsive fit, tab logout and account replacement pass in Chromium. |
+
+Review covered same-origin destination filtering, escaping and fixed provider errors, scoped bearer headers, cross-owner denials, subscription cleanup, callback and storage boundaries. Supabase persists the browser session by design. Script injection and upstream logging remain risks to control. There is no evidence here of a production compromise. No production account writes, credential trials or intrusive testing were performed.
+
+### Local evidence and qualification boundary
+
+- Dependency lock, Python compilation, 414 focused backend and regression cases, 39 migration and drift tests, and 126 PostgreSQL tests passed. Some backend suites overlap.
+- The source graph contained 76 revisions, one root and one head. Both 0071 branches join at `0072_merge_0071_heads`, followed by `0073_worker_runtime_identity`, `0074_chat_access_and_capacity` and `0075_document_lifecycle`. A disposable PostgreSQL 18 database at 0070 failed the current readiness check as expected. Upgrading twice preserved a synthetic owner, workspace, document checksum and lifecycle backfill. This was a local rehearsal with synthetic data.
+- `npm test` passed, including 540 web-editor tests. The workspace build and all three Vite TypeScript and production builds passed under synthetic public settings. Anonymous development and preview smoke tests passed on all three apps, including bilingual Writing and proxy checks. The local proxy test exercised FastAPI, synthetic JWTs, Temporal, duplicate requests, SSE, DOCX, history and cross-owner denial.
+- Playwright passed 20 account cases plus 12 navigation and Writing cases with synthetic HTTP boundaries. The six widths were 375, 390, 768, 1024, 1366 and 1440. A 375 by 440 viewport tested keyboard space. Direct entries, reloads and policy pages were checked in all three built apps in both themes. Sampled login text contrast was at least 4.91 to 1. Native keyboards, actual screen readers and real hosted email and OAuth remain unverified.
+- The default live diagnostic passed liveness. Both direct account probes failed on 404. Frontend qualification failed on the source mismatch. No signed-in hosted API, production entitlement, active worker or real provider operation is certified.
+
+### Rollout decision
+
+Hold activation. Follow [the integration runbook](../../RUKH_INTEGRATION.md) on one reviewed and authorized source revision. Recheck the current protected source, staging secrets, writer freeze, backup scope, isolated restore and rollback operator. Verify database and object archives, restored schema, grants and document integrity before requesting the hosted migration. Then qualify the matched API, worker and protected preview, real mail, approved Google configuration, two isolated owners and Free/Paid/Unknown access. On failure close admission, retain enforcement, drain incompatible workers, reconcile receipts and restore compatible builds. Preserve data and history. Production needs its own verified identity project, deployment access and explicit release approval. No deployment or hosted migration was performed.
+
 ## Current CI restoration — 26 December 2026 (Asia/Dhaka)
 
 The owner clarified that the previous build entry should be restored with

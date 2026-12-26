@@ -202,3 +202,36 @@ test("staging validation and rollout manifests use the same process revision pre
     }
   });
 });
+
+test("browser settings reject ambiguous URLs, malformed tokens and mismatched legacy projects", () => {
+  for (const url of [publicUrl + "/a/..", publicUrl + "?", publicUrl + "#", publicUrl + "\n", publicUrl + "\\"]) {
+    assert.equal(publicAuthConfig(url, publicKey), false, JSON.stringify(url));
+  }
+  const payload = Buffer.from(JSON.stringify({ role: "anon", ref: "another-project" })).toString("base64url");
+  for (const key of ["sb_publishable_!", "sb_publishable_bad/format", "header." + payload, "x." + payload + ".y.extra"]) {
+    assert.equal(publicAuthConfig(publicUrl, key), false);
+  }
+  assert.equal(publicAuthConfig("https://example.supabase.co", "x." + payload + ".y"), false);
+});
+
+test("production cannot use the staging issuer, the staging API, or a privileged browser variable", () => {
+  inBuildFixture(directory => {
+    for (const overrides of [
+      { VITE_SUPABASE_URL: "https://bsmbvjenpvcyfjzwtuax.supabase.co/" },
+      { VITE_COWORKER_API_BASE_URL: "https://shuddho-api-staging.onrender.com" },
+      { VITE_API_BASE_URL: "https://shuddho-api-staging.onrender.com/" },
+      { VITE_COWORKER_API_BASE_URL: "http://identity.example.test" },
+      { VITE_API_BASE_URL: "//outside.example.test" },
+      { VITE_SUPABASE_URL: "https://bsmbvjenpvcyfjzwtuax.supabase.co.:8443" },
+      { VITE_SUPABASE_SERVICE_ROLE_KEY: "never_print_fixture" },
+      { VITE_SOME_KEY: "a." + Buffer.from(JSON.stringify({ role: "service_role" })).toString("base64url") + ".never_print_fixture" },
+      { VITE_SOME_KEY: "sb_secret_never_print_fixture" },
+      { VITE_DATABASE_URL: "postgres://never_print_fixture" },
+    ]) {
+      const result = spawnSync(process.execPath, [authCheck], { cwd: directory, encoding: "utf8",
+        env: isolatedEnvironment({ VERCEL_ENV: "production", VITE_SUPABASE_URL: publicUrl, VITE_SUPABASE_PUBLISHABLE_KEY: publicKey, ...overrides }) });
+      assert.equal(result.status, 1, Object.keys(overrides)[0]);
+      assert.doesNotMatch(result.stdout + result.stderr, /never_print_fixture/);
+    }
+  });
+});

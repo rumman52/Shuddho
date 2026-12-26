@@ -1046,3 +1046,21 @@ test("missing router, SPA fallback and invalid profiles cannot enable legacy acc
     }
   } finally { globalThis.fetch = previous; }
 });
+
+test("account initialization distinguishes transport failures, expired access, denials and cancellation", async () => {
+  const previous = globalThis.fetch;
+  const client = new CoworkerClient("/backend", async () => "fixture");
+  try {
+    globalThis.fetch = async () => { throw new TypeError("Failed to fetch"); };
+    await assert.rejects(client.me(), error => error instanceof WorkspaceError &&
+      error.status === 503 && error.code === "workspace_unavailable");
+    for (const [status, code] of [[401, "sign_in_required"], [403, "paid_access_required"], [503, "entitlement_unavailable"]] as const) {
+      globalThis.fetch = async () => Response.json({ error: { code, message: "private upstream detail" } }, { status });
+      await assert.rejects(client.me(), error => error instanceof WorkspaceError && error.status === status &&
+        error.code === code && (status !== 401 || !error.message.includes("private upstream")));
+    }
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(client.me(controller.signal), error => error instanceof DOMException && error.name === "AbortError");
+  } finally { globalThis.fetch = previous; }
+});

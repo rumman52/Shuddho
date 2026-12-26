@@ -36,6 +36,32 @@ git check-ignore .env.coworker apps/web-editor/.env.local
 4. In one terminal run `docker compose -f infra/compose.coworker.yml up --build`. After migrations succeed, in another run `docker compose -f infra/compose.coworker.yml exec api python -m services.coworker.migrate --check` and then `npm run dev:web-editor`. Open http://localhost:5173. Do not start a competing API on port 8000. Use `docker compose -f infra/compose.coworker.yml down` to stop while keeping the volumes.
 5. Check `/backend/health`, `/backend/health/deep` and `/backend/version` for JSON and check diagnostics. Signed-out `GET /backend/api/v1/me` should return 401. HTML means a routing error. A 404 suggests the wrong build, prefix or disabled service. Confirm a successful signed-in profile before exercising paid features.
 
+## Account redirects and release checks
+
+Use the same public identity project for the browser and the backend issuer **within each environment**. Set both public variables in the intended Vercel build scope and rebuild. Changing a running API cannot repair an already published Vite bundle. Use a development project on local origins. Keep ordinary previews anonymous or point them at an isolated non-production stack. Never send test identities through the production rewrite. Use the dedicated staging configuration below. The build rejects the pinned staging project or staging API in production and rejects recognizable privileged Vite settings. A syntactically valid public key still needs a real provider check.
+
+| System | Required setting |
+| --- | --- |
+| Google web OAuth client | Register the callback shown by the matching Supabase project, normally `https://<project-ref>.supabase.co/auth/v1/callback`. Keep the client secret in the provider settings. |
+| Supabase Auth | Confirm the Site URL for this environment and allow only reviewed frontend origins and callback paths. The browser returns to `/auth/callback` for Google, confirmation and resend, or `/reset-password` for recovery. Test the actual URLs with their `returnTo` and SDK `sb_flow_id` query fields. Preserve the separate `/oauth/google/callback` for workspace connectors. |
+| Production | Use `https://rukhai.vercel.app/auth/callback` and `https://rukhai.vercel.app/reset-password` on the production project. |
+| Protected staging | Use the two paths on the approved protected staging origin. Verify access survives the provider round trip. Never allow every Vercel preview. |
+| Local development | For example, use `http://localhost:5173/auth/callback` and `http://localhost:5173/reset-password`. Register a different test host or port only when used. Keep the same host throughout a flow. |
+
+Confirm admin approval **before** changing Google credentials, redirect policy, email confirmation, password or abuse controls. Verify confirmation is enforced, the server password policy matches the product and rate limits are active. New PKCE links require the initiating browser profile. Never paste a link, verifier, token or password into diagnostics. Exclude query strings and fragments from hosting logs and analytics. The client clears callback data, but cannot remove copies already captured by an upstream service.
+
+Run these credential-free probes before signed-in checks.
+
+```bash
+node scripts/test-production-api.mjs --require-auth
+node scripts/test-production-api.mjs --via-frontend --require-auth
+SHUDDHO_PRODUCTION_API_URL=https://shuddho-api-staging.onrender.com node scripts/test-production-api.mjs --require-auth
+```
+
+The frontend probe compares the branded manifest with both direct and proxied revisions, then checks the public configuration flags and anonymous denial. A legacy manifest has unknown configuration. A 401 with `sign_in_required` verifies the boundary only. For the protected staging preview, compare its own manifest and proxied `/backend/version` with the approved commit, then check `/backend/api/v1/me` through that preview. Direct cross-origin clients also need an exact allowed origin for the authorization preflight. Keep the same-origin proxy as the default.
+
+Before enabling traffic, use two approved synthetic accounts and separate browser profiles. Complete real registration, a confirmation resend, sign-in, recovery, cancellation and Google callback. Verify ownership after refresh, logout and tab changes. Check signed-in `/me`, entitlement freshness, permitted Chat modes, Coworker, Fly, document isolation and anonymous Writing. Fail closed on missing evidence. Keep approval and paid execution controls in place.
+
 ## Account provisioning
 
 The first authenticated workspace read ensures the account exists. Until a trusted source supplies a fresh decision, enforced access is unknown. See [the routing contract](coworker-roadmap/CHAT_ACCESS_ROUTING.md) before configuring this job.
