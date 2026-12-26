@@ -45,6 +45,7 @@ const TestableGate = CoworkerGate as unknown as React.ComponentType<{ authClient
 async function withGate(factory: (() => unknown) | undefined, run: (tree: ReactTestRenderer, auth: ReturnType<typeof authFixture> | null) => Promise<void>, pathname?: string, search = "", options: { hash?: string; configure?: (auth: ReturnType<typeof authFixture>) => void } = {}) {
   const previousWindow = globalThis.window;
   const sessionValues = new Map<string, string>();
+  const localValues = new Map<string, string>();
   const location = {
     origin: "https://rukh.test", pathname: pathname ?? "/", search, hash: options.hash ?? "",
     assign: (url: string) => navigate(url), replace: (url: string) => navigate(url),
@@ -56,6 +57,9 @@ async function withGate(factory: (() => unknown) | undefined, run: (tree: ReactT
   globalThis.window = {
     location,
     history: {
+      pushState: (_state: unknown, _title: string, url?: string | URL | null) => {
+        if (url) navigate(url);
+      },
       replaceState: (_state: unknown, _title: string, url?: string | URL | null) => {
         if (!url) return;
         navigate(url);
@@ -66,8 +70,15 @@ async function withGate(factory: (() => unknown) | undefined, run: (tree: ReactT
       setItem: (key: string, value: string) => { sessionValues.set(key, value); },
       removeItem: (key: string) => { sessionValues.delete(key); },
     },
+    localStorage: {
+      getItem: (key: string) => localValues.get(key) ?? null,
+      setItem: (key: string, value: string) => { localValues.set(key, value); },
+      removeItem: (key: string) => { localValues.delete(key); },
+    },
     setTimeout,
     clearTimeout,
+    setInterval,
+    clearInterval,
   } as unknown as Window & typeof globalThis;
   const auth = factory ? authFixture() : null;
   if (auth) options.configure?.(auth);
@@ -522,4 +533,58 @@ test("an expired recovery session cannot keep presenting an enabled password upd
   }, "/reset-password", "", { configure: auth => {
     auth.client.auth.updateUser = async () => ({ error: Object.assign(new Error("Session expired"), { code: "session_not_found" }) });
   } });
+});
+
+test("restored sessions open the requested conversation path through its canonical query route", async () => {
+  const conversationId = "00000000-0000-4000-8000-000000000003";
+  const projectId = "00000000-0000-4000-8000-000000000004";
+  await withGate(() => ({}), async tree => {
+    assert.ok(tree.root.findByType(CoworkerWorkspace));
+    assert.equal(window.location.pathname, "/coworker");
+    assert.equal(new URLSearchParams(window.location.search).get("conversation"), conversationId);
+    assert.equal(new URLSearchParams(window.location.search).get("project"), projectId);
+  }, "/coworker/conversations/" + conversationId, "?project=" + projectId, { configure: auth => {
+    auth.client.auth.getSession = async () => ({ data: { session: { user: { id: "restored-owner" } } }, error: null });
+  } });
+});
+
+test("a late logout response cannot clear a more recent account session", async () => {
+  let complete!: (result: { error: null }) => void;
+  await withGate(() => ({}), async (tree, auth) => {
+    await act(async () => auth!.emit({ user: { id: "first-owner", email: "first@example.test" } }));
+    let pending!: Promise<void>;
+    await act(async () => { pending = tree.root.findByType(CoworkerWorkspace).props.signOut(); });
+    await act(async () => auth!.emit(null, "SIGNED_OUT"));
+    await act(async () => auth!.emit({ user: { id: "second-owner", email: "second@example.test" } }));
+    await act(async () => { complete({ error: null }); await pending; });
+    assert.equal(tree.root.findByType(CoworkerWorkspace).props.email, "second@example.test");
+  }, "/login", "", { configure: auth => {
+    auth.client.auth.signOut = () => new Promise(resolve => { complete = resolve; });
+  } });
+});
+
+test("signing out after workspace navigation keeps the current destination for the next login", async () => {
+  await withGate(() => ({}), async (tree, auth) => {
+    await act(async () => auth!.emit({ user: { id: "first-owner", email: "first@example.test" } }));
+    assert.equal(window.location.pathname, "/fly");
+    // This is the same same-document navigation used by the signed-in sidebar.
+    window.history.pushState({}, "", "/coworker?view=projects");
+    await act(async () => auth!.emit(null, "SIGNED_OUT"));
+    assert.match(tree.root.findByProps({ id: "rukh-login-description" }).children.join(""), /Projects/);
+    await act(async () => tree.root.findByProps({ className: "rukh-login-google" }).props.onClick());
+    assert.deepEqual(auth!.calls.redirectUrls, ["https://rukh.test/coworker?view=projects"]);
+  }, "/login", "?returnTo=%2Ffly");
+});
+
+test("signing in with malformed resource context keeps the workspace available with a safe project error", async () => {
+  const returnTo = "/coworker?project=invalid-project&conversation=invalid-conversation";
+  await withGate(() => ({}), async (tree, auth) => {
+    await act(async () => auth!.emit({ user: { id: "current-owner" } }));
+    assert.ok(tree.root.findByType(CoworkerWorkspace));
+    const context = tree.root.findByProps({ "aria-label": "Project context" });
+    assert.equal(context.props["aria-busy"], false);
+    assert.equal(context.findByType("strong").children.join(""), "Project unavailable");
+    assert.equal(context.findByProps({ role: "alert" }).children.join(""), "This workspace item is invalid.");
+    assert.ok(context.findByProps({ className: "cw-text-button rukh-project-chat-back" }));
+  }, "/login", "?" + new URLSearchParams({ returnTo }));
 });

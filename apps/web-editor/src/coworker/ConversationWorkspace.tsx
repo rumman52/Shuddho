@@ -291,7 +291,8 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     setProjectContext(null);
     setProjectContextLoading(true);
     setProjectContextError("");
-    client.project(projectId, controller.signal).then(detail => {
+    // Identifier validation can throw before the client returns its Promise.
+    Promise.resolve().then(() => client.project(projectId, controller.signal)).then(detail => {
       if (!controller.signal.aborted) setProjectContext(detail);
     }).catch(cause => {
       if (!controller.signal.aborted) {

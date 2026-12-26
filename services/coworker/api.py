@@ -2960,6 +2960,17 @@ def content(artifact_id: UUID, identity: Identity, services: Services):
     })
 
 
+def _authenticated_writing_request(request: Request) -> bool:
+    # These existing Writing routes establish their own optional identity and
+    # enforce paid execution or stored-result ownership. Other legacy routes
+    # must not accept an account bearer token.
+    path = request.url.path
+    if request.method == "POST":
+        return path in {"/api/check", "/api/ai/check", "/api/llm/review"}
+    prefix = "/api/llm/review/"
+    return request.method == "GET" and path.startswith(prefix) and bool(path[len(prefix):]) and "/" not in path[len(prefix):]
+
+
 def mount(app, container: Container):
     app.state.coworker = container
     app.include_router(router)
@@ -2995,8 +3006,9 @@ def mount(app, container: Container):
                 request._body = bytes(body)
             except TimeoutError:
                 return JSONResponse({"error": {"code": "request_timeout", "message": "The request timed out."}}, status_code=408)
-        if not request.url.path.startswith("/api/v1/") and request.headers.get("authorization", "").lower().startswith("bearer "):
-            return JSONResponse({"error": {"code": "account_route_required", "message": "Account sessions are accepted only by the workspace API."}}, status_code=400)
+        if (not request.url.path.startswith("/api/v1/") and not _authenticated_writing_request(request)
+                and request.headers.get("authorization", "").lower().startswith("bearer ")):
+            return JSONResponse({"error": {"code": "account_route_required", "message": "This endpoint does not accept an account session."}}, status_code=400)
         try:
             response = await call_next(request)
         except Exception as error:
@@ -3005,7 +3017,7 @@ def mount(app, container: Container):
             logging.getLogger("shuddho.coworker").error("Workspace request unavailable error_type=%s", type(error).__name__)
             return JSONResponse({"error": {"code": "workspace_unavailable", "message": "Your workspace is temporarily unavailable. Please try again."}},
                                 status_code=503, headers={"Cache-Control": "no-store"})
-        if request.url.path.startswith("/api/v1/"):
+        if request.url.path.startswith("/api/v1/") or _authenticated_writing_request(request):
             response.headers["Cache-Control"] = "no-store"
             response.headers["X-Content-Type-Options"] = "nosniff"
         return response

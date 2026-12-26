@@ -117,7 +117,14 @@ async function checkLayout(page, width) {
 }
 
 test("direct login and signup keep usable desktop, tablet and mobile layouts", async () => {
-  for (const viewport of [{ width: 1440, height: 900 }, { width: 1024, height: 768 }, { width: 390, height: 844 }]) {
+  for (const viewport of [
+    { width: 375, height: 812 },
+    { width: 390, height: 844 },
+    { width: 768, height: 1024 },
+    { width: 1024, height: 768 },
+    { width: 1366, height: 768 },
+    { width: 1440, height: 900 },
+  ]) {
     const f = await fixture(viewport);
     try {
       for (const path of ["/login", "/signup"]) {
@@ -164,6 +171,46 @@ test("email sign-in rejects an external return URL", async () => {
     assert.equal(new URL(f.page.url()).origin, configured.base);
     assert.equal(new URL(f.page.url()).search, "");
     assert.equal(f.state.signIns.length, 1);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); }
+});
+
+test("restored sessions retain the selected conversation deep link across refresh", async () => {
+  const f = await fixture();
+  try {
+    await f.page.goto(authUrl("/login"));
+    await fillAccount(f.page);
+    await f.page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await f.page.waitForURL(url => url.pathname === "/coworker");
+    await f.page.goto(configured.base + `/coworker/conversations/${conversationId}?project=${projectId}`);
+    await f.page.waitForURL(url => url.pathname === "/coworker" && url.searchParams.get("conversation") === conversationId);
+    assert.equal(new URL(f.page.url()).searchParams.get("project"), projectId);
+    await f.page.reload();
+    await f.page.getByRole("button", { name: "Sign out", exact: true }).waitFor();
+    const restored = new URL(f.page.url());
+    assert.equal(restored.pathname, "/coworker");
+    assert.equal(restored.searchParams.get("conversation"), conversationId);
+    assert.equal(restored.searchParams.get("project"), projectId);
+    assert.equal(f.state.signIns.length, 1);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); }
+});
+
+test("unsupported routes show a recovery page and retain the documented editor fallback", async () => {
+  const f = await fixture({ width: 375, height: 812 });
+  try {
+    for (const path of ["/unknown", "/login/missing", "/coworker/missing"]) {
+      await f.page.goto(configured.base + path);
+      await f.page.getByRole("heading", { name: "Page not found", exact: true }).waitFor();
+      assert.equal(await f.page.getByRole("link", { name: "Writing Assistant", exact: true }).getAttribute("href"), "/writing");
+      await f.page.getByRole("link", { name: "Sign in", exact: true }).click();
+      await f.page.getByRole("heading", { name: "Welcome back", exact: true }).waitFor();
+      await f.page.goBack();
+      await f.page.getByRole("heading", { name: "Page not found", exact: true }).waitFor();
+    }
+    await f.page.goto(configured.base + "/editor");
+    await f.page.getByRole("heading", { name: "Think clearly. Move work forward.", exact: true }).waitFor();
+    assert.equal(await f.page.getByRole("heading", { name: "Page not found", exact: true }).count(), 0);
     assert.deepEqual(f.errors, []);
   } finally { await f.close(); }
 });

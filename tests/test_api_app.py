@@ -91,6 +91,30 @@ def test_ai_check_returns_warning_when_llm_disabled(monkeypatch) -> None:
     assert "llm_disabled" in response.warnings
 
 
+def test_base_writing_without_coworker_dependencies_handles_supplied_session(monkeypatch):
+    import sys
+
+    monkeypatch.delattr(app.state, "coworker", raising=False)
+    monkeypatch.setenv("SHUDDHO_ACCESS_POLICY_ENABLED", "false")
+    monkeypatch.setenv("SHUDDHO_ENABLE_LLM", "false")
+    monkeypatch.setenv("SHUDDHO_LLM_PROVIDER", "disabled")
+    monkeypatch.setenv("SHUDDHO_LLM_ON_CHECK", "never")
+    monkeypatch.setitem(sys.modules, "services.coworker.auth", None)
+    monkeypatch.setitem(sys.modules, "jwt", None)
+    monkeypatch.setattr(app_module, "run_configured_provider", lambda *_args, **_kwargs: pytest.fail("Disabled Writing called a provider"))
+    session_headers = {"Authorization": "Bearer unavailable-session"}
+    for headers in ({}, session_headers):
+        local = client.post("/api/check", headers=headers,
+                            json={"text": "আমি  বাংলা লিখি ।", "options": {"includeLLM": False}})
+        assert local.status_code == 200 and local.json()["llm_attempted"] is False
+    for path in ("/api/ai/check", "/api/llm/review"):
+        denied = client.post(path, headers=session_headers, json={"text": "বাংলা লেখা।"})
+        assert denied.status_code == 503
+        assert denied.json()["detail"]["code"] == "coworker_unavailable"
+    legacy = client.post("/api/ai/check", json={"text": "বাংলা লেখা।"})
+    assert legacy.status_code == 200 and legacy.json()["called"] is False
+
+
 def test_ai_check_warns_when_api_key_missing(monkeypatch) -> None:
     monkeypatch.setenv("SHUDDHO_ENABLE_LLM", "true")
     monkeypatch.setenv("SHUDDHO_LLM_PROVIDER", "gemma")

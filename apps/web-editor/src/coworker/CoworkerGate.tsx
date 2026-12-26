@@ -97,8 +97,9 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
   }
   function returnToWorkspace(next: Session) {
     const location = browserLocation();
-    if (activeAuthFlow.current || authModeFromPath(location.pathname)) {
-      const target = safeAuthReturnTo(destinationRef.current, location.origin);
+    const conversationPath = /^\/coworker\/conversations\/[A-Za-z0-9_-]{1,128}\/?$/.test(location.pathname);
+    if (activeAuthFlow.current || authModeFromPath(location.pathname) || conversationPath) {
+      const target = safeAuthReturnTo(conversationPath ? location.pathname + location.search : destinationRef.current, location.origin);
       if (target.split("?", 1)[0] === "/writing" || target.split("?", 1)[0] === "/workspaces") {
         setRedirecting(true);
         window.location.replace(target);
@@ -185,6 +186,7 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
         clearPasswords();
         setAuthOpen(true);
       } else if (event === "SIGNED_OUT") {
+        rememberDestination();
         invalidateOperation();
         recoveryReadyRef.current = false;
         setRecoveryReady(false);
@@ -376,8 +378,13 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
     return <CoworkerWorkspace key={session.user.id} client={client} email={session.user.email ?? "Your account"}
       initialDraft={draft} onInitialDraftChange={setDraft}
       signOut={async () => {
+        const id = operation.current;
         const { error } = await auth!.auth.signOut({ scope: "local" });
+        // Auth events may establish a newer session before this request settles.
+        // Only its original owner scope may apply the fallback local cleanup.
+        if (!isCurrent(id)) return;
         if (error) throw error;
+        rememberDestination();
         acceptSession(null);
         setNotice(""); setEntryError(""); setAuthOpen(false);
       }} />;
