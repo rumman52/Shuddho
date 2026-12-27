@@ -13,12 +13,13 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Checkout candidate without persisted GitHub credentials
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify current main source before staging credentials
+      - name: Verify protected exact-head CI before staging credentials
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -26,7 +27,7 @@ jobs:
           set -euo pipefail
           python3 -m scripts.pa10_source_gate \
             --repository "${GITHUB_REPOSITORY}" \
-            --sha "${GITHUB_SHA}" --source-only
+            --sha "${GITHUB_SHA}" --ci-only
   ruleset_audit:
     needs: source_gate
     if: ${{ needs.source_gate.result == 'success' && github.repository == 'rumman52/Shuddho' && github.ref == 'refs/heads/main' }}

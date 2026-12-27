@@ -15,10 +15,15 @@ from pathlib import Path
 import re
 import stat
 
-from scripts.main_protection_audit import _original_check_policy_valid, _review_settings_valid
+from scripts.main_protection_audit import _review_settings_valid
 
 REPOSITORY = "rumman52/Shuddho"
 RULESET_ID = 27324410
+ACTIONS_INTEGRATION_ID = 15368
+# The three Day 1 checks are non-removable policy minima, even if someone
+# edits the checked-in template. Additional reviewed checks remain enforced
+# dynamically and must be pinned to the first-party GitHub Actions app.
+MINIMUM_CHECKS = frozenset(("test-and-build", "coworker", "ci-merge-gate"))
 POLICY_PATH = Path(__file__).resolve().parents[1] / "infra" / "github" / "main-ruleset.json"
 MAX_READ_BYTES = 512_000
 SHA1 = re.compile(r"[0-9a-f]{40}\Z")
@@ -54,6 +59,35 @@ def _parameters(policy: dict, name: str) -> dict:
     return params if isinstance(params, dict) else {}
 
 
+def _checks(params: dict, context: str) -> list:
+    rows = params.get("required_status_checks")
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict) and row.get("context") == context]
+
+
+def _live_status_rows_are_unambiguous(params: dict) -> bool:
+    """Every native status must have one unique, trusted first-party source."""
+    rows = params.get("required_status_checks")
+    if not isinstance(rows, list) or not rows:
+        return False
+    observed: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"context", "integration_id"}:
+            return False
+        context = row.get("context")
+        if (
+            not isinstance(context, str)
+            or not context.strip()
+            or context in observed
+            or type(row.get("integration_id")) is not int
+            or row["integration_id"] != ACTIONS_INTEGRATION_ID
+        ):
+            return False
+        observed.add(context)
+    return True
+
+
 def validate_reviewed_policy(policy: object) -> dict:
     """Never let an altered/weak policy generate an apparently clean report."""
     p = _object(policy, "reviewed policy")
@@ -85,9 +119,35 @@ def validate_reviewed_policy(policy: object) -> dict:
         raise EvidenceError("reviewed policy has malformed rules")
     if len({rule["type"] for rule in rules}) != len(rules):
         raise EvidenceError("reviewed policy has duplicate rules")
-    if not _original_check_policy_valid(_parameters(p, "required_status_checks")):
-        raise EvidenceError("reviewed policy must require only the original test-and-build check")
+    status = _parameters(p, "required_status_checks")
+    if status.get("strict_required_status_checks_policy") is not True or status.get("do_not_enforce_on_create") is not False:
+        raise EvidenceError("reviewed policy requires strict checks on created branches")
+    _reviewed_check_contexts(status)
     return p
+
+
+def _reviewed_check_contexts(status: dict) -> tuple[str, ...]:
+    """Require every reviewed status context, not just a hardcoded subset."""
+    checks = status.get("required_status_checks")
+    if not isinstance(checks, list) or not checks:
+        raise EvidenceError("reviewed policy requires first-party status checks")
+    contexts: list[str] = []
+    for check in checks:
+        if (
+            not isinstance(check, dict)
+            or set(check) != {"context", "integration_id"}
+            or not isinstance(check.get("context"), str)
+            or not check["context"].strip()
+            or type(check.get("integration_id")) is not int
+            or check["integration_id"] != ACTIONS_INTEGRATION_ID
+        ):
+            raise EvidenceError("reviewed policy contains malformed or untrusted status check")
+        contexts.append(check["context"])
+    if len(set(contexts)) != len(contexts):
+        raise EvidenceError("reviewed policy contains duplicate status checks")
+    if not MINIMUM_CHECKS.issubset(contexts):
+        raise EvidenceError("reviewed policy is missing mandatory first-party checks")
+    return tuple(contexts)
 
 
 def analyze(branch: object, live_ruleset: object, policy: object, *, expected_main_sha: str, expected_ruleset_id: int = RULESET_ID) -> dict:
@@ -155,10 +215,21 @@ def analyze(branch: object, live_ruleset: object, policy: object, *, expected_ma
         and len({rule["type"] for rule in rules}) == len(rules),
         "ruleset.unambiguous_rules",
     )
-    require(
-        _original_check_policy_valid(_parameters(r, "required_status_checks")),
-        "checks.original_test_and_build",
-    )
+    check_params = _parameters(r, "required_status_checks")
+    require(check_params.get("strict_required_status_checks_policy") is True, "checks.strict_current_head")
+    require(check_params.get("do_not_enforce_on_create") is False, "checks.enforce_on_create")
+    # Also validate every row, including non-mandatory statuses. Otherwise a
+    # malformed or untrusted extra row can hide behind three correct checks.
+    require(_live_status_rows_are_unambiguous(check_params), "checks.unambiguous_first_party_rows")
+    # Track every check pinned by the current reviewed template, including
+    # later additions such as Coworker (PR #754).
+    for context in _reviewed_check_contexts(_parameters(reviewed, "required_status_checks")):
+        rows = _checks(check_params, context)
+        require(
+            len(rows) == 1 and type(rows[0].get("integration_id")) is int
+            and rows[0]["integration_id"] == ACTIONS_INTEGRATION_ID,
+            f"checks.first_party_{context}",
+        )
     return {
         "schema_version": 1,
         "repository": REPOSITORY,
@@ -170,7 +241,7 @@ def analyze(branch: object, live_ruleset: object, policy: object, *, expected_ma
         "qualified": False,
         "merge_enforcement_verified": False,
         "independent_review_verified": False,
-        "required_next": "independent administrator review and native negative/positive merge controls",
+        "required_next": "independent administrator review, native negative/positive merge controls, and exact-head CI",
         "evidence_limit": "offline JSON snapshots only; not authenticated live enforcement proof",
     }
 

@@ -232,3 +232,7 @@ CI #5860 reproduced delayed polling history while synthetic activity was unresol
 On code head 5859c11, CI #5863 frontend tests and builds passed, including synthetic tests 247 and 248. Other jobs were still running when checked; coworker and PostgreSQL staging jobs were skipped. This is not live or staging evidence.
 
 Repository preview configuration routes /backend to production, so an automated preview alone is not an isolated staging target.
+
+## 28 December: restored workspace and mandatory CI reconciliation
+
+Historical CI-policy entries above describe superseded operating decisions. The owner merged #1232 and independently restored all three strict, pinned native checks. The active protected-main CI passed on 22bd843e. This follow-up restores the source and staging gate to that policy, preserves the integration work and historical record, and makes no native policy, hosted, provider or deployment changes.

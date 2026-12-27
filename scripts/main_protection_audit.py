@@ -1,6 +1,6 @@
 """Read-only V-01 configuration audit for Shuddho's default branch.
 
-Only the original test-and-build check is required by the operating policy.
+The restored native policy requires all three pinned GitHub Actions checks.
 This read-only inspection also checks PR, deletion, history and no-bypass safeguards; it does not prove
 effective native merge enforcement or establish release qualification.
 """
@@ -13,6 +13,10 @@ import os
 import re
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+MAIN_CI_CHECKS = frozenset({"test-and-build"})
+CHECKS = MAIN_CI_CHECKS | {"coworker", "ci-merge-gate"}
 
 
 class GovernanceAuditError(ValueError):
@@ -124,7 +128,7 @@ def _review_settings_valid(parameters: dict, dismiss_key: str = "dismiss_stale_r
 
 
 def _original_check_policy_valid(parameters: object, *, ruleset: bool = True) -> bool:
-    """Accept exactly the restored test-and-build check from GitHub Actions."""
+    """Require all restored checks, rejecting duplicate or untrusted status rows."""
     if not isinstance(parameters, dict):
         return False
     strict_key = "strict_required_status_checks_policy" if ruleset else "strict"
@@ -133,16 +137,25 @@ def _original_check_policy_valid(parameters: object, *, ruleset: bool = True) ->
     if ruleset and parameters.get("do_not_enforce_on_create") is not False:
         return False
     rows = parameters.get("required_status_checks" if ruleset else "checks")
-    if not isinstance(rows, list) or len(rows) != 1:
+    if not isinstance(rows, list):
         return False
-    row = rows[0]
     source = "integration_id" if ruleset else "app_id"
-    return (
-        isinstance(row, dict) and set(row) == {"context", source}
-        and row.get("context") == "test-and-build"
-        and type(row.get(source)) is int and row[source] == 15368
-        and (ruleset or "contexts" not in parameters or parameters["contexts"] == ["test-and-build"])
-    )
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"context", source}:
+            return False
+        context = row.get("context")
+        if (not isinstance(context, str) or not context.strip() or context in seen
+                or type(row.get(source)) is not int or row[source] != 15368):
+            return False
+        seen.add(context)
+    if not ruleset and "contexts" in parameters:
+        contexts = parameters["contexts"]
+        if (not isinstance(contexts, list) or any(not isinstance(x, str) for x in contexts)
+                or len(set(contexts)) != len(contexts) or not set(contexts).issubset(seen)):
+            return False
+    return CHECKS.issubset(seen)
+
 
 def _has_required_rules(
     rule: dict, *, main_ci: bool = False, legacy_receipt: bool = False,
@@ -232,19 +245,19 @@ def _audit_governance(
             raise GovernanceAuditError("classic status-check summary is malformed")
         contexts = classic.get("contexts", [])
         rows = classic.get("checks", [])
+        # A disabled/empty classic status summary is normal when native
+        # rulesets own enforcement. Nonempty rows must be uniquely trusted.
         if (
-            not isinstance(contexts, list) or len(contexts) > 1
-            or any(context != "test-and-build" for context in contexts)
-            or not isinstance(rows, list) or len(rows) > 1
-            or any(
-                not isinstance(row, dict) or row.get("context") != "test-and-build"
-                or type(row.get("app_id")) is not int or row["app_id"] != 15368
-                for row in rows
-            )
+            not isinstance(contexts, list) or not isinstance(rows, list)
+            or any(not isinstance(name, str) or not name.strip() for name in contexts)
+            or len(set(contexts)) != len(contexts)
+            or any(not isinstance(row, dict) or not isinstance(row.get("context"), str)
+                   or not row["context"].strip() or type(row.get("app_id")) is not int
+                   or row["app_id"] != 15368 for row in rows)
+            or len({row["context"] for row in rows}) != len(rows)
+            or not set(contexts).issubset({row["context"] for row in rows})
         ):
-            raise GovernanceAuditError(
-                "classic branch protection must require only the original test-and-build check"
-            )
+            raise GovernanceAuditError("classic branch protection has ambiguous or untrusted required checks")
     for item in rulesets:
         if not legacy_receipt and _may_target_main(item) and isinstance(item.get("rules"), list):
             status_rules = [
@@ -255,7 +268,7 @@ def _audit_governance(
                 not _original_check_policy_valid(entry.get("parameters")) for entry in status_rules
             ):
                 raise GovernanceAuditError(
-                    "main ruleset must require only the original test-and-build check"
+                    "main ruleset must require all restored first-party checks"
                 )
     for item in rulesets:
         if (
@@ -291,7 +304,7 @@ def audit_governance(
     branch: dict, rulesets: list[dict], *, repository: str = "rumman52/Shuddho",
     main_ci: bool = False,
 ) -> int:
-    """Verify the original test-and-build requirement and retained branch safeguards."""
+    """Verify all restored required checks and retained branch safeguards."""
     return _audit_governance(branch, rulesets, repository=repository, main_ci=main_ci)
 
 
@@ -301,7 +314,7 @@ def audit_legacy_receipt_governance(
     """Interpret existing release-receipt schema v1 without changing its claims.
 
     This is historical receipt validation only, not current merge/staging policy.
-    The single operating check cannot be presented as the old three-check proof.
+    A single check cannot be presented as the historical three-check proof.
     """
     return _audit_governance(branch, rulesets, repository=repository, legacy_receipt=True)
 
