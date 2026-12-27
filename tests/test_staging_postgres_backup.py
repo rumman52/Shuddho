@@ -172,6 +172,73 @@ def test_custom_archive_restores_the_same_rows_on_a_disposable_postgres(tmp_path
     assert expected["tables"]["cw_conversations"]["rows"] == 1
 
 
+def test_check_constraint_deparse_distinguishes_real_changes():
+    from scripts.staging_postgres_schema_digest import _canonical_check
+
+    original = (
+        "CHECK (((decision)::text = ANY ((ARRAY['approve'::character varying, "
+        "'reject'::character varying])::text[])))"
+    )
+    replayed = (
+        "CHECK (((decision)::text = ANY (ARRAY[('approve'::character varying)::text, "
+        "('reject'::character varying)::text])))"
+    )
+    assert _canonical_check(original) == _canonical_check(replayed) == replayed
+    assert _canonical_check(original.replace("reject", "defer")) != _canonical_check(original)
+    assert _canonical_check(original.replace("decision", "state")) != _canonical_check(original)
+    for different in (
+        original.replace("= ANY", "<> ALL"),
+        original.replace("varying", "varying(1)"),
+        original + " NOT VALID",
+        original.replace("reject", "reject, accept"),
+    ):
+        assert _canonical_check(different) == different
+        assert _canonical_check(different) != _canonical_check(original)
+
+
+def test_original_0070_schema_round_trips_across_different_search_paths(tmp_path):
+    pg_bin = os.getenv("SHUDDHO_TEST_PG_BIN")
+    if not pg_bin:
+        pytest.skip("Set SHUDDHO_TEST_PG_BIN to a PostgreSQL bin directory")
+    import psycopg
+    from alembic import command
+    from sqlalchemy.engine import URL
+    from services.coworker.migrate import migration_config
+
+    # Use the real pre-upgrade schema, including its FKs, trigger and varchar IN checks.
+    tools = Path(pg_bin)
+    archive = tmp_path / "original.dump"
+    with backup.isolated_postgres(tools) as env:
+        connect = dict(
+            host=env["PGHOST"], port=env["PGPORT"], user=env["PGUSER"],
+            dbname=env["PGDATABASE"], sslmode="disable",
+        )
+        local = URL.create(
+            "postgresql+psycopg", username=env["PGUSER"], database=env["PGDATABASE"],
+            query={"host": env["PGHOST"], "port": env["PGPORT"], "sslmode": "disable"},
+        )
+        command.upgrade(migration_config(str(local)), "0070")
+        with psycopg.connect(**connect) as source:
+            source.execute("SET search_path TO shuddho_coworker")
+            source.commit()
+            original = backup.dump_snapshot(source, env, archive, tools, expected_user=env["PGUSER"])
+            assert source.execute("SHOW search_path").fetchone() == ("shuddho_coworker",)
+        assert original["revision"] == "0070"
+        assert backup.restore_inventory(archive, tools) == original
+
+        # Changing the allowed values must still be detected, even without row changes.
+        with psycopg.connect(**connect) as source:
+            assert backup.inventory(source) == original
+            source.execute(
+                "ALTER TABLE shuddho_coworker.cw_agent_code_reviews "
+                "DROP CONSTRAINT ck_cw_agent_code_review_decision, "
+                "ADD CONSTRAINT ck_cw_agent_code_review_decision CHECK (decision IN ('approve', 'defer'))"
+            )
+            changed = backup.inventory(source)
+            assert original["tables"] == changed["tables"]
+            assert original["schema_sha256"] != changed["schema_sha256"]
+
+
 def test_catalog_schema_sha_changes_even_when_rows_and_revision_do_not(tmp_path):
     """A missing index or changed column default must fail the restore comparison."""
     pg_bin = os.getenv("SHUDDHO_TEST_PG_BIN")
