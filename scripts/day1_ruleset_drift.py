@@ -114,6 +114,11 @@ def validate_reviewed_policy(policy: object) -> dict:
     rev = _parameters(p, "pull_request")
     if not _review_settings_valid(rev) or rev.get("required_review_thread_resolution") is not True:
         raise EvidenceError("reviewed pull request settings are inconsistent")
+    rules = p["rules"]
+    if any(not isinstance(rule, dict) or not isinstance(rule.get("type"), str) for rule in rules):
+        raise EvidenceError("reviewed policy has malformed rules")
+    if len({rule["type"] for rule in rules}) != len(rules):
+        raise EvidenceError("reviewed policy has duplicate rules")
     status = _parameters(p, "required_status_checks")
     if status.get("strict_required_status_checks_policy") is not True or status.get("do_not_enforce_on_create") is not False:
         raise EvidenceError("reviewed policy requires strict checks on created branches")
@@ -204,6 +209,12 @@ def analyze(branch: object, live_ruleset: object, policy: object, *, expected_ma
     )
     for flag in ("dismiss_stale_reviews_on_push", "require_last_push_approval", "required_review_thread_resolution"):
         require(reviews.get(flag) is expected_reviews[flag], f"reviews.{flag}")
+    require(
+        isinstance(rules, list)
+        and all(isinstance(rule, dict) and isinstance(rule.get("type"), str) for rule in rules)
+        and len({rule["type"] for rule in rules}) == len(rules),
+        "ruleset.unambiguous_rules",
+    )
     check_params = _parameters(r, "required_status_checks")
     require(check_params.get("strict_required_status_checks_policy") is True, "checks.strict_current_head")
     require(check_params.get("do_not_enforce_on_create") is False, "checks.enforce_on_create")

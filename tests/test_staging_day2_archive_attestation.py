@@ -141,23 +141,29 @@ def test_current_backup_alignment_requires_complete_pending_migration_evidence(t
         _check(state, target, paths)
 
 
-def test_historical_receipt_cannot_claim_a_source_newer_than_its_code_head(tmp_path):
+@pytest.mark.parametrize("code_head", ["0073_worker_runtime_identity", "0074_chat_access_and_capacity"])
+def test_historical_receipt_cannot_claim_a_source_newer_than_its_code_head(tmp_path, code_head):
     state, target, paths, _ = _fixtures(tmp_path)
     receipt = json.loads(paths[0].read_text())
     receipt["source"]["revision"] = EXPECTED_SCHEMA_REVISION
     receipt["schema_alignment"]["source_revision"] = EXPECTED_SCHEMA_REVISION
+    receipt["schema_alignment"]["code_head"] = code_head
     paths[0].write_text(json.dumps(receipt))
-    with pytest.raises(attest.ArchiveAttestationFailure):
+    with pytest.raises(attest.ArchiveAttestationFailure, match="source revision is newer"):
         _check(state, target, paths)
 
 
-def test_historical_alignment_keeps_its_original_pending_list(tmp_path):
+@pytest.mark.parametrize("code_head", ["0073_worker_runtime_identity", "0074_chat_access_and_capacity"])
+def test_historical_alignment_keeps_its_original_pending_list(tmp_path, code_head):
     state, target, paths, _ = _fixtures(tmp_path)
     receipt = json.loads(paths[0].read_text())
+    receipt["schema_alignment"]["code_head"] = code_head
     receipt["schema_alignment"]["pending_migrations"] = [
         "0071", "0071_project_scoped_goals", "0072_merge_0071_heads",
         "0073_worker_runtime_identity",
     ]
+    if code_head == "0074_chat_access_and_capacity":
+        receipt["schema_alignment"]["pending_migrations"].append(code_head)
     paths[0].write_text(json.dumps(receipt))
 
     summary, _, _ = _check(state, target, paths)

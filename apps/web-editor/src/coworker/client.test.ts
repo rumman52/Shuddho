@@ -156,7 +156,7 @@ test("notification digest client uses authenticated bounded inbox routes and exa
     assert.deepEqual(JSON.parse(String(seen[1].options?.body)), { notification_ids: members });
     assert.equal(new Headers(seen[1].options?.headers).get("Authorization"), "Bearer digest-test-token");
     assert.equal(new Headers(seen[1].options?.headers).get("Content-Type"), "application/json");
-    assert.equal(seen[1].options?.credentials, "omit");
+    assert.equal(seen[1].options?.credentials, "same-origin");
     assert.equal(seen[1].options?.redirect, "error");
     assert.throws(() => client.readNotificationDigest("../another-owner", members));
     assert.equal(seen.length, 2);
@@ -268,7 +268,7 @@ test("Writing metadata reads use direct owned endpoints and preserve precise pro
     for (const request of seen) {
       assert.equal(new Headers(request.options?.headers).get("Authorization"), "Bearer metadata-owner-token");
       assert.equal(request.options?.redirect, "error");
-      assert.equal(request.options?.credentials, "omit");
+      assert.equal(request.options?.credentials, "same-origin");
     }
     assert.throws(() => client.artifact("../foreign-artifact"));
     await assert.rejects(client.linkProjectResource(id, "conversation", id, 7), error =>
@@ -339,7 +339,7 @@ for (const [filename, kind, body] of [
       assert.equal(requests.length, 1);
       assert.equal(requests[0].url, `/backend/api/v1/documents/${id}/content`);
       assert.equal(new Headers(requests[0].options?.headers).get("Authorization"), "Bearer owner-download-token");
-      assert.equal(requests[0].options?.credentials, "omit");
+      assert.equal(requests[0].options?.credentials, "same-origin");
       assert.equal(requests[0].options?.redirect, "error");
       assert.equal(requests[0].options?.cache, "no-store");
       assert.equal(blobs.length, 1);
@@ -467,7 +467,7 @@ test("conversation rename uses an authenticated PATCH and the exact optimistic r
       title: "Renamed", expected_updated_at: "2026-11-04T00:00:00Z",
     });
     assert.equal(new Headers(seen[0].options?.headers).get("Authorization"), "Bearer rename-owner-token");
-    assert.equal(seen[0].options?.credentials, "omit");
+    assert.equal(seen[0].options?.credentials, "same-origin");
     assert.equal(seen[0].options?.redirect, "error");
     assert.throws(() => client.renameConversation("../another-owner", "Foreign", "revision"));
     assert.equal(seen.length, 1);
@@ -593,7 +593,7 @@ test("CW-10 code review client uses owner-authenticated exact identity without e
     assert.equal(seen[3].url, `/backend/api/v1/agent-runs/${run}/code-proposals/${proposal}/revoke`);
     assert.deepEqual(JSON.parse(String(seen[3].options?.body)), { review_sha256: digest });
     assert.ok(seen.every(item => new Headers(item.options?.headers).get("Authorization") === "Bearer code-review-bearer"));
-    assert.ok(seen.every(item => item.options?.credentials === "omit"));
+    assert.ok(seen.every(item => item.options?.credentials === "same-origin"));
     assert.ok(seen.every(item => !item.url.includes("/executions")));
     assert.throws(() => client.codeProposal(run, "../other-owner"));
     assert.equal(seen.length, 4);
@@ -618,7 +618,7 @@ test("CW-10 model source drafts are explicit owner requests, not sandbox dispatc
     assert.equal(seen[0].options?.method, "POST");
     assert.equal(new Headers(seen[0].options?.headers).get("Authorization"), "Bearer owner-token");
     assert.equal(new Headers(seen[0].options?.headers).get("Idempotency-Key"), "model-review-key-01");
-    assert.equal(seen[0].options?.credentials, "omit");
+    assert.equal(seen[0].options?.credentials, "same-origin");
     assert.ok(!seen[0].url.includes("/dispatch"));
     assert.ok(!seen[0].url.includes("/sandbox"));
     assert.equal(seen[0].options?.body, undefined);
@@ -682,7 +682,7 @@ test("text artifact reader fetches only the authenticated owner-bound content ro
     assert.equal(seen[1].url, `/backend/api/v1/artifacts/${id}/content`);
     for (const request of seen) {
       assert.equal(new Headers(request.options?.headers).get("Authorization"), "Bearer owner-artifact-token");
-      assert.equal(request.options?.credentials, "omit");
+      assert.equal(request.options?.credentials, "same-origin");
       assert.equal(request.options?.redirect, "error");
     }
   } finally { globalThis.fetch = original; }
@@ -799,7 +799,7 @@ test("conversation reply stream uses authenticated fetch and publishes partial r
     assert.equal(headers.get("Authorization"), "Bearer stream-test-token");
     assert.equal(headers.get("Accept"), "text/event-stream");
     assert.equal(headers.get("Content-Type"), "application/json");
-    assert.equal(seen[0].options?.credentials, "omit");
+    assert.equal(seen[0].options?.credentials, "same-origin");
     assert.equal(seen[0].options?.redirect, "error");
     assert.equal(seen[0].options?.cache, "no-store");
     assert.deepEqual(JSON.parse(String(seen[0].options?.body)), {
@@ -895,7 +895,7 @@ test("source text documents are read through the owner-authenticated content rou
     assert.equal(seen.length, 1);
     assert.equal(seen[0].url, `/backend/api/v1/documents/${id}/content`);
     assert.equal(new Headers(seen[0].options?.headers).get("Authorization"), "Bearer owner-document-token");
-    assert.equal(seen[0].options?.credentials, "omit");
+    assert.equal(seen[0].options?.credentials, "same-origin");
     assert.equal(seen[0].options?.redirect, "error");
   } finally {
     globalThis.fetch = original;
@@ -995,4 +995,72 @@ test("a source download aborted during body read never creates a private downloa
   await assert.rejects(client.downloadSourceDocument({ id: "00000000-0000-4000-8000-000000000001",
     filename: "private.txt", kind: "txt", state: "uploaded", byte_size: 7 }, controller.signal), { name: "AbortError" });
   assert.equal(created, 0);
+});
+
+test("stream renders a split Bangla delta before EOF and stops receiving without replay", async () => {
+  const previous = globalThis.fetch;
+  const stop = new AbortController();
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  let dispatched = 0;
+  let cancelled = false;
+  const live = new ReadableStream<Uint8Array>({
+    start(controller) { stream = controller; },
+    cancel() { cancelled = true; },
+  });
+  globalThis.fetch = async () => {
+    dispatched++;
+    return new Response(live, { headers: { "Content-Type": "text/event-stream" } });
+  };
+  const text: string[] = [];
+  const client = new CoworkerClient("/backend", async () => "fixture");
+  const answer = client.replyToConversationMessageStream(
+    "00000001-0000-4000-8000-000000000000", "00000002-0000-4000-8000-000000000000", 1,
+    reply => text.push(reply.text), stop.signal,
+  );
+  try {
+    const bytes = new TextEncoder().encode('event: snapshot\ndata: {"state":"generating","text":""}\n\nevent: delta\ndata: {"delta":"বাংলা"}\n\n');
+    const split = bytes.findIndex(byte => byte >= 128) + 1;
+    stream.enqueue(bytes.slice(0, split));
+    stream.enqueue(bytes.slice(split));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(text, ["", "বাংলা"]);
+    stop.abort();
+    await assert.rejects(answer, { name: "AbortError" });
+    assert.equal(cancelled, true);
+    assert.equal(dispatched, 1);
+  } finally {
+    if (!cancelled) stream.close();
+    await answer.catch(() => undefined);
+    globalThis.fetch = previous;
+  }
+});
+
+test("missing router, SPA fallback and invalid profiles cannot enable legacy access", async () => {
+  const previous = globalThis.fetch;
+  const client = new CoworkerClient("/backend", async () => "fixture");
+  try {
+    for (const response of [new Response("missing", { status: 404 }), new Response("<html>Rukh</html>"),
+      Response.json({}), Response.json({ account_id: "account-one", workspace_name: "Test" })]) {
+      globalThis.fetch = async () => response;
+      await assert.rejects(client.me(), error => error instanceof WorkspaceError && error.code === "workspace_unavailable");
+    }
+  } finally { globalThis.fetch = previous; }
+});
+
+test("account initialization distinguishes transport failures, expired access, denials and cancellation", async () => {
+  const previous = globalThis.fetch;
+  const client = new CoworkerClient("/backend", async () => "fixture");
+  try {
+    globalThis.fetch = async () => { throw new TypeError("Failed to fetch"); };
+    await assert.rejects(client.me(), error => error instanceof WorkspaceError &&
+      error.status === 503 && error.code === "workspace_unavailable");
+    for (const [status, code] of [[401, "sign_in_required"], [403, "paid_access_required"], [503, "entitlement_unavailable"]] as const) {
+      globalThis.fetch = async () => Response.json({ error: { code, message: "private upstream detail" } }, { status });
+      await assert.rejects(client.me(), error => error instanceof WorkspaceError && error.status === status &&
+        error.code === code && (status !== 401 || !error.message.includes("private upstream")));
+    }
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(client.me(controller.signal), error => error instanceof DOMException && error.name === "AbortError");
+  } finally { globalThis.fetch = previous; }
 });

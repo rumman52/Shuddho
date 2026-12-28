@@ -14,21 +14,21 @@ Official documentation: https://docs.github.com/en/rest/repos/rules#get-a-reposi
 
 ## Main CI and release qualification
 
-The protected `main` push in `ci.yml` selects `main-ci`. Its native status
-check minimum is the strict, GitHub Actions-owned `test-and-build` check.
-`coworker` and `ci-merge-gate` still report CI results. The repository
-does not require either as a condition for merging under this policy.
-The audit still requires a protected main branch, an active repository
-ruleset with the exact main selector, an explicitly empty bypass list,
-pull requests, resolved review conversations and protection against
-deletion and force pushes. Missing credentials and failed audits fail CI.
+The protected `main` push in `ci.yml` selects `main-ci`; other callers
+default to `release`. Both modes require all three restored native checks:
+`test-and-build`, `coworker` and `ci-merge-gate`, pinned to GitHub Actions
+(15368), with strict current-head protection. The audit also requires a
+protected main branch, exact repository-owned active ruleset, an explicitly
+empty bypass list, pull requests, resolved review conversations and
+protection against deletion and force pushes. Missing credentials and
+failed audits fail CI. Trusted supplemental checks cannot replace any of
+the three minimum checks.
 
-All other callers default to `release`. PA-10 and the V-01 release tools
-still require all three status checks in the native ruleset. The stricter
-`infra/github/main-ruleset.json` is the release target. The drift report
-will flag the two additional checks while the current merge policy is in
-effect. A green main push always reports `qualified=false`. It grants no
-staging or production authority.
+The checked-in `infra/github/main-ruleset.json` records the three required
+checks, restored independently in ruleset 27324410 on 28 December 2026.
+PA-10 protected staging also requires the exact successful protected-main
+CI run and its individual jobs. Green CI does not qualify a release or
+authorize staging or production activation.
 
 ## Operator-controlled credential prerequisite
 

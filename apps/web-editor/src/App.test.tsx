@@ -8,12 +8,13 @@ import App, {
   applySafeSuggestionBatch,
   deriveBackendModeAfterSuccessfulCheck,
   deriveBackendModeFromHealth,
+  describeAnalysisCompletion,
   describeAnalyzeTextError,
   normalizeShallowHealthAfterSuccessfulCheck,
 } from "./App";
 import type { Suggestion } from "@shared/schemas/contracts";
 import { SuggestionCard } from "./components/SuggestionCard";
-import { analyzeText, setApiBaseUrlOverride } from "./lib/api";
+import { analyzeText, gatewayCheckToAnalyzeResponse, setApiBaseUrlOverride } from "./lib/api";
 
 function suggestion(
   id: string,
@@ -89,6 +90,63 @@ test("App source exposes friendly AI status messages and auto AI toggle", () => 
   assert.match(source, /Auto AI review/);
   assert.match(source, /AI review ready/);
   assert.match(source, /friendlyLlmWarning/);
+});
+
+test("successful local checks use plain status while retaining backend diagnostics", () => {
+  const warnings = ["detector_load_failed", "corrector_missing_checkpoint"];
+  const response = gatewayCheckToAnalyzeResponse(
+    {
+      normalizedText: "আমি বাংলা লিখি।",
+      suggestions: [],
+      warnings,
+      llm_requested: false,
+      llm_status: "skipped",
+      llm: { skip_reason: "include_llm_false" },
+    },
+    { text: "আমি বাংলা লিখি।", mode: "standard", personal_dictionary: [], user_id: "u1" },
+  );
+
+  assert.equal(
+    describeAnalysisCompletion(response, false),
+    "Local checks complete — no issues found by the available checks.",
+  );
+  assert.deepEqual(response.runtime_warnings, warnings);
+  assert.equal(
+    describeAnalysisCompletion({ ...response, suggestions: [suggestion("local", 0, 1, "a", "b")] }, false),
+    "1 local suggestions ready",
+  );
+});
+
+test("empty requested AI results keep failure and access messages explicit", () => {
+  for (const [llmStatus, expected] of [
+    ["timeout", "AI review timed out; showing local suggestions."],
+    ["missing_key", "AI review is not configured yet. You can keep using local suggestions."],
+    ["invalid_schema", "AI returned a response in the wrong format, so Shuddho safely kept local suggestions."],
+  ]) {
+    assert.equal(
+      describeAnalysisCompletion({
+        suggestions: [],
+        llm_requested: true,
+        llm_status: llmStatus,
+        runtime_warnings: ["detector_load_failed", "corrector_missing_checkpoint"],
+      }, true),
+      expected,
+    );
+  }
+  assert.equal(
+    describeAnalysisCompletion({
+      suggestions: [],
+      llm_requested: true,
+      llm_status: "skipped",
+      llm: { skip_reason: "paid_access_required" },
+      runtime_warnings: ["corrector_missing_checkpoint"],
+    }, true),
+    "AI review requires paid access. Local suggestions remain available.",
+  );
+  assert.equal(
+    describeAnalysisCompletion({ suggestions: [], llm_status: "completed_empty" }, true),
+    "AI reviewed the text but found no extra high-confidence suggestions.",
+  );
 });
 
 test("App source gates diagnostics and retests backend without user text", () => {

@@ -19,6 +19,19 @@ export async function fetchWithTimeout(
   options: RequestInit = {},
   timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
 ): Promise<Response> {
+  return consumeWithTimeout(url, options, timeoutMs, async response => {
+    // Bounded non-streaming requests retain the body deadline and Response API.
+    await response.clone().arrayBuffer();
+    return response;
+  });
+}
+
+// The deadline and caller cancellation cover the entire consumer, including
+// reads after headers. SSE consumers must see live bytes without a cloned tee.
+export async function consumeWithTimeout<T>(
+  url: string, options: RequestInit, timeoutMs: number,
+  consume: (response: Response, signal: AbortSignal) => Promise<T>,
+): Promise<T> {
   const timeoutController = new AbortController();
   const timeoutId = globalThis.setTimeout(
     () => timeoutController.abort(),
@@ -39,11 +52,7 @@ export async function fetchWithTimeout(
       ...options,
       signal: timeoutController.signal,
     });
-    // These endpoints return bounded JSON, not streaming task events. Read the
-    // complete body before releasing the deadline/cancellation listener. Keep
-    // the original Response unconsumed so existing callers can still use json().
-    await response.clone().arrayBuffer();
-    return response;
+    return await consume(response, timeoutController.signal);
   } catch (error) {
     if (timeoutController.signal.aborted && !upstreamSignal?.aborted) {
       throw new FetchTimeoutError(timeoutMs);

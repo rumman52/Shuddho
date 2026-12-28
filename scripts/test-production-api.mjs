@@ -21,6 +21,7 @@ const DEGRADED_ANALYSIS_PROFILES = new Set([
 const FLAGS = new Set([
   "--inspect-components",
   "--via-frontend",
+  "--require-auth",
   "--require-deepseek",
   "--allow-synthetic-analysis",
   "--allow-provider-inference",
@@ -29,7 +30,7 @@ const FLAGS = new Set([
 function configuration() {
   const args = process.argv.slice(2);
   if (args.length === 1 && args[0] === "--help") {
-    console.log("Read-only by default: GET /health and GET /version. Options: --inspect-components, --via-frontend (production editor build and proxy revision match), --allow-synthetic-analysis, --allow-provider-inference (requires both analysis flag and SHUDDHO_PROVIDER_SMOKE_AUTHORIZED=YES), --require-deepseek (requires provider inference). No arbitrary API targets.");
+    console.log("Read-only by default: GET /health and GET /version. Options: --inspect-components, --via-frontend (production editor build and proxy revision match), --require-auth (expect a protected account route and, with --via-frontend, configured sign-in), --allow-synthetic-analysis, --allow-provider-inference (requires both analysis flag and SHUDDHO_PROVIDER_SMOKE_AUTHORIZED=YES), --require-deepseek (requires provider inference). No arbitrary API targets.");
     process.exit(0);
   }
   if (args.some(arg => !FLAGS.has(arg)) || new Set(args).size !== args.length) {
@@ -85,8 +86,9 @@ async function request({backend, origin}, method, route, payload) {
   let response;
   try { response = await fetch(backend + route, options); }
   catch { throw new Error(method + " " + route + " network request failed"); }
-  if (response.status < 200 || response.status >= 300) {
-    throw new Error(method + " " + route + " returned HTTP " + response.status + "; expected success (no redirect following)");
+  const accountProbe = method === "GET" && route === "/api/v1/me";
+  if (accountProbe ? response.status !== 401 : response.status < 200 || response.status >= 300) {
+    throw new Error(method + " " + route + " returned HTTP " + response.status + (accountProbe ? "; expected HTTP 401" : "; expected success (no redirect following)"));
   }
   console.log(method + " " + route + ": HTTP " + response.status);
   if (method === "OPTIONS") return {};
@@ -122,6 +124,12 @@ async function readEditorIdentity(config, revision) {
     "GET", "/shuddho-rollout-manifest.json");
   const expected = ["schema_version", "app", "source_revision",
     "coworker_enabled", "microsoft_actions_enabled"];
+  // Pre-account releases emitted the five-field v1 schema. Missing is
+  // unknown, never evidence that the browser can establish a session.
+  if (Object.hasOwn(manifest, "auth_configured")) {
+    if (typeof manifest.auth_configured !== "boolean") throw new Error("frontend auth flag is invalid");
+    expected.push("auth_configured");
+  }
   if (Object.keys(manifest).length !== expected.length ||
       !expected.every(key => Object.hasOwn(manifest, key)) ||
       manifest.schema_version !== 1 || manifest.app !== "shuddho-web-editor" ||
@@ -135,6 +143,7 @@ async function readEditorIdentity(config, revision) {
   }
   return {
     revision: manifest.source_revision.toLowerCase(),
+    authConfigured: manifest.auth_configured ?? null,
     coworkerEnabled: manifest.coworker_enabled,
     microsoftActionsEnabled: manifest.microsoft_actions_enabled,
   };
@@ -150,6 +159,15 @@ async function main() {
     const proxied = await readIdentity(target);
     if (proxied.revision !== revision) throw new Error("frontend proxy/backend revision mismatch");
     editor = await readEditorIdentity(config, revision);
+  }
+
+  const requireAuth = config.selected.has("--require-auth");
+  if (requireAuth) {
+    if (editor && (!editor.coworkerEnabled || !editor.authConfigured)) {
+      throw new Error("the frontend does not confirm configured account access");
+    }
+    const denied = await request(target, "GET", "/api/v1/me");
+    if (denied.error?.code !== "sign_in_required") throw new Error("unexpected anonymous account response");
   }
 
   if (config.selected.has("--inspect-components")) {
@@ -197,6 +215,8 @@ async function main() {
     frontend_proxy_verified: config.viaFrontend,
     frontend_manifest_verified: editor !== null,
     frontend_source_revision: editor?.revision ?? null,
+    frontend_auth_configured: editor?.authConfigured ?? null,
+    anonymous_account_denied: requireAuth ? true : null,
     frontend_coworker_enabled: editor?.coworkerEnabled ?? null,
     frontend_microsoft_actions_enabled: editor?.microsoftActionsEnabled ?? null,
     provider_verified: providerVerified,

@@ -9,10 +9,12 @@ export function getStandaloneAppRoute(pathname) {
   // Provider redirects must return to the Coworker app so its callback
   // handler can validate state and finish the owner-scoped connection.
   if (["/oauth/google/callback", "/oauth/microsoft/callback", "/oauth/linkedin/callback"].includes(path)) return "coworker";
-  if (path === "/coworker" || path.startsWith("/coworker/") || path === "/fly") return "coworker";
+  if (path === "/coworker" || /^\/coworker\/conversations\/[A-Za-z0-9_-]{1,128}$/.test(path) || path === "/fly") return "coworker";
   if (path === "/writing") return "writing";
-  if (path === "/workspaces" || path.startsWith("/workspaces/")) return "home";
-  return "default";
+  if (path === "/workspaces") return "home";
+  // Retain the retired Editor compatibility path and each standalone root.
+  if (path === "/" || path === "/editor" || path.startsWith("/editor/")) return "default";
+  return "not-found";
 }
 
 export function getWorkspaceAppRoute(pathname, coworkerEnabled = true) {

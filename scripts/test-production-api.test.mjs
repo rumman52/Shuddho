@@ -14,6 +14,7 @@ writeFileSync(preload, [
   ' console.log("SMOKE_REQUEST " + JSON.stringify({url:String(url),method,redirect:options.redirect,cache:options.cache ?? null,body:options.body ?? null}));',
   ' const path = new URL(url).pathname; const via = path.startsWith("/backend/"); const route = via ? path.slice(8) : path;',
   ' if (process.env.MOCK_THROW_SECRET === "1") throw new Error("api-key=DO_NOT_ECHO_IN_DIAGNOSTIC");',
+  ' if (route === "/api/v1/me") return new Response(JSON.stringify({error:{code:process.env.MOCK_ME_CODE ?? "sign_in_required"}}),{status:Number(process.env.MOCK_ME_STATUS ?? "401"),headers:{"content-type":"application/json"}});',
   ' if (route === "/shuddho-rollout-manifest.json") {',
   '  const manifest = {schema_version:1,app:"shuddho-web-editor",source_revision:"a".repeat(40),coworker_enabled:true,microsoft_actions_enabled:false,...JSON.parse(process.env.MOCK_EDITOR_MANIFEST ?? "{}")};',
   '  return new Response(JSON.stringify(manifest),{status:Number(process.env.MOCK_EDITOR_STATUS ?? "200"),headers:{"content-type":process.env.MOCK_EDITOR_TYPE ?? "application/json"}});',
@@ -214,4 +215,36 @@ test("DeepSeek-only smoke succeeds through the proxy with an explicit key-ready 
     "https://rukhai.vercel.app/backend/api/check","https://rukhai.vercel.app/backend/api/check",
   ]);
   assert.equal(JSON.parse(p.stdout.trim().split("\n").at(-1)).provider_verified,"deepseek");
+});
+
+test("current rollout schema reports the public configuration flag without certifying a session", () => {
+  for (const configured of [true, false]) {
+    const p = run(["--via-frontend"], { MOCK_EDITOR_MANIFEST: JSON.stringify({ auth_configured: configured }) });
+    assert.equal(p.status, 0, p.stderr);
+    const summary = JSON.parse(p.stdout.trim().split("\n").at(-1));
+    assert.equal(summary.frontend_auth_configured, configured);
+    assert.equal(summary.release_qualified, false);
+  }
+  for (const invalid of ["true", null, 1]) {
+    assert.notEqual(run(["--via-frontend"], { MOCK_EDITOR_MANIFEST: JSON.stringify({ auth_configured: invalid }) }).status, 0);
+  }
+});
+
+test("account check requires a configured build and a real unauthorized response from the account route", () => {
+  const args = ["--via-frontend", "--require-auth"];
+  const env = { MOCK_EDITOR_MANIFEST: JSON.stringify({ auth_configured: true }) };
+  const ok = run(args, env);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.records.at(-1).url, "https://rukhai.vercel.app/backend/api/v1/me");
+  assert.equal(JSON.parse(ok.stdout.trim().split("\n").at(-1)).anonymous_account_denied, true);
+  assert.notEqual(run(args).status, 0, "a pre-auth manifest cannot prove configuration");
+  for (const manifest of [{ auth_configured: false }, { auth_configured: true, coworker_enabled: false }]) {
+    assert.notEqual(run(args, { MOCK_EDITOR_MANIFEST: JSON.stringify(manifest) }).status, 0);
+  }
+  for (const status of ["200", "302", "403", "404", "503"]) {
+    const p = run([...args, "--allow-synthetic-analysis"], { ...env, MOCK_ME_STATUS: status });
+    assert.notEqual(p.status, 0);
+    assert.equal(p.records.filter(x => x.method === "POST").length, 0);
+  }
+  assert.notEqual(run(args, { ...env, MOCK_ME_CODE: "deployment_protected" }).status, 0);
 });
