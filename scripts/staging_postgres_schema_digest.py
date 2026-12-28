@@ -13,6 +13,8 @@ The private Supabase API-role grant boundary is audited separately.
 from __future__ import annotations
 
 from hashlib import sha256
+import json
+import re
 
 
 class SchemaCatalogError(RuntimeError):
@@ -182,6 +184,29 @@ CATALOG_QUERIES: tuple[tuple[str, str], ...] = (
 )
 
 
+_VARCHAR_LITERAL = r"'[a-z0-9_]+'::character varying"
+_VARCHAR_MEMBERSHIP = re.compile(
+    r"CHECK \(\(\(([a-z_][a-z0-9_]*)\)::text = ANY \(\(ARRAY\["
+    rf"({_VARCHAR_LITERAL}(?:, {_VARCHAR_LITERAL})*)"
+    r"\]\)::text\[\]\)\)\)"
+)
+
+
+def _canonical_check(definition: str) -> str:
+    """Match pg_restore's spelling of a text cast on a literal varchar array.
+
+    PostgreSQL can move the cast from the array to its elements on replay.
+    Only translate this entire simple CHECK shape. Preserve lengths, custom
+    types, expressions, quoted identifiers and other predicates verbatim.
+    """
+    match = _VARCHAR_MEMBERSHIP.fullmatch(definition)
+    if not match:
+        return definition
+    column, values = match.groups()
+    elements = ", ".join(f"({value})::text" for value in values.split(", "))
+    return f"CHECK ((({column})::text = ANY (ARRAY[{elements}])))"
+
+
 def catalog_schema_sha256(connection, schema: str) -> str:
     """Hash schema metadata without copying source rows or returning PII.
 
@@ -191,6 +216,14 @@ def catalog_schema_sha256(connection, schema: str) -> str:
     """
     if not isinstance(schema, str) or not schema or len(schema) > 128:
         raise SchemaCatalogError("A private schema name is required.")
+    # pg_get_*def qualifies references according to the caller's search_path.
+    # A savepoint keeps the original snapshot and restores the caller's path.
+    with connection.transaction(force_rollback=True):
+        connection.execute("SET LOCAL search_path TO pg_catalog")
+        return _catalog_digest(connection, schema)
+
+
+def _catalog_digest(connection, schema: str) -> str:
     digest = sha256()
     for category, query in CATALOG_QUERIES:
         try:
@@ -201,7 +234,13 @@ def catalog_schema_sha256(connection, schema: str) -> str:
             for row in rows:
                 if len(row) != 1 or not isinstance(row[0], str):
                     raise SchemaCatalogError("Private schema catalog returned a malformed record.")
-                descriptions.append(row[0])
+                description = row[0]
+                if category == "constraints":
+                    record = json.loads(description)
+                    if record["kind"] == "c":
+                        record["definition"] = _canonical_check(record["definition"])
+                        description = json.dumps(record, ensure_ascii=False)
+                descriptions.append(description)
         except SchemaCatalogError:
             raise
         except Exception:
