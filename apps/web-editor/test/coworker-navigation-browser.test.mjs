@@ -77,3 +77,33 @@ test("desktop navigation selects visible workspace directly after hydration", as
     await browser.close();
   }
 });
+
+test("legacy Coworker navigation waits for the access projection after account switch", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1365, height: 960 } });
+    await mountNavigation(page, 0);
+    await page.locator("#rukh-conversation-list").waitFor({ state: "visible" });
+    await page.evaluate(() => {
+      const nav = document.createElement("nav");
+      nav.setAttribute("aria-label", "Primary workspace navigation");
+      const link = document.createElement("a");
+      link.href = "/coworker";
+      link.textContent = "Chat";
+      link.addEventListener("click", event => {
+        event.preventDefault();
+        document.getElementById("visited").textContent = "conversations";
+      });
+      nav.append(link);
+      document.getElementById("rukh-conversation-list").prepend(nav);
+      // The workspace mounts before the legacy (flag-off) /me response arrives.
+      setTimeout(() => { link.textContent = "Coworker"; }, 1500);
+    });
+    await navigateWorkspace(page, "Coworker");
+    assert.equal(await page.locator("#visited").textContent(), "conversations");
+    assert.equal(await page.locator("details.rukh-design-more-tools").evaluate(element => element.open), false);
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+});
