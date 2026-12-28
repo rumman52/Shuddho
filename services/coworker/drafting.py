@@ -117,6 +117,14 @@ class DeepSeekDraftModel:
             raise DraftFailure("model_connection", "The AI service could not be reached. Please try again.", retryable=True) from None
         except ResponseTooLarge:
             raise DraftFailure("model_output_limit", "The AI response exceeded the allowed size. Try a shorter document.") from None
+        if response.status_code == 401:
+            # A definitive authentication rejection has no generated tokens.
+            # Unknown network outcomes still retain the full reservation.
+            raise DraftFailure(
+                "model_authentication_failed",
+                "The AI provider rejected the server credential. Contact the workspace administrator.",
+                total_tokens=0,
+            )
         if response.status_code != 200:
             retryable = response.status_code in {408, 429, 500, 502, 503, 504}
             code = "model_busy" if response.status_code == 429 else "model_unavailable"

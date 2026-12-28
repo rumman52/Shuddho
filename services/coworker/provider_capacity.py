@@ -137,7 +137,8 @@ def settle_provider_lease(
     resource_id: str,
     sequence: int,
     actual_tokens: int | None,
-) -> None:
+) -> int | None:
+    """Return the shared ledger adjustment only for a settled paid lease."""
     key = lease_key(kind, resource_id, sequence)
     _serialize(db)
     lease = db.scalar(
@@ -169,8 +170,10 @@ def settle_provider_lease(
         daily = ProviderDailyUsage(day=day, allocated_tokens=lease.reserved_tokens)
         db.add(daily)
         db.flush()
-    daily.allocated_tokens += charged - lease.reserved_tokens
+    adjustment = charged - lease.reserved_tokens
+    daily.allocated_tokens += adjustment
     db.delete(lease)
+    return adjustment
 
 
 def release_provider_lease(db, *, kind: str, resource_id: str, sequence: int) -> None:

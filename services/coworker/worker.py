@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
 from datetime import datetime, timedelta
 
@@ -525,6 +526,30 @@ async def _worker_registry_heartbeat(container, worker_id: str, stop: asyncio.Ev
         stop.set()
 
 
+async def _check_staging_deepseek(settings: Settings, transport=None) -> None:
+    """One opt-in, non-generating auth check per staging boot, outside HTTP routes."""
+    if (settings.environment != "staging" or settings.chat_provider != "deepseek"
+            or os.getenv("RENDER_SERVICE_NAME") != "shuddho-api-staging"
+            or os.getenv("SHUDDHO_COMPETITION_COLOCATED_WORKER") != "true"
+            or os.getenv("SHUDDHO_STAGING_DEEPSEEK_CHECK") != "true"):
+        return
+    if not settings.deepseek_api_key:
+        logger.warning("DeepSeek catalog check skipped, credential unavailable.")
+        return
+    import httpx
+
+    try:
+        async with asyncio.timeout(4), httpx.AsyncClient(
+            transport=transport, timeout=3, follow_redirects=False,
+        ) as client:
+            async with client.stream("GET", "https://api.deepseek.com/models", headers={
+                "Authorization": f"Bearer {settings.deepseek_api_key}",
+            }) as response:
+                logger.info("DeepSeek catalog HTTP status=%d", response.status_code)
+    except (TimeoutError, httpx.HTTPError):
+        logger.warning("DeepSeek catalog check inconclusive.")
+
+
 async def main():
     from dotenv import load_dotenv
     load_dotenv()
@@ -541,6 +566,7 @@ async def main():
         raise DatabaseReadinessError(
             f"Coworker database readiness failed ({type(error).__name__})."
         ) from None
+    await _check_staging_deepseek(settings)
     container = Container.create(settings)
     try:
         client = await Client.connect(settings.temporal_address, namespace=settings.temporal_namespace,

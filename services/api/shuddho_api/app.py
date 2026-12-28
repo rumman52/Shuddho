@@ -72,12 +72,16 @@ logger = logging.getLogger(__name__)
 _writing_access_context: ContextVar[tuple | None] = ContextVar("writing_access", default=None)
 
 
+def _colocated_worker() -> bool:
+    return os.getenv("SHUDDHO_COMPETITION_COLOCATED_WORKER") == "true"
+
+
 async def writing_access_context(request: Request):
     container = getattr(request.app.state, "coworker", None)
     enabled = bool(container and container.settings.access_policy_enabled) or os.getenv("SHUDDHO_ACCESS_POLICY_ENABLED", "false").lower() == "true"
     principal = None
     auth_error = None
-    if enabled and request.headers.get("authorization"):
+    if (enabled or _colocated_worker()) and request.headers.get("authorization"):
         from services.coworker.auth import require_principal
         from services.coworker.errors import CoworkerError
         try:
@@ -94,17 +98,24 @@ async def writing_access_context(request: Request):
 def _require_writing_paid_access() -> str | None:
     context = _writing_access_context.get()
     enabled = bool(context and context[0]) or os.getenv("SHUDDHO_ACCESS_POLICY_ENABLED", "false").lower() == "true"
-    if not enabled:
+    colocated = _colocated_worker()
+    if not enabled and not colocated:
         return None
     if context is None or context[1] is None:
         raise HTTPException(503, detail={"code": "entitlement_unavailable", "message": "Writing AI access is temporarily unavailable."})
     _, container, principal, auth_error = context
+    if colocated and (container.settings.environment != "staging" or not container.settings.cohort_enforced):
+        raise HTTPException(503, detail={"code": "writing_cohort_unavailable", "message": "Writing AI is unavailable."})
     if auth_error:
         raise HTTPException(auth_error[0], detail={"code": auth_error[1], "message": "Sign-in verification is unavailable."})
     if principal is None or principal.expires_at <= int(time.time()):
         raise HTTPException(401, detail={"code": "sign_in_required", "message": "Sign in to use Writing AI review."})
     if container.settings.cohort_enforced and principal.account_id not in container.settings.cohort_account_ids:
         raise HTTPException(403, detail={"code": "cohort_not_enabled", "message": "Writing AI is not enabled for this account yet."})
+    # Staging's synthetic cohort is an additional limit. A configured
+    # entitlement policy must always be checked, including by queued jobs.
+    if not enabled and not container.settings.access_policy_enabled:
+        return principal.account_id
     from services.coworker.access_policy import require_chat_access, resolve_entitlement
     from services.coworker.errors import CoworkerError
     try:
@@ -470,6 +481,22 @@ class ApiPreferences(BaseModel):
 @app.get("/health", response_model=HealthResponse)
 def health() -> HealthResponse:
     return _build_health_response()
+
+
+@app.get("/health/worker", include_in_schema=False)
+def worker_health(request: Request) -> JSONResponse:
+    """Report only queue liveness. Never trigger inference, scheduling or a task."""
+    if not _colocated_worker():
+        raise HTTPException(404)
+    container = getattr(request.app.state, "coworker", None)
+    ready = False
+    if container is not None and container.settings.environment == "staging":
+        try:
+            ready = container.repository.has_live_worker()
+        except Exception:
+            logger.warning("Worker readiness check unavailable.")
+    return JSONResponse({"ready": ready}, status_code=200 if ready else 503,
+                        headers={"Cache-Control": "no-store"})
 
 
 @app.get("/health/deep", response_model=HealthDeepResponse)
@@ -853,7 +880,9 @@ def get_llm_review(job_id: str, _access=Depends(writing_access_context)) -> dict
         job = llm_jobs.get(job_id)
         if job:
             context = _writing_access_context.get()
-            if context and context[0] and (not _writing_job_owner() or job.get("_access_owner") != _writing_job_owner()):
+            if (_colocated_worker() or (context and context[0]) or job.get("_access_owner")) and (
+                not _writing_job_owner() or job.get("_access_owner") != _writing_job_owner()
+            ):
                 raise HTTPException(404, detail="Review job not found.")
             normalized = {key: value for key, value in job.items() if not key.startswith("_access_")}
             normalized["status"] = _normalize_job_status(str(normalized.get("status") or normalized.get("llm_status") or "running"))

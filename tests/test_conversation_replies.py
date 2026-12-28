@@ -1332,3 +1332,36 @@ def test_cancelled_provider_persists_interrupted_reply_without_readmission(conta
                 assert all(event != "delta" for event, _ in events)
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_deepseek_auth_failure_refunds_only_this_claim_and_replays(container, stream):
+    import httpx
+    from services.coworker.conversation_replies import DeepSeekReplyModel
+    from services.coworker.models import ProviderDailyUsage, utcnow
+
+    data = setup(container)
+    service, _, owner, conversation, message = data
+    calls = []
+
+    def reject(request):
+        calls.append(request.method)
+        return httpx.Response(401, text="sensitive upstream message")
+
+    service.model = DeepSeekReplyModel(service.settings, httpx.MockTransport(reject))
+    with service.sessions.begin() as db:
+        db.add(DailyUsage(owner_id=owner, day=utcnow().date().isoformat(), allocated_tokens=71))
+
+    async def streamed():
+        claim, queue = await service.prepare_stream(owner, conversation["id"], message["id"], 1)
+        events = [event async for event in service.stream_events(claim, queue)]
+        return events[-1][1]
+
+    result = asyncio.run(streamed()) if stream else reply(data)
+    assert result["state"] == "failed" and "administrator" in result["error"]
+    assert "sensitive" not in str(result)
+    assert reply(data) == result and calls == ["POST"]
+    with service.sessions() as db:
+        assert db.scalar(select(ProviderLease)) is None
+        assert db.scalar(select(ProviderDailyUsage)).allocated_tokens == 0
+        assert db.scalar(select(DailyUsage)).allocated_tokens == 71
