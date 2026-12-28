@@ -64,15 +64,16 @@ def test_exact_main_ruleset_with_independent_review_and_two_checks_is_candidate(
     assert audit_governance(protected_branch(), [approved_ruleset()]) == 123
 
 
+def legacy_ruleset():
+    return approved_ruleset()
+
+
 def main_ci_ruleset():
     rule = approved_ruleset()
     rule["rules"][2]["parameters"].update(
         required_approving_review_count=0, dismiss_stale_reviews_on_push=False,
         require_last_push_approval=False,
     )
-    rule["rules"][3]["parameters"]["required_status_checks"] = [
-        {"context": "test-and-build", "integration_id": 15368}
-    ]
     return rule
 
 
@@ -80,8 +81,13 @@ def test_main_ci_accepts_operating_policy_without_granting_release_clearance():
     rule = main_ci_ruleset()
     assert audit_governance(protected_branch(), [rule], main_ci=True) == 123
     assert audit_governance(protected_branch(), [approved_ruleset()], main_ci=True) == 123
-    with pytest.raises(GovernanceAuditError, match="V-01"):
-        audit_governance(protected_branch(), [rule])
+    assert audit_governance(protected_branch(), [rule]) == 123
+    rule["rules"][3]["parameters"]["required_status_checks"] = [
+        {"context": "test-and-build", "integration_id": 15368}
+    ]
+    for main_ci in (True, False):
+        with pytest.raises(GovernanceAuditError, match="restored first-party checks"):
+            audit_governance(protected_branch(), [rule], main_ci=main_ci)
 
 
 @pytest.mark.parametrize("mutate,reason", [

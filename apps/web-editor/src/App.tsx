@@ -33,6 +33,7 @@ import {
 import { createEmptyAnalysis, normalizeAnalyzeResponse } from "./lib/analysis";
 import { getPrimaryReplacement } from "./lib/suggestionAdapter";
 import { applySuggestionTransaction, applySuggestionBatchTransaction } from "./lib/suggestionTransaction";
+import { editorSnapshot, recordEditorEdit, travelEditorHistory, type EditorHistory, type EditorSnapshot } from "./lib/editorHistory";
 import { isAiUnavailableStatus } from "./lib/llmStatus";
 import { analyzeTextLocally } from "./lib/localAnalysis";
 import {
@@ -210,6 +211,11 @@ export default function App({ initialText, onTextChange, documentTitle }: { init
   const queuedAnalysisRef = pendingSnapshotRef;
   const apiCheckReachableRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const editorHistoryRef = useRef<EditorHistory>({ past: [], future: [] });
+  const editorSelectionRef = useRef({ start: 0, end: 0 });
+  const beforeInputRef = useRef<EditorSnapshot | null>(null);
+  const compositionStartRef = useRef<EditorSnapshot | null>(null);
+  const [isComposing, setIsComposing] = useState(false);
   const reviewToggleRef = useRef<HTMLButtonElement | null>(null);
   const reviewCloseRef = useRef<HTMLButtonElement | null>(null);
   const reviewPanelRef = useRef<HTMLElement | null>(null);
@@ -383,6 +389,12 @@ export default function App({ initialText, onTextChange, documentTitle }: { init
 
   useEffect(() => {
     if (initialText !== undefined && initialText !== text) {
+      editorHistoryRef.current = { past: [], future: [] };
+      beforeInputRef.current = null;
+      compositionStartRef.current = null;
+      setIsComposing(false);
+      editorSelectionRef.current = { start: 0, end: 0 };
+      setSelection(editorSelectionRef.current);
       latestTextRef.current = initialText;
       setText(initialText);
     }
@@ -395,6 +407,24 @@ export default function App({ initialText, onTextChange, documentTitle }: { init
   useEffect(() => {
     latestTextRef.current = text;
   }, [text]);
+
+  useEffect(() => {
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    // React 18's synthetic beforeinput omits native history events.
+    const beforeInput = (event: Event) => {
+      const input = event as InputEvent;
+      if ((input.inputType === "historyUndo" || input.inputType === "historyRedo") &&
+        input.cancelable && !input.isComposing && !compositionStartRef.current) {
+        input.preventDefault();
+        restoreEditorHistory(input.inputType === "historyUndo" ? "undo" : "redo");
+      } else {
+        beforeInputRef.current = currentEditorSnapshot();
+      }
+    };
+    textarea.addEventListener("beforeinput", beforeInput);
+    return () => textarea.removeEventListener("beforeinput", beforeInput);
+  }, [mode]);
 
   useEffect(() => {
     if (competitionDemoActive) {
@@ -721,25 +751,8 @@ export default function App({ initialText, onTextChange, documentTitle }: { init
         backendHealth,
       );
       setBackendMode(nextBackendMode);
-      const responseWarnings = Array.isArray(
-        normalizedResponse.runtime_warnings,
-      )
-        ? normalizedResponse.runtime_warnings.filter(Boolean)
-        : [];
-      const llmStatusMessage = friendlyLlmWarning(normalizedResponse as never);
-      const llmAccessSkipped = ["sign_in_required", "paid_access_required", "entitlement_unavailable", "auth_unavailable"]
-        .includes(String((normalizedResponse.llm as Record<string, unknown> | undefined)?.skip_reason ?? ""));
-      setStatus(
-        llmAccessSkipped && llmStatusMessage ? llmStatusMessage : responseSuggestions.length === 0
-          ? "Analysis complete — no issues found by the available checks."
-          : includeLLM
-            ? (llmStatusMessage ?? "AI review complete.")
-            : `${responseSuggestions.length} local suggestions ready`,
-      );
+      setStatus(describeAnalysisCompletion(normalizedResponse, includeLLM));
       setAnalysisState(responseSuggestions.length ? "success" : "empty");
-      if (!responseSuggestions.length && responseWarnings.length && !llmAccessSkipped) {
-        setStatus(`Analysis complete — no issues found. Backend warnings: ${responseWarnings.join(", ")}`);
-      }
       setTone(null);
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
@@ -813,6 +826,60 @@ export default function App({ initialText, onTextChange, documentTitle }: { init
   }
 
 
+  function currentEditorSnapshot() {
+    const textarea = textareaRef.current;
+    return editorSnapshot(latestTextRef.current, textarea?.selectionStart ?? editorSelectionRef.current.start, textarea?.selectionEnd ?? editorSelectionRef.current.end);
+  }
+
+  function commitEditorText(nextText: string, nextSelection?: { start: number; end: number }, before = currentEditorSnapshot()) {
+    const after = editorSnapshot(nextText, nextSelection?.start ?? before.start, nextSelection?.end ?? before.end);
+    editorHistoryRef.current = recordEditorEdit(editorHistoryRef.current, before, after);
+    latestTextRef.current = nextText;
+    setText(nextText);
+    editorSelectionRef.current = { start: after.start, end: after.end };
+    setSelection(editorSelectionRef.current);
+  }
+
+  function restoreEditorHistory(direction: "undo" | "redo") {
+    if (compositionStartRef.current) return;
+    const result = travelEditorHistory(editorHistoryRef.current, direction, currentEditorSnapshot());
+    if (!result) return;
+    editorHistoryRef.current = result.history;
+    beforeInputRef.current = null;
+    const snapshot = result.snapshot;
+    // A response for an earlier occurrence of this same text must not revive
+    // stale suggestions after undo. Text equality alone is insufficient.
+    latestRequestIdRef.current += 1;
+    latestSnapshotRef.current = null;
+    queuedAnalysisRef.current = null;
+    analysisAbortRef.current?.abort();
+    activeControllerRef.current?.abort();
+    if (analysisTimerRef.current) {
+      window.clearTimeout(analysisTimerRef.current);
+      analysisTimerRef.current = null;
+    }
+    manualAnalysisInFlightRef.current = false;
+    aiReviewInFlightRef.current = false;
+    latestTextRef.current = snapshot.text;
+    setText(snapshot.text);
+    editorSelectionRef.current = { start: snapshot.start, end: snapshot.end };
+    setSelection(editorSelectionRef.current);
+    setAnalysis(createEmptyAnalysis(snapshot.text, mode));
+    setRewriteResult(null);
+    setTone(null);
+    setSelectedSuggestionId(null);
+    setActiveInlineSuggestionId(null);
+    setBulkApplyResult(null);
+    setIsChecking(false);
+    setAnalysisState("idle");
+    setStatus(direction === "undo" ? "Edit undone" : "Edit redone");
+    requestAnimationFrame(() => {
+      if (latestTextRef.current !== snapshot.text) return;
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(snapshot.start, snapshot.end);
+    });
+  }
+
   function handleSelectionChange() {
     const textarea = textareaRef.current;
     if (!textarea) {
@@ -822,6 +889,7 @@ export default function App({ initialText, onTextChange, documentTitle }: { init
       start: textarea.selectionStart ?? 0,
       end: textarea.selectionEnd ?? 0,
     };
+    editorSelectionRef.current = nextSelection;
     setSelection(nextSelection);
     const focusedSuggestion = suggestions.find(
       (suggestion) =>
@@ -860,8 +928,7 @@ export default function App({ initialText, onTextChange, documentTitle }: { init
       setActiveInlineSuggestionId(null);
       return;
     }
-    setText(transaction.text);
-    latestTextRef.current = transaction.text;
+    commitEditorText(transaction.text, { start: transaction.caret, end: transaction.caret });
     setAnalysis((current) => ({ ...current, suggestions: transaction.suggestions }));
     setSelectedSuggestionId(null);
     setActiveInlineSuggestionId(null);
@@ -1022,7 +1089,7 @@ export default function App({ initialText, onTextChange, documentTitle }: { init
             optionText,
           )
         : optionText;
-    setText(nextText);
+    commitEditorText(nextText);
     setRewriteResult(null);
     setStatus("Rewrite applied");
     void sendFeedbackIfOnline({
@@ -1110,6 +1177,7 @@ export default function App({ initialText, onTextChange, documentTitle }: { init
     const fixtureText = fixture.incorrectText;
     setSelectedCompetitionFixtureId(fixture.id);
     setLoadedCompetitionFixtureId(fixture.id);
+    editorHistoryRef.current = { past: [], future: [] };
     setText(fixtureText);
     latestTextRef.current = fixtureText;
     const startedAt = performance.now();
@@ -1181,8 +1249,7 @@ export default function App({ initialText, onTextChange, documentTitle }: { init
       setBulkApplyResult("No safe suggestions available.");
       return;
     }
-    setText(result.text);
-    latestTextRef.current = result.text;
+    commitEditorText(result.text);
     setAnalysis((current) => ({ ...current, suggestions: result.suggestions }));
     setSelectedSuggestionId(null);
     setActiveInlineSuggestionId(null);
@@ -1252,6 +1319,10 @@ export default function App({ initialText, onTextChange, documentTitle }: { init
           <span className="header-wordcount" aria-label="Word count">
             {wordCount} words
           </span>
+          <button type="button" className="ghost-button" onClick={() => restoreEditorHistory("undo")}
+            disabled={isComposing || editorHistoryRef.current.past.length === 0} aria-keyshortcuts="Control+Z Meta+Z">Undo</button>
+          <button type="button" className="ghost-button" onClick={() => restoreEditorHistory("redo")}
+            disabled={isComposing || editorHistoryRef.current.future.length === 0} aria-keyshortcuts="Control+Y Control+Shift+Z Meta+Shift+Z">Redo</button>
           <button
             type="button"
             className="ghost-button"
@@ -1479,13 +1550,53 @@ export default function App({ initialText, onTextChange, documentTitle }: { init
                 aria-label="Bangla editor"
                 placeholder="এখানে বাংলা লেখা শুরু করুন। Rukh Writing Assistant বানান, ব্যাকরণ, স্পষ্টতা ও প্রবাহ নিয়ে পরামর্শ দেবে।"
                 value={text}
-                onChange={(event) => setText(event.target.value)}
+                onChange={(event) => {
+                  const next = { start: event.target.selectionStart, end: event.target.selectionEnd };
+                  if (compositionStartRef.current) {
+                    latestTextRef.current = event.target.value;
+                    setText(event.target.value);
+                    editorSelectionRef.current = next;
+                    setSelection(next);
+                  } else {
+                    // Some browser edits do not deliver beforeinput. The DOM
+                    // caret is already changed here, so retain its prior range.
+                    const before = beforeInputRef.current ?? editorSnapshot(latestTextRef.current,
+                      editorSelectionRef.current.start, editorSelectionRef.current.end);
+                    commitEditorText(event.target.value, next, before);
+                  }
+                  beforeInputRef.current = null;
+                }}
+                onPaste={() => { beforeInputRef.current = currentEditorSnapshot(); }}
+                onCut={() => { beforeInputRef.current = currentEditorSnapshot(); }}
+                onCompositionStart={() => {
+                  compositionStartRef.current = currentEditorSnapshot();
+                  beforeInputRef.current = null;
+                  setIsComposing(true);
+                }}
+                onCompositionEnd={(event) => {
+                  const before = compositionStartRef.current;
+                  compositionStartRef.current = null;
+                  beforeInputRef.current = null;
+                  setIsComposing(false);
+                  if (before) commitEditorText(event.currentTarget.value,
+                    { start: event.currentTarget.selectionStart, end: event.currentTarget.selectionEnd }, before);
+                }}
                 onSelect={handleSelectionChange}
                 onKeyUp={handleSelectionChange}
                 onClick={handleSelectionChange}
                 onScroll={handleEditorScroll}
                 onKeyDown={(event) => {
                   if (event.key === "Escape") setActiveInlineSuggestionId(null);
+                  const key = event.key.toLowerCase();
+                  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.nativeEvent?.isComposing && event.keyCode !== 229 &&
+                    !compositionStartRef.current && (key === "z" || key === "y")) {
+                    event.preventDefault();
+                    restoreEditorHistory(key === "z" && !event.shiftKey ? "undo" : "redo");
+                    return;
+                  }
+                  if (!event.ctrlKey && !event.metaKey && (event.key.length === 1 || ["Backspace", "Delete", "Enter"].includes(event.key))) {
+                    beforeInputRef.current = currentEditorSnapshot();
+                  }
                 }}
               />
             </div>
@@ -2238,6 +2349,29 @@ export function deriveBackendModeAfterSuccessfulCheck(
     normalizeShallowHealthAfterSuccessfulCheck(health),
     deepHealth,
   );
+}
+
+export function describeAnalysisCompletion(
+  response: Partial<AnalyzeResponse>,
+  includeLLM: boolean,
+): string {
+  const suggestionCount = Array.isArray(response.suggestions)
+    ? response.suggestions.length
+    : 0;
+  const llmStatusMessage = friendlyLlmWarning(response as never);
+  const llmAccessSkipped = ["sign_in_required", "paid_access_required", "entitlement_unavailable", "auth_unavailable"]
+    .includes(String((response.llm as Record<string, unknown> | undefined)?.skip_reason ?? ""));
+  if (llmStatusMessage && (includeLLM || llmAccessSkipped)) {
+    return llmStatusMessage;
+  }
+  if (suggestionCount === 0) {
+    return includeLLM
+      ? "Analysis complete — no issues found by the available checks."
+      : "Local checks complete — no issues found by the available checks.";
+  }
+  return includeLLM
+    ? "AI review complete."
+    : `${suggestionCount} local suggestions ready`;
 }
 
 export function describeAnalyzeTextError(

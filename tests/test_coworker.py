@@ -9,6 +9,7 @@ import time
 import zipfile
 from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -17,7 +18,7 @@ pytest.importorskip("sqlalchemy", reason="Install the coworker extra for Part 2 
 pytest.importorskip("temporalio", reason="Install the coworker extra for Part 2 tests")
 
 import jwt
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from docx import Document as WordDocument
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -245,7 +246,7 @@ def test_auth_validation_and_private_errors(signed_client):
     assert invalid.status_code == 422
     assert secret_notes not in invalid.text
     assert client.post("/api/v1/tasks", headers=headers(), content=b" " * 262145).status_code == 413
-    assert client.post("/api/check", headers=headers(), json={}).status_code == 400
+    assert client.post("/api/preferences", headers=headers(), json={}).status_code == 400
 
 
 
@@ -317,6 +318,251 @@ def test_malformed_jwks_is_a_safe_unavailable_error():
     with pytest.raises(CoworkerError, match="temporarily unavailable") as error:
         asyncio.run(verifier._refresh())
     assert error.value.status_code == 503
+
+
+@pytest.fixture(scope="module")
+def managed_jwt_keys():
+    rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ec_key = ec.generate_private_key(ec.SECP256R1())
+    return {
+        "RS256": (rsa_key, jwt.algorithms.RSAAlgorithm.to_jwk(rsa_key.public_key(), as_dict=True)
+                  | {"kid": "rsa-test", "alg": "RS256", "use": "sig"}),
+        "ES256": (ec_key, jwt.algorithms.ECAlgorithm.to_jwk(ec_key.public_key(), as_dict=True)
+                  | {"kid": "ec-test", "alg": "ES256", "use": "sig"}),
+    }
+
+
+@pytest.mark.parametrize("algorithm", ["RS256", "ES256"])
+def test_managed_jwt_verification_requires_identity_claims(managed_jwt_keys, algorithm):
+    private, public = managed_jwt_keys[algorithm]
+    verifier = JwtVerifier(ISSUER, "authenticated", httpx.MockTransport(
+        lambda _: httpx.Response(200, json={"keys": [public]})))
+    now = int(time.time())
+    claims = {"iss": ISSUER, "sub": "alice", "aud": "authenticated", "role": "authenticated",
+              "iat": now - 1, "exp": now + 3600}
+
+    def token(value):
+        return jwt.encode(value, private, algorithm=algorithm, headers={"kid": public["kid"]})
+
+    verified = asyncio.run(verifier.verify(token(claims)))
+    assert verified == Principal(ISSUER, "alice", claims["exp"])
+    assert verified.account_id != Principal("https://other.example/auth/v1", "alice", claims["exp"]).account_id
+    invalid = [claims | change for change in (
+        {"iss": "https://other.example/auth/v1"}, {"aud": "other-app"}, {"exp": 1},
+        {"iat": now + 60}, {"nbf": now + 60}, {"role": "service_role"}, {"is_anonymous": True},
+        {"sub": ""}, {"sub": "a" * 129}, {"sub": 123},
+    )]
+    invalid.extend({name: value for name, value in claims.items() if name != required}
+                   for required in ("iss", "sub", "aud", "iat", "exp"))
+    for value in invalid:
+        with pytest.raises(CoworkerError) as error:
+            asyncio.run(verifier.verify(token(value)))
+        assert error.value.status_code == 401
+        assert error.value.code == "sign_in_required"
+
+
+def test_jwks_rotation_uses_the_pinned_issuer_and_bounded_cache(managed_jwt_keys, monkeypatch):
+    from services.coworker import auth
+
+    clock = [1000.0]
+    monkeypatch.setattr(auth, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    old_private, old_public = managed_jwt_keys["RS256"]
+    new_private, new_public = managed_jwt_keys["ES256"]
+    published = {"keys": [old_public]}
+    requests = []
+
+    def fetch(request):
+        requests.append(str(request.url))
+        return httpx.Response(200, json=published)
+
+    verifier = JwtVerifier(ISSUER, "authenticated", httpx.MockTransport(fetch))
+    now = int(time.time())
+    claims = {"iss": ISSUER, "sub": "alice", "aud": "authenticated", "role": "authenticated",
+              "iat": now - 1, "exp": now + 3600}
+    old_token = jwt.encode(claims, old_private, algorithm="RS256", headers={"kid": old_public["kid"]})
+    new_token = jwt.encode(claims, new_private, algorithm="ES256", headers={
+        "kid": new_public["kid"], "jku": "https://untrusted.example/jwks.json",
+    })
+    assert asyncio.run(verifier.verify(old_token)).subject == "alice"
+    assert asyncio.run(verifier.verify(old_token)).subject == "alice"
+    assert len(requests) == 1
+    with pytest.raises(CoworkerError) as missing_key:
+        asyncio.run(verifier.verify(new_token))
+    assert missing_key.value.status_code == 401 and len(requests) == 1
+    published["keys"] = [old_public, new_public]
+    clock[0] += 31
+    assert asyncio.run(verifier.verify(new_token)).subject == "alice"
+    assert asyncio.run(verifier.verify(old_token)).subject == "alice"
+    assert len(requests) == 2
+    published["keys"] = [new_public]
+    clock[0] += 301
+    with pytest.raises(CoworkerError) as retired_key:
+        asyncio.run(verifier.verify(old_token))
+    assert retired_key.value.status_code == 401
+    assert asyncio.run(verifier.verify(new_token)).subject == "alice"
+    assert requests == [ISSUER + "/.well-known/jwks.json"] * 3
+
+
+@pytest.mark.parametrize("response", [
+    httpx.Response(503, text="PRIVATE-PROVIDER-DIAGNOSTIC"),
+    httpx.Response(302, headers={"Location": "https://untrusted.example/jwks.json"}),
+    httpx.Response(200, content=b"x" * 65537),
+])
+def test_jwks_failures_are_private_and_never_follow_redirects(response):
+    requests = []
+
+    def fetch(request):
+        requests.append(str(request.url))
+        return response
+
+    verifier = JwtVerifier(ISSUER, "authenticated", httpx.MockTransport(fetch))
+    with pytest.raises(CoworkerError) as error:
+        asyncio.run(verifier._refresh())
+    assert error.value.status_code == 503 and error.value.code == "auth_unavailable"
+    assert "PRIVATE-PROVIDER-DIAGNOSTIC" not in str(error.value)
+    assert requests == [ISSUER + "/.well-known/jwks.json"]
+
+
+@pytest.fixture
+def writing_http_client(container, signed_client, monkeypatch, tmp_path):
+    from services.api.shuddho_api import app as writing
+    from services.feedback.shuddho_feedback.store import FeedbackStore
+
+    settings = replace(container.settings, access_policy_enabled=True,
+                       entitlement_source="fixture-authority", entitlement_source_version="v1")
+    container.settings = container.repository.settings = settings
+    monkeypatch.setenv("SHUDDHO_ACCESS_POLICY_ENABLED", "false")
+    monkeypatch.setenv("SHUDDHO_LLM_PROVIDER", "disabled")
+    monkeypatch.setenv("SHUDDHO_ENABLE_LLM", "false")
+    monkeypatch.setenv("SHUDDHO_LLM_ON_CHECK", "never")
+    monkeypatch.setattr(writing, "feedback_store", FeedbackStore(tmp_path / "writing-feedback.sqlite3"))
+    monkeypatch.setattr(writing, "llm_jobs", {})
+    monkeypatch.setattr(writing, "llm_active_job_keys", {})
+    monkeypatch.setattr(writing, "run_configured_provider", lambda *_args, **_kwargs: pytest.fail("Disabled Writing called a provider"))
+    client, headers = signed_client
+    routes = {"/api/check", "/api/ai/check", "/api/llm/review", "/api/llm/review/{job_id}"}
+    client.app.router.routes.extend(route for route in writing.app.routes if getattr(route, "path", None) in routes)
+    return client, headers, writing
+
+
+def test_authenticated_local_writing_works_through_the_combined_api(writing_http_client):
+    client, headers, _writing = writing_http_client
+    for request_headers in (headers(), {}, headers(exp=1), {"Authorization": "Bearer invalid-token"}):
+        response = client.post("/api/check", headers=request_headers, json={
+            "text": "আমি  বাংলা লিখি ।", "options": {"includeLLM": False},
+        })
+        assert response.status_code == 200, response.text
+        assert response.json()["suggestions"]
+        assert response.json()["llm_attempted"] is False
+
+
+@pytest.mark.parametrize("path", ["/api/ai/check", "/api/llm/review"])
+def test_combined_writing_routes_keep_token_and_plan_errors(container, writing_http_client, path):
+    from services.coworker.access_policy import publish_entitlement
+
+    client, headers, _writing = writing_http_client
+    now = utcnow()
+    owner = account(container)
+    with container.repository.sessions.begin() as db:
+        publish_entitlement(db, container.settings, owner=owner, tier="FREE",
+                            source="fixture-authority", source_version="v1", revision="free-1", sequence=1,
+                            observed_at=now, expires_at=now + timedelta(seconds=120))
+    cases = [({}, 401, "sign_in_required"), (headers(exp=1), 401, "sign_in_required"),
+             ({"Authorization": "Bearer invalid-token"}, 401, "sign_in_required"),
+             (headers(), 403, "paid_access_required"), (headers("unknown"), 503, "entitlement_unavailable")]
+    for request_headers, status, code in cases:
+        response = client.post(path, headers=request_headers, json={"text": "বাংলা লেখা।"})
+        assert response.status_code == status, response.text
+        assert response.json()["detail"]["code"] == code
+
+
+def test_combined_writing_paid_access_keeps_disabled_ai_off(container, writing_http_client):
+    from services.coworker.access_policy import publish_entitlement
+
+    client, headers, _writing = writing_http_client
+    now = utcnow()
+    owner = account(container)
+    with container.repository.sessions.begin() as db:
+        publish_entitlement(db, container.settings, owner=owner, tier="PAID",
+                            source="fixture-authority", source_version="v1", revision="paid-1", sequence=1,
+                            observed_at=now, expires_at=now + timedelta(seconds=120))
+    response = client.post("/api/ai/check", headers=headers(), json={"text": "বাংলা লেখা।"})
+    assert response.status_code == 200, response.text
+    assert response.json()["llm_enabled"] is False and response.json()["called"] is False
+    assert response.headers.get("Cache-Control") == "no-store"
+    with container.repository.sessions.begin() as db:
+        publish_entitlement(db, container.settings, owner=owner, tier="FREE",
+                            source="fixture-authority", source_version="v1", revision="free-2", sequence=2,
+                            observed_at=now, expires_at=now + timedelta(seconds=120))
+    denied = client.post("/api/ai/check", headers=headers(), json={"text": "বাংলা লেখা।"})
+    assert denied.status_code == 403 and denied.json()["detail"]["code"] == "paid_access_required"
+
+
+def test_policy_off_writing_keeps_supplied_identity_and_legacy_anonymous_jobs(
+    container, writing_http_client, monkeypatch,
+):
+    from concurrent.futures import Future
+
+    client, headers, writing = writing_http_client
+    container.settings = replace(container.settings, access_policy_enabled=False)
+    monkeypatch.setattr(writing, "llm_executor", SimpleNamespace(submit=lambda *_args, **_kwargs: Future()))
+    payload = {"text": "বাংলা লেখা।"}
+    created = client.post("/api/llm/review", headers=headers(), json=payload)
+    assert created.status_code == 200, created.text
+    job_id = created.json()["job_id"]
+    path = "/api/llm/review/" + job_id
+    assert writing.llm_jobs[job_id]["_access_owner"] == principal().account_id
+    assert client.get(path, headers=headers()).status_code == 200
+    for request_headers in ({}, headers("other"), headers(exp=1)):
+        assert client.get(path, headers=request_headers).status_code == 404
+    repeated = client.post("/api/llm/review", headers=headers(), json=payload)
+    assert repeated.json()["job_id"] == job_id
+    other = client.post("/api/llm/review", headers=headers("other"), json=payload)
+    assert other.status_code == 200 and other.json()["job_id"] != job_id
+    anonymous = client.post("/api/llm/review", json=payload)
+    assert anonymous.status_code == 200 and anonymous.json()["job_id"] not in {job_id, other.json()["job_id"]}
+    assert client.get("/api/llm/review/" + anonymous.json()["job_id"]).status_code == 200
+    job_count = len(writing.llm_jobs)
+    for request_headers in (headers(exp=1), headers(exp=int(time.time()) - 1), {"Authorization": "Bearer invalid-token"}):
+        for route in ("/api/ai/check", "/api/llm/review"):
+            denied = client.post(route, headers=request_headers, json=payload)
+            assert denied.status_code == 401, denied.text
+            assert denied.json()["detail"]["code"] == "sign_in_required"
+    assert len(writing.llm_jobs) == job_count
+
+
+@pytest.mark.parametrize("enforced", [False, True])
+def test_combined_writing_job_reads_preserve_owner_across_policy_changes(container, writing_http_client, enforced):
+    client, headers, writing = writing_http_client
+    owner = account(container)
+    container.settings = replace(container.settings, access_policy_enabled=enforced)
+    writing.llm_jobs["retained-owner-job"] = {
+        "job_id": "retained-owner-job", "status": "completed", "_access_owner": owner,
+        "correctedText": "Private retained Writing result.",
+    }
+    path = "/api/llm/review/retained-owner-job"
+    owner_response = client.get(path, headers=headers())
+    assert owner_response.status_code == 200, owner_response.text
+    assert owner_response.headers.get("Cache-Control") == "no-store"
+    assert owner_response.headers.get("X-Content-Type-Options") == "nosniff"
+    assert owner_response.json()["correctedText"] == "Private retained Writing result."
+    assert "_access_owner" not in owner_response.json()
+    for request_headers in ({}, headers("other"), headers(exp=1), headers(exp=int(time.time()) - 1),
+                            {"Authorization": "Bearer invalid-token"}):
+        response = client.get(path, headers=request_headers)
+        assert response.status_code == 404, response.text
+        assert response.headers.get("Cache-Control") == "no-store"
+        assert "Private retained" not in response.text
+
+
+def test_combined_writing_exemption_does_not_open_unrelated_bearer_routes(writing_http_client):
+    client, headers, _writing = writing_http_client
+    for method, path in (("GET", "/api/check"), ("POST", "/api/check/extra"),
+                         ("GET", "/api/llm/review/job/extra"), ("GET", "/api/llm/debug"),
+                         ("PUT", "/api/preferences")):
+        response = client.request(method, path, headers=headers())
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "account_route_required"
 
 
 def test_owned_documents_tasks_events_and_preferences(signed_client, container):
@@ -4109,3 +4355,75 @@ def test_completion_revalidates_pinned_source_after_worker_snapshot(
     with container.repository.sessions() as db:
         assert db.get(Task, task["id"]).state == "running"
         assert db.scalars(select(Artifact).where(Artifact.task_id == task["id"])).all() == []
+
+
+@pytest.fixture
+def retained_artifact(container):
+    from uuid import uuid4
+
+    owner = account(container)
+    task = new_task(container, owner)
+    artifact_id = str(uuid4())
+    body = "Private synthetic report. বাংলা লেখা।".encode("utf-8")
+    key = f"{owner}/artifacts/{artifact_id}/report.txt"
+    container.storage.put(key, body, "text/plain")
+    with container.repository.sessions.begin() as db:
+        db.get(Task, task["id"]).state = "completed"
+        db.add(Artifact(
+            id=artifact_id, owner_id=owner, task_id=task["id"],
+            artifact_class="task_output", filename="report.txt", content_type="text/plain",
+            object_key=key, sha256=hashlib.sha256(body).hexdigest(), byte_size=len(body),
+            expires_at=utcnow() + timedelta(hours=1),
+        ))
+    return owner, task["id"], artifact_id, body
+
+
+@pytest.mark.parametrize("invalidation", ["erased", "expired"])
+def test_artifact_content_revalidates_authorization_after_storage_read(
+    container, signed_client, retained_artifact, monkeypatch, invalidation,
+):
+    owner, task_id, artifact_id, body = retained_artifact
+    original_get = container.storage.get
+
+    def read_then_invalidate(key, limit):
+        result = original_get(key, limit)
+        if invalidation == "erased":
+            assert container.retention.erase_task(owner, task_id)["database_erased"]
+        else:
+            with container.repository.sessions.begin() as db:
+                db.get(Artifact, artifact_id).expires_at = utcnow() - timedelta(seconds=1)
+        return result
+
+    monkeypatch.setattr(container.storage, "get", read_then_invalidate)
+    client, headers = signed_client
+    response = client.get(f"/api/v1/artifacts/{artifact_id}/content", headers=headers())
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
+    assert body not in response.content
+
+
+def test_retained_artifact_content_keeps_owner_integrity_and_single_audit(
+    container, signed_client, retained_artifact, monkeypatch,
+):
+    from services.coworker.models import AuditEvent
+
+    owner, _task_id, artifact_id, body = retained_artifact
+    client, headers = signed_client
+    path = f"/api/v1/artifacts/{artifact_id}/content"
+    response = client.get(path, headers=headers())
+    assert response.status_code == 200
+    assert response.content == body
+    assert response.headers["cache-control"] == "no-store"
+    assert client.get(path, headers=headers("other")).status_code == 404
+    with container.repository.sessions() as db:
+        audits = db.scalars(select(AuditEvent).where(
+            AuditEvent.owner_id == owner, AuditEvent.resource_id == artifact_id,
+            AuditEvent.action == "artifact_downloaded",
+        )).all()
+        assert len(audits) == 1
+    monkeypatch.setattr(container.storage, "get", lambda *_args: b"Corrupted fixture bytes")
+    response = client.get(path, headers=headers())
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "artifact_invalid"
+    assert body not in response.content

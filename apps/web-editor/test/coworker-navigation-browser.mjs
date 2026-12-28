@@ -29,6 +29,13 @@ export async function navigateWorkspace(page, label) {
   }
 
   let target = await findVisibleTarget();
+  if (!target && (label === "Coworker" || label === "Chat")) {
+    // The sidebar mounts before /me resolves. The primary link's accessible
+    // name reflects that access projection, so wait for the exact requested
+    // label instead of mistaking it for a link in the More tools disclosure.
+    await linkTarget.waitFor({ state: "visible", timeout: 15000 });
+    target = linkTarget;
+  }
   if (!target) {
     // "Files & drafts" and several other workspaces are intentionally inside
     // a native details disclosure. Wait for the responsive drawer to become

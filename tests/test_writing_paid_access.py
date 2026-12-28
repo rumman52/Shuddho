@@ -87,3 +87,42 @@ def test_policy_env_cannot_bypass_unconfigured_container_settings(foundation, mo
         assert err.value.status_code == 403
     finally:
         writing._writing_access_context.reset(token)
+
+
+@pytest.mark.parametrize("enforced", [False, True])
+@pytest.mark.parametrize("reader", [None, "free"])
+def test_retained_writing_job_remains_private_when_access_policy_changes(foundation, monkeypatch, enforced, reader):
+    sessions, settings = foundation
+    container = SimpleNamespace(settings=replace(settings, access_policy_enabled=enforced),
+                                repository=SimpleNamespace(sessions=sessions))
+    principal = SimpleNamespace(account_id=reader, expires_at=9999999999) if reader else None
+    monkeypatch.setattr(writing, "llm_jobs", {"retained-owner-job": {
+        "job_id": "retained-owner-job", "status": "completed", "_access_owner": "paid",
+        "correctedText": "Private retained Writing result.",
+    }})
+    token = writing._writing_access_context.set((enforced, container, principal, None))
+    try:
+        with pytest.raises(HTTPException) as error:
+            writing.get_llm_review("retained-owner-job")
+        assert error.value.status_code == 404
+    finally:
+        writing._writing_access_context.reset(token)
+
+
+@pytest.mark.parametrize("enforced", [False, True])
+def test_retained_writing_job_owner_can_read_after_policy_changes(foundation, monkeypatch, enforced):
+    sessions, settings = foundation
+    container = SimpleNamespace(settings=replace(settings, access_policy_enabled=enforced),
+                                repository=SimpleNamespace(sessions=sessions))
+    monkeypatch.setattr(writing, "llm_jobs", {"retained-owner-job": {
+        "job_id": "retained-owner-job", "status": "completed", "_access_owner": "paid",
+        "correctedText": "Private retained Writing result.",
+    }})
+    principal = SimpleNamespace(account_id="paid", expires_at=9999999999)
+    token = writing._writing_access_context.set((enforced, container, principal, None))
+    try:
+        result = writing.get_llm_review("retained-owner-job")
+        assert result["correctedText"] == "Private retained Writing result."
+        assert "_access_owner" not in result
+    finally:
+        writing._writing_access_context.reset(token)

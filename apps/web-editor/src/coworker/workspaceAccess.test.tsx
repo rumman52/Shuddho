@@ -262,3 +262,57 @@ for (const rollback of [false, true]) {
     } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
   });
 }
+
+test("workspace retry reloads the failed account read and restores Free Chat", async () => {
+  const restore = browser();
+  let tree: ReactTestRenderer | undefined;
+  let attempts = 0;
+  const client = {
+    me: async () => {
+      if (++attempts === 1) throw new Error("Temporarily unavailable");
+      return { account_id: "account-one", workspace_name: "Workspace", access: free, preferences: {}, usage: { tasks_today: 0 }, limits: { daily_tasks: 10, upload_bytes: 1000 } };
+    },
+    conversations: async () => ({ items: [] }),
+    runtimeManifest: async () => ({ capabilities: {} }),
+  } as unknown as CoworkerClient;
+  try {
+    await act(async () => { tree = create(<CoworkerWorkspace client={client} email="free@example.test" signOut={async () => undefined} />); });
+    const retry = tree!.root.findAllByType("button").find(b => b.children.join("") === "Try again");
+    assert.ok(retry);
+    await act(async () => retry.props.onClick());
+    assert.equal(attempts, 2);
+    assert.equal(tree!.root.findByProps({ "aria-label": "Chat reply mode" }).props.value, "free");
+  } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
+});
+
+test("a failed skills catalog keeps retained tasks visible and blocks new drafts until retry", async () => {
+  const restore = browser();
+  let tree: ReactTestRenderer | undefined;
+  let available = false;
+  const started: string[] = [];
+  const task = { id: "retained", instruction: "Saved report", state: "completed", created_at: stamp, output_language: "bn" };
+  const client = {
+    me: async () => ({ account_id: "owner", workspace_name: "Workspace", access: paid, preferences: {}, usage: { tasks_today: 0 }, limits: { daily_tasks: 10, upload_bytes: 1000 } }),
+    conversations: async () => ({ items: [] }),
+    list: async () => ({ tasks: [task] }),
+    documents: async () => ({ documents: [] }),
+    skills: async () => {
+      if (!available) throw new Error("Catalog unavailable");
+      return { skills: [{ id: "report_email", name: "Draft", instruction: "Write a report" }], upload_formats: ["txt"] };
+    },
+    watch: async (id: string) => { started.push(id); },
+  } as unknown as CoworkerClient;
+  try {
+    window.location.search = "?view=drafts";
+    await act(async () => { tree = create(<CoworkerWorkspace client={client} email="paid@example.test" signOut={async () => undefined} />); });
+    assert.deepEqual(started, ["retained"]);
+    const upload = () => tree!.root.findByProps({ type: "file" });
+    assert.equal(upload().props.disabled, true);
+    available = true;
+    const retry = tree!.root.findAllByType("button").find(b => b.children.join("") === "Retry workspace data");
+    assert.ok(retry);
+    await act(async () => retry.props.onClick());
+    assert.equal(upload().props.disabled, false);
+    assert.equal(upload().props.accept, ".txt");
+  } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
+});

@@ -6,6 +6,7 @@ No provider, Temporal server, or browser executor is contacted.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 import shutil
@@ -35,13 +36,13 @@ from services.coworker.migrate import upgrade
 from services.coworker.models import (
     AccountEntitlement, AgentOutbox, AgentRun, Automation, AutomationOccurrence,
     AutomationScheduleOutbox, BrowserCommand, BrowserSession, Document,
-    ModelAttempt, Notification, NotificationOutbox, Outbox, ProviderLease, SandboxExecution,
-    SandboxSession, Task, utcnow,
+    DailyUsage, ModelAttempt, Notification, NotificationOutbox, Outbox, ProviderLease, SandboxExecution,
+    SandboxSession, Step, Task, WorkerClaim, utcnow,
 )
 from services.coworker.project_schemas import ProjectCreate
 from services.coworker.runner import DocumentRunner
 from services.coworker.sandbox_schemas import SandboxExecutionCreate, SandboxSessionCreate
-from services.coworker.schemas import TaskCreate, UploadRequest
+from services.coworker.schemas import ResearchOptions, TaskCreate, UploadRequest
 from services.coworker.transaction_schemas import TransactionCreate
 from services.coworker.worker import _agent_error_is_retryable
 
@@ -146,6 +147,140 @@ def test_denied_work_allocates_no_task_run_document_or_provider_claim(work, tier
     with container.repository.sessions() as db:
         for model in (Task, AgentRun, Document, Outbox, AgentOutbox, ProviderLease):
             assert db.scalar(select(func.count()).select_from(model)) == 0
+
+
+@pytest.mark.parametrize("tier,code", [
+    ("PAID", "task_execution_disabled"),
+    ("FREE", "paid_access_required"),
+    ("UNKNOWN", "entitlement_unavailable"),
+])
+def test_disabled_task_provider_preserves_document_access_policy(work, tier, code):
+    container, owner = work
+    settings = replace(container.settings, chat_provider="disabled", work_services_enabled=False)
+    container.settings = container.repository.settings = settings
+    publish(container, owner, tier)
+    assert_denied(code, lambda: make_task(container, owner))
+    body = b"Private writing without an AI task."
+    request = UploadRequest(filename="notes.txt", byte_size=len(body), sha256=hashlib.sha256(body).hexdigest())
+    if tier == "PAID":
+        item = container.repository.create_upload(owner, request)
+        pending = container.repository.get_upload(owner, item["id"])
+        container.storage.put(pending["object_key"], body, "text/plain")
+        container.repository.finish_upload(owner, item["id"])
+        retained = container.repository.get_upload(owner, item["id"])
+        assert retained["state"] == "uploaded"
+        assert container.storage.get(retained["object_key"], len(body)) == body
+        assert_denied("not_found", lambda: container.repository.get_upload("another-owner", item["id"]))
+    else:
+        assert_denied(code, lambda: container.repository.create_upload(owner, request))
+    with container.repository.sessions() as db:
+        for model in (Task, Outbox, ModelAttempt, ProviderLease, DailyUsage):
+            assert db.scalar(select(func.count()).select_from(model)) == 0
+        assert db.scalar(select(func.count()).select_from(Document)) == int(tier == "PAID")
+
+
+@pytest.mark.parametrize("provider", ["deepseek", "gemma"])
+def test_disabled_task_provider_preserves_replay_history_and_settlement(work, provider):
+    container, owner = work
+    container.settings = container.repository.settings = replace(container.settings, chat_provider=provider)
+    publish(container, owner, "PAID")
+    task = make_task(container, owner)
+    attempt = container.repository.reserve_model(task["id"], 200)
+    container.settings = container.repository.settings = replace(container.settings, chat_provider="disabled")
+    replay, created = container.repository.create_task(owner, task_request(), "task-access")
+    assert not created and replay["id"] == task["id"]
+    assert container.repository.get_task(owner, task["id"])["id"] == task["id"]
+    assert_denied("task_execution_disabled", lambda: make_task(container, owner, "new-task-disabled"))
+    assert_denied("idempotency_conflict", lambda: container.repository.create_task(
+        owner, TaskCreate(instruction="Different task", notes="Changed input."), "task-access",
+    ))
+    container.repository.settle_model(task["id"], attempt, 40, 2, "completed")
+    with container.repository.sessions() as db:
+        settled = db.get(ModelAttempt, (task["id"], attempt))
+        assert settled.state == "completed" and settled.charged_tokens == 40
+        assert db.scalar(select(func.count()).select_from(Task)) == 1
+        assert db.scalar(select(func.count()).select_from(ProviderLease)) == 0
+
+
+@pytest.mark.parametrize("access_enabled", [True, False])
+@pytest.mark.parametrize("boundary", ["claim", "dispatch", "reserve"])
+def test_disabled_task_provider_stops_queued_work_before_capacity(work, access_enabled, boundary):
+    container, owner = work
+    publish(container, owner, "PAID")
+    task = make_task(container, owner)
+    identity = worker(container)
+    container.settings = container.repository.settings = replace(
+        container.settings, chat_provider="disabled", access_policy_enabled=access_enabled,
+    )
+    if boundary == "claim":
+        assert container.repository.claim_outbox(worker_id=identity) == []
+    elif boundary == "dispatch":
+        assert_denied("task_execution_disabled", lambda: container.repository.require_task_dispatch_access(task["id"]))
+    else:
+        assert_denied("task_execution_disabled", lambda: container.repository.reserve_model(task["id"], 200))
+    with container.repository.sessions() as db:
+        row = db.get(Outbox, task["id"])
+        assert not row.delivered and row.lease_until is None and row.attempts == 0
+        for model in (ModelAttempt, ProviderLease, WorkerClaim):
+            assert db.scalar(select(func.count()).select_from(model)) == 0
+
+
+def test_disabled_task_provider_keeps_completed_phase_but_closes_new_execution(work):
+    container, owner = work
+    publish(container, owner, "PAID")
+    task = make_task(container, owner)
+    container.repository.save_step(task["id"], "extract", {"sources": []})
+    container.settings = container.repository.settings = replace(container.settings, chat_provider="disabled")
+    assert container.repository.begin_phase(task["id"], "extract", "Read prior sources") == {"sources": []}
+    assert_denied("task_execution_disabled", lambda: container.repository.begin_phase(task["id"], "draft", "Draft sources"))
+    assert_denied("task_execution_disabled", lambda: container.repository.begin_phase(task["id"], "research", "Research sources"))
+    with container.repository.sessions() as db:
+        for model in (ModelAttempt, ProviderLease):
+            assert db.scalar(select(func.count()).select_from(model)) == 0
+
+
+@pytest.mark.parametrize("boundary", ["reserve", "runner"])
+def test_disabled_task_provider_stops_research_before_credit_or_transport(work, boundary):
+    from services.coworker.research import ResearchResult
+
+    container, owner = work
+    container.settings = container.repository.settings = replace(container.settings, research_services_enabled=True)
+    publish(container, owner, "PAID")
+    task, _ = container.repository.create_task(owner, TaskCreate(
+        skill_id="research", instruction="Research a bounded public topic.",
+        research=ResearchOptions(query="synthetic research fixture"),
+    ), "research-before-disabled")
+    container.settings = container.repository.settings = replace(container.settings, chat_provider="disabled")
+    requests = []
+    class Search:
+        async def retrieve(self, options):
+            requests.append(options)
+            return ResearchResult(sources=[], metadata={}, credits=1)
+    if boundary == "reserve":
+        assert_denied("task_execution_disabled", lambda: container.repository.reserve_search(task["id"]))
+    else:
+        runner = DocumentRunner(container, research=Search())
+        assert_denied("task_execution_disabled", lambda: asyncio.run(runner.research(container.repository.worker_task(task["id"]))))
+    assert requests == []
+    with container.repository.sessions() as db:
+        assert db.get(Step, (task["id"], "search_attempt")) is None
+        assert db.get(Step, (task["id"], "research")) is None
+        for model in (ModelAttempt, ProviderLease):
+            assert db.scalar(select(func.count()).select_from(model)) == 0
+
+
+@pytest.mark.parametrize("key_present", [True, False])
+def test_disabled_task_provider_refuses_direct_transport_even_with_configured_key(work, key_present):
+    container, _ = work
+    settings = replace(container.settings, chat_provider="disabled",
+                       deepseek_api_key=container.settings.deepseek_api_key if key_present else "")
+    requests = []
+    def transport(request):
+        requests.append(request)
+        return httpx.Response(500, json={"error": "unexpected request"})
+    model = DeepSeekDraftModel(settings, httpx.MockTransport(transport))
+    assert_denied("task_execution_disabled", lambda: asyncio.run(model.generate([], "en", set())))
+    assert requests == []
 
 
 def test_exact_admission_replays_and_readbacks_survive_downgrade(work):

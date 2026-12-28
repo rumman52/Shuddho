@@ -140,9 +140,9 @@ def _synthetic_pilot_capacity(rollout, first):
 
 def _synthetic_native_governance():
     # These are synthetic normalized read-only observations, never real controls.
-    from test_main_protection_audit import approved_ruleset
+    from test_main_protection_audit import legacy_ruleset
 
-    ruleset = approved_ruleset()
+    ruleset = legacy_ruleset()
     branch = {"name": "main", "protected": True, "commit": {"sha": REV}}
     inventory = [{k: ruleset[k] for k in ("id", "source", "source_type", "target", "enforcement")}]
     snapshot = {"branch": branch, "inventory": inventory, "details": [ruleset]}
@@ -3026,7 +3026,7 @@ def test_pilot_owner_signoffs_must_follow_capacity_review(monkeypatch):
 
 @pytest.mark.parametrize("variant", [
     "missing", "main-ci", "wrong-main", "unverified", "reviewer-alias", "snapshot-tamper",
-    "weak-policy", "missing-control", "duplicate-control", "attempted-merge", "wrong-target",
+    "weak-policy", "optional-ci-policy", "missing-control", "duplicate-control", "attempted-merge", "wrong-target",
     "wrong-control-policy", "bad-positive", "late-review", "stale-control-ci", "foreign-control-run",
 ])
 def test_day10_native_release_controls_required(monkeypatch, variant):
@@ -3047,6 +3047,14 @@ def test_day10_native_release_controls_required(monkeypatch, variant):
     elif variant == "weak-policy":
         native["policy_snapshot"]["details"][0]["rules"][-1]["parameters"]["required_status_checks"] = [
             {"context": "test-and-build", "integration_id": 15368}]
+        native["policy_snapshot_sha256"] = day10.canonical_sha256(native["policy_snapshot"])
+        for control in native["controls"]:
+            control["policy_snapshot_sha256"] = native["policy_snapshot_sha256"]
+    elif variant == "optional-ci-policy":
+        native["policy_snapshot"]["details"][0]["rules"] = [
+            rule for rule in native["policy_snapshot"]["details"][0]["rules"]
+            if rule["type"] != "required_status_checks"
+        ]
         native["policy_snapshot_sha256"] = day10.canonical_sha256(native["policy_snapshot"])
         for control in native["controls"]:
             control["policy_snapshot_sha256"] = native["policy_snapshot_sha256"]
@@ -3535,3 +3543,32 @@ def test_required_artifact_report_time_is_included_in_staging_review():
     artifact = {**proof(), "generated_at": (datetime.fromisoformat(NOW) + timedelta(microseconds=1)).isoformat()}
     assert day10.canonical_staging_verified_at(staging, rollout, RELEASE, REV, HASH,
                                                artifact_quality=artifact) == datetime.fromisoformat(artifact["generated_at"])
+
+
+@pytest.mark.parametrize("variant", [
+    "valid", "optional-ci-policy", "missing-check", "untrusted-publisher",
+    "bypass", "unresolved-threads",
+])
+def test_legacy_native_receipt_consumer_keeps_original_proof_contract(variant):
+    """Exercise this consumer without unrelated capacity/application fixtures."""
+    native = _synthetic_native_governance()
+    rule = native["policy_snapshot"]["details"][0]
+    if variant == "optional-ci-policy":
+        rule["rules"] = [entry for entry in rule["rules"] if entry["type"] != "required_status_checks"]
+    elif variant == "missing-check":
+        rule["rules"][-1]["parameters"]["required_status_checks"].pop()
+    elif variant == "untrusted-publisher":
+        rule["rules"][-1]["parameters"]["required_status_checks"][0]["integration_id"] = 98765
+    elif variant == "bypass":
+        rule["bypass_actors"] = [{"actor_type": "User", "actor_id": 1}]
+    elif variant == "unresolved-threads":
+        rule["rules"][2]["parameters"]["required_review_thread_resolution"] = False
+    native["policy_snapshot_sha256"] = day10.canonical_sha256(native["policy_snapshot"])
+    for control in native["controls"]:
+        control["policy_snapshot_sha256"] = native["policy_snapshot_sha256"]
+    ci = {
+        "native_governance": native,
+        "verified_at": "2026-11-12T00:00:00Z",
+        "workflow_run_url": "https://github.com/rumman52/Shuddho/actions/runs/9999",
+    }
+    assert day10.native_release_governance_ok(ci, REV) is (variant == "valid")

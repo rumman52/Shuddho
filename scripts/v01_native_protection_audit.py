@@ -27,7 +27,7 @@ import re
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from scripts.main_protection_audit import _review_settings_valid
+from scripts.main_protection_audit import _review_settings_valid, _original_check_policy_valid, _may_target_main
 from scripts.day1_ruleset_drift import _read_json_value
 
 REQUIRED_JOBS = frozenset({'test-and-build', 'coworker', 'ci-merge-gate'})
@@ -89,6 +89,8 @@ def _missing_status_checks(policy: object, *, ruleset: bool) -> list[str]:
             or item[source_key] != GITHUB_ACTIONS_APP_ID for item in matching
         ):
             issues.append(f'required_check_source_unpinned:{name}')
+    if not _original_check_policy_valid(policy, ruleset=ruleset):
+        issues.append("required_checks_must_match_restored_policy")
     return issues
 
 def _branch_protection_findings(protection: object) -> list[str]:
@@ -134,7 +136,8 @@ def _ruleset_findings(ruleset: object, branch: str) -> list[str]:
             return issues + ['malformed_or_duplicate_rules']
         grouped[item['type']] = item.get('parameters', {})
     issues.extend(_review_fields(grouped.get('pull_request'), ruleset=True))
-    issues.extend(_missing_status_checks(grouped.get('required_status_checks'), ruleset=True))
+    if _may_target_main(ruleset):
+        issues.extend(_missing_status_checks(grouped.get('required_status_checks'), ruleset=True))
     for rule in ('non_fast_forward', 'deletion'):
         if rule not in grouped:
             issues.append(f'missing_ruleset_rule:{rule}')
@@ -165,7 +168,7 @@ def assess_native_policy(*, branch_protection: object = None, rulesets: object =
                     findings.extend(problems)
     if branch_protection is None and rulesets is None:
         findings.append('no_readable_native_policy')
-    candidate = candidates[0] if candidates else None
+    candidate = candidates[0] if candidates and "required_checks_must_match_restored_policy" not in findings else None
     return {
         'classification': 'configuration_candidate' if candidate else 'blocked',
         'candidate_source': candidate,

@@ -76,7 +76,6 @@ class DocumentLifecycleRepository:
     def _version_dto(self, document: Document, version: DocumentVersion, current: DocumentVersion | None) -> dict:
         value = self._document_dto(document, version)
         value.update(
-            created_at=aware(version.created_at or document.created_at).isoformat(),
             current_version=version.id == current.id if current else False,
             restorable=version.state == "uploaded" and aware(version.expires_at) > utcnow(),
         )
