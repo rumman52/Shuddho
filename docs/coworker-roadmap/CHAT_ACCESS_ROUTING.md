@@ -8,14 +8,117 @@ workflows, storage, approvals, and cleanup paths.
 
 | Fresh authoritative plan | Free Chat | Premium Chat | New Coworker/Work |
 | --- | --- | --- | --- |
-| FREE | Approved Groq route within allowance | Denied | Denied |
-| PAID | Same Groq route and allowance | Existing DeepSeek route | Existing qualified execution paths |
+| FREE | Groq, Gemini or OpenRouter within allowance | Denied | Denied |
+| PAID | Same free routes and allowance | DeepSeek or Grok | DeepSeek only |
 | UNKNOWN / stale / absent | No new inference | No new inference | No new execution |
 
 Stored owner-authorized replies and retained Work outputs remain readable.
 Cancellation, pause, revocation, disconnection, deletion and reconciliation stay
 available. Anonymous/local deterministic Bangla writing remains available.
 Writing AI review uses the same paid authorization boundary.
+
+## Set up the free Render staging service
+
+Keep the existing Free web service `shuddho-api-staging` and the colocated Python
+worker. Keep the dedicated worker suspended. Use the existing staging supervisor,
+database, auth, Temporal and storage bindings. No additional service or schema
+migration is needed on an installation already at `0075_document_lifecycle`.
+
+### Server credentials
+
+Add credentials in **Render → shuddho-api-staging → Environment**. Enter just the
+secret value. Keep keys out of Vercel, client code, source control and logs.
+The names also appear in the [server example](../../.env.coworker.example).
+
+| Route | Server secret | Additional setting | Fixed model or router |
+| --- | --- | --- | --- |
+| Free Chat | `GROQ_API_KEY` | `SHUDDHO_GROQ_FREE_ACCOUNT_VERIFIED=true` | `openai/gpt-oss-20b` |
+| Free Chat | `GEMINI_FREE_API_KEY` | `SHUDDHO_GEMINI_FREE_ACCOUNT_VERIFIED=true` | `gemini-3.1-flash-lite` |
+| Free Chat | `OPENROUTER_API_KEY` | `SHUDDHO_OPENROUTER_FREE_ACCOUNT_VERIFIED=true` | `openrouter/free` with zero price limits |
+| Premium Chat and paid Work | `DEEPSEEK_API_KEY` | `SHUDDHO_LLM_PROVIDER=deepseek` | Existing `DEEPSEEK_MODEL` |
+| Premium Chat only | `XAI_API_KEY` | `SHUDDHO_GROK_PREMIUM_ENABLED=true` | `grok-4.7` |
+
+Each free provider needs a dedicated account or project with paid overflow
+disabled. Confirm quota, model availability, data handling and user eligibility
+before setting its verification flag. The flag records an operator decision.
+The server cannot verify billing from a key. Keep Gemini separate from the
+legacy `GOOGLE_API_KEY`. OpenRouter can choose different downstream models.
+Set an account spending limit for each paid provider, including reasoning usage.
+Replace a rejected DeepSeek key in Render. Grok cannot rescue a rejected Work run.
+
+### Two test accounts and one shared slot
+
+Use two approved disposable accounts in the staging identity project. Use
+their existing `cw_accounts.id` values (the 64-character account IDs returned
+by authenticated `/api/v1/me` for authorized cohort members). Keep the IDs private.
+Set the same mapping and expiry on the API and worker. The colocated launcher
+already shares the environment. Use a short future UTC deadline, replace the
+angle-bracket values and lower the example quota caps to the most restrictive
+verified limits across enabled providers.
+
+```dotenv
+SHUDDHO_ACCESS_POLICY_ENABLED=true
+SHUDDHO_CHAT_TIER_ROUTING_ENABLED=true
+SHUDDHO_CONVERSATIONS_ENABLED=true
+SHUDDHO_CONVERSATION_REPLIES_ENABLED=true
+SHUDDHO_ENTITLEMENT_SOURCE=staging-cohort
+SHUDDHO_ENTITLEMENT_SOURCE_VERSION=v1
+SHUDDHO_STAGING_FREE_ACCOUNT_ID=<free-account-id>
+SHUDDHO_STAGING_PAID_ACCOUNT_ID=<paid-account-id>
+SHUDDHO_STAGING_PLANS_EXPIRE_AT=<YYYY-MM-DDTHH:MM:SSZ>
+SHUDDHO_COWORKER_COHORT_ENFORCED=true
+SHUDDHO_COWORKER_COHORT_ACCOUNT_IDS=<free-account-id>,<paid-account-id>
+SHUDDHO_COWORKER_ENV=staging
+SHUDDHO_COMPETITION_COLOCATED_WORKER=true
+SHUDDHO_PROVIDER_MAX_CONCURRENT_CALLS=1
+SHUDDHO_PROVIDER_MAX_CONCURRENT_PER_WORKSPACE=1
+SHUDDHO_FREE_CHAT_MAX_CONCURRENT_CALLS=1
+SHUDDHO_FREE_CHAT_MAX_CONCURRENT_PER_ACCOUNT=1
+SHUDDHO_FREE_CHAT_PAID_RESERVED_CALLS=0
+SHUDDHO_FREE_CHAT_RPM=2
+SHUDDHO_FREE_CHAT_RPD=12
+SHUDDHO_FREE_CHAT_TPM=16000
+SHUDDHO_FREE_CHAT_TPD=80000
+SHUDDHO_FREE_CHAT_ACCOUNT_RPD=6
+SHUDDHO_FREE_CHAT_ADMISSION_ENABLED=true
+SHUDDHO_PREMIUM_CHAT_PRIMARY=deepseek
+```
+
+These are routing overrides for an existing staging setup. Retain the Work
+services, Agent runtime, intelligent planner and runtime v3 settings required by
+the existing Work composer. Keep task/run concurrency at one and external actions
+off. Changing the cohort restricts access for everyone outside the two IDs,
+including users of any live site sharing this backend. Coordinate the test window
+before changing it. Use the existing `vercel.staging.json` preview configuration
+for the same-origin `/backend` route. Keep production deployment settings separate.
+
+The staging resolver checks the issuer, subject, owner, cohort and absolute
+deadline. It issues decisions for up to 300 seconds and never writes a plan.
+An existing projection row, a mismatch or expiry yields UNKNOWN. This mode is
+excluded from release qualification. For real accounts, use the existing trusted
+projection writer described below. Avoid combining sources in the same test.
+
+In this staging configuration only, Free Chat can take the single idle slot.
+Queued or running unexpired Work has priority over new free requests. A busy
+slot returns 429 without a new claim. In-flight replies run to completion.
+A free reply can delay Premium Chat until the slot is released. The free service
+can sleep and its colocated worker cannot provide continuous background execution.
+
+### Check the preview
+
+1. Confirm the deployed revision and `/health/worker`. Inspect authenticated
+   `/api/v1/runtime-manifest?chat_access_policy=true` for configured routes and
+   worker readiness. A configured key still needs a real provider check.
+2. Check `/api/v1/me` for each user. Free gets only free replies and no Work.
+   Paid gets both reply modes and Work when DeepSeek is configured.
+3. With synthetic text, check Bangla Free Chat, Premium Chat and a reviewed
+   document task without external actions. Inspect saved output. Check for
+   a typed 403 on a Free user's Premium or Work request. Verify a repeat read
+   of a saved message issues no second provider call.
+4. To test individual routes, enable one verified free provider at a time, or
+   select `SHUDDHO_PREMIUM_CHAT_PRIMARY=grok` for the paid chat test. Restore
+   the normal settings and remove temporary grants when testing finishes.
+   Leave access enforcement on while switching back to the trusted source.
 
 ## Entitlement authority and integration seam
 
@@ -102,7 +205,7 @@ response after dispatch never authorizes retry, reclaim or paid fallback. A late
 request selecting another mode receives the original stored answer/mode. A new
 answer requires a deliberately new message.
 
-The Groq adapter uses one fixed HTTPS endpoint, an allowlisted model, backend
+Each free adapter and Grok use a fixed HTTPS endpoint, an allowlisted model, backend
 credential, no tools, no redirects, no automatic retries, no reasoning output,
 bounded bytes/output/deadline, and strict terminal stream checks. A failed or
 partial response is never stored as a completed answer. Streams have a bounded
@@ -112,7 +215,7 @@ usage. Actual response quality and account availability still require review.
 The existing PostgreSQL advisory lock and ProviderLease ledger now have an
 explicit `groq_free` lane. Free reservations never change paid DailyUsage or
 ProviderDailyUsage. All calls share the existing physical concurrency ceiling;
-a bounded free sublimit leaves a protected floor for paid Chat/Work. Per-account
+outside the single-slot staging exception, a free sublimit protects paid capacity. Per-account
 free concurrency, organization RPM/RPD/TPM/TPD and account RPD use durable quota
 windows. Current and previous windows are counted conservatively to cover rolling
 limits; this can keep a minute/day allowance closed longer than a provider's own
@@ -125,8 +228,12 @@ counts are never refunded. Admission captures its time after obtaining the share
 lock, so waiting across a window boundary cannot charge an old bucket or shorten
 a new lease. The lease key stays
 logical-message/attempt based, with no provider in its uniqueness. A durable
-route cooldown bounds repeated provider failures across replicas. It closes
-only the free route and does not call or debit the paid provider.
+route cooldown bounds repeated provider failures across replicas. For a new
+message the service chooses the first available verified free provider in order
+(Groq, Gemini, OpenRouter) or the configured premium primary followed by its
+paid alternate. A dispatched message never moves to another provider. The API
+keeps all free traffic on the shared quota ledger even when the provider changes.
+Work always uses its existing DeepSeek adapter.
 
 ## Execution coverage
 
@@ -182,7 +289,7 @@ Strict runtime v3 keys/hash remain unchanged. New Work-policy enablement, resolv
 binding and freshness are separately hashed in worker registrations and checked
 at dispatcher claims. Old/mixed/missing/stale worker attestations fail access
 qualification. Worker policy cannot be changed in place; drain and replace the
-worker. API-only Groq credentials/settings and individual plans do not enter the
+worker. API-only Chat credentials/settings and individual plans do not enter the
 legacy worker fingerprint.
 
 An authenticated opt-in `/api/v1/runtime-manifest?chat_access_policy=true` extension
@@ -197,7 +304,7 @@ It never enables flags or claims activation.
 ## Rollout and rollback
 
 All new switches in `.env.coworker.example` default off. Approved organization
-quota limits default to zero, which closes Free Chat. Missing Groq keys or invalid
+quota limits default to zero, which closes Free Chat. Missing provider keys or invalid
 optional free settings close only that route; they do not crash paid services.
 
 Before activation, require the trusted projection writer/status mapping, approved
@@ -227,6 +334,5 @@ reach legacy paid execution before reopening. Keep receipts/history/schema.
 The single PR/task note records exact local results and exact-head CI. Local
 transport tests use mock HTTP transports and injected authoritative receipts.
 No live inference, credential/billing change, deployment, merge or activation is
-performed by this implementation task. Real PostgreSQL tests are mandatory in
-the repository's existing CI PostgreSQL jobs. The local execution host blocks
-server sockets, so local SQLite results are not claimed as PostgreSQL evidence.
+performed by this implementation task. Use a disposable PostgreSQL database for concurrency tests. These tests clear
+capacity tables and must never run against staging or customer data.

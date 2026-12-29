@@ -12,7 +12,7 @@ function hasServiceRole(value) {
   catch { return false; }
 }
 const privileged = Object.entries(env).some(([name, value]) => name.startsWith("VITE_") && value && (
-  /(?:SERVICE_ROLE|JWT_SECRET|PRIVATE_KEY|DATABASE_URL|DEEPSEEK_API_KEY|CLIENT_SECRET|SECRET_KEY)/i.test(name)
+  /(?:SERVICE_ROLE|JWT_SECRET|PRIVATE_KEY|DATABASE_URL|(?:DEEPSEEK|XAI|GROK|GROQ|OPENROUTER|GEMINI(?:_FREE)?|GOOGLE)_API_KEY|CLIENT_SECRET|SECRET_KEY)/i.test(name)
   || hasServiceRole(value.trim())
   || /^(?:sb_secret_|postgres(?:ql)?(?:\+psycopg)?:\/\/|-----BEGIN .*PRIVATE KEY)/i.test(value.trim())
 ));

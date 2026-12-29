@@ -13,10 +13,30 @@ from pathlib import Path
 from services.coworker.access_qualification import ACCESS_SCHEMA_REVISION
 from services.coworker.access_policy import ACCESS_POLICY_VERSION
 from services.coworker.conversation_reply_contract import FREE_CONTEXT_POLICY
+from services.coworker.conversation_providers import GeminiFreeChat, OpenRouterFreeChat, GrokPremiumChat
 from services.coworker.runtime_identity import canonical_sha256
 
 EVIDENCE = {"entitlement_mapping", "provider_billing", "data_handling", "language_quality",
             "mixed_load_isolation", "rollback_drill"}
+
+
+def _reviewed_routes(runtime: dict) -> bool:
+    # Temporary test access and single-slot capacity are never launch evidence.
+    if runtime.get("temporary_staging_plans") or runtime.get("single_slot_staging"):
+        return False
+    if "free_routes" not in runtime and "premium_routes" not in runtime:
+        return runtime.get("free_model") == "openai/gpt-oss-20b"
+    allowed = {"groq": "openai/gpt-oss-20b", "gemini": GeminiFreeChat.model_id,
+               "openrouter": OpenRouterFreeChat.model_id}
+    free, paid = runtime.get("free_routes"), runtime.get("premium_routes")
+    return bool(
+        isinstance(free, dict) and free and all(k in allowed and allowed[k] == v for k, v in free.items())
+        and runtime.get("free_model") == free.get("groq")
+        and isinstance(paid, dict) and set(paid) <= {"deepseek", "grok"}
+        and isinstance(paid.get("deepseek"), str) and paid["deepseek"].strip()
+        and ("grok" not in paid or paid["grok"] == GrokPremiumChat.model_id)
+        and isinstance(runtime.get("premium_primary"), str) and runtime["premium_primary"] in paid
+    )
 
 
 def qualify(bundle: dict) -> dict:
@@ -30,7 +50,7 @@ def qualify(bundle: dict) -> dict:
         if not isinstance(runtime.get(field), str) or not re.fullmatch(r"[0-9a-f]{" + str(length) + r"}", runtime[field]):
             raise ValueError("Runtime evidence lacks an exact identity.")
     if (runtime.get("schema_version") != 1 or runtime.get("schema_revision") != ACCESS_SCHEMA_REVISION
-        or runtime.get("free_context_policy") != FREE_CONTEXT_POLICY or runtime.get("free_model") != "openai/gpt-oss-20b"
+        or runtime.get("free_context_policy") != FREE_CONTEXT_POLICY or not _reviewed_routes(runtime)
         or any(runtime.get(key) is not True for key in ("worker_fleet_ready", "worker_access_ready",
                "entitlement_source_configured", "chat_tier_routing_enabled", "free_route_configured"))
         or runtime.get("blocked_access_workers") != 0):

@@ -63,6 +63,7 @@ test("Free-only Chat bootstrap uses /me readiness without Work catalogs, files o
     assert.equal(tree!.root.findByProps({ "aria-label": "Attach files" }).props.disabled, true);
     const mode = tree!.root.findByProps({ "aria-label": "Chat reply mode" });
     assert.equal(mode.props.value, "free");
+    assert.match(JSON.stringify(tree!.toJSON()), /Only this message goes to Groq, Gemini or OpenRouter/);
     assert.deepEqual(mode.findAllByType("option").map(option => option.props.value), ["free"]);
     await act(async () => tree!.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: "Hello" } }));
     assert.equal(tree!.root.findByProps({ "aria-label": "Send message" }).props.disabled, false);
@@ -88,6 +89,7 @@ test("submitted mode and intent stay fixed while a message append is pending", a
   } as unknown as CoworkerClient;
   try {
     await act(async () => { tree = create(<WorkspaceAccessContext.Provider value={access(paid)}><ConversationWorkspace client={client} openAgent={() => undefined} /></WorkspaceAccessContext.Provider>); });
+    assert.match(JSON.stringify(tree!.toJSON()), /DeepSeek or Grok can use chat history/);
     await act(async () => tree!.root.findByProps({ "aria-label": "Chat reply mode" }).props.onChange({ target: { value: "free" } }));
     await act(async () => tree!.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: savedMessage.text } }));
     let submission!: Promise<void>;

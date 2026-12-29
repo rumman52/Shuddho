@@ -1,4 +1,4 @@
-"""One bounded, tool-free Groq Chat attempt; never retries or changes providers."""
+"""Bounded OpenAI-compatible Chat transport and the original Groq adapter."""
 from __future__ import annotations
 
 import asyncio
@@ -14,12 +14,17 @@ MAX_OUTPUT_BYTES = 16000
 MAX_RESPONSE_BYTES = 1_048_576
 
 
-class GroqReplyError(ValueError):
+class ChatTransportError(ValueError):
     """Safe failure envelope; upstream bodies and request material are discarded."""
 
-    def __init__(self, *, retry_after_seconds: int | None = None):
-        super().__init__("Free Chat provider could not complete the reply.")
+    def __init__(self, *, retry_after_seconds: int | None = None, status_code: int | None = None):
+        super().__init__("Chat provider could not complete the reply.")
         self.retry_after_seconds = retry_after_seconds
+        self.status_code = status_code
+
+
+# Preserve the original adapter's import contract.
+GroqReplyError = ChatTransportError
 
 
 def _retry_after(headers: httpx.Headers) -> int | None:
@@ -54,7 +59,7 @@ def _usage_tokens(value) -> int | None:
 def _choice(value) -> dict:
     if not isinstance(value, dict) or ("index" in value and
             (type(value["index"]) is not int or value["index"] != 0)):
-        raise GroqReplyError()
+        raise ChatTransportError()
     return value
 
 
@@ -65,14 +70,17 @@ def _visible_content(value) -> str | None:
             or value.get("refusal") not in (None, "")
             or value.get("reasoning") not in (None, "")
             or value.get("reasoning_content") not in (None, "")):
-        raise GroqReplyError()
+        raise ChatTransportError()
     content = value.get("content")
     if content is not None and not isinstance(content, str):
-        raise GroqReplyError()
+        raise ChatTransportError()
     return content
 
 
-class GroqReplyModel:
+class BoundedChatModel:
+    endpoint: str
+    key_setting: str
+
     def __init__(self, settings, transport=None):
         self.settings = settings
         self.transport = transport
@@ -82,44 +90,23 @@ class GroqReplyModel:
     def for_attempt(self):
         return type(self)(self.settings, self.transport)
 
+    @property
+    def timeout(self):
+        return self.settings.free_chat_timeout_seconds
+
     def _payload(self, messages, *, stream: bool) -> dict:
-        if getattr(self.settings, "chat_provider", None) == "disabled":
-            raise GroqReplyError()
-        if (self.settings.groq_model not in GROQ_MODELS or not self.settings.groq_api_key
-                or not 0 < self.settings.free_chat_timeout_seconds <= 60
-                or not 1 <= self.settings.free_chat_max_output_tokens <= 1024):
-            raise GroqReplyError()
-        # Free context is a fixed system policy and exactly the selected current
-        # user turn. This is a second allowlist boundary immediately before JSON.
-        if (not isinstance(messages, list) or len(messages) != 2
-                or [item.get("role") if isinstance(item, dict) else None for item in messages] != ["system", "user"]
-                or any(set(item) != {"role", "content"} or not isinstance(item["content"], str)
-                       or not item["content"].strip() for item in messages)):
-            raise GroqReplyError()
-        if len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) > self.settings.free_chat_max_input_bytes:
-            raise GroqReplyError()
-        payload = {
-            "model": self.settings.groq_model,
-            "messages": messages,
-            "stream": stream,
-            "include_reasoning": False,
-            "max_completion_tokens": self.settings.free_chat_max_output_tokens,
-            "temperature": 0.4,
-        }
-        if stream:
-            payload["stream_options"] = {"include_usage": True}
-        return payload
+        raise NotImplementedError
 
     def _client(self):
-        timeout = self.settings.free_chat_timeout_seconds
+        timeout = self.timeout
         return httpx.AsyncClient(
             timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
-            transport=self.transport, follow_redirects=False,
+            transport=self.transport, follow_redirects=False, trust_env=False,
         )
 
     def _headers(self, *, stream: bool) -> dict:
         return {
-            "Authorization": f"Bearer {self.settings.groq_api_key}",
+            "Authorization": f"Bearer {getattr(self.settings, self.key_setting)}",
             "Accept": "text/event-stream" if stream else "application/json",
         }
 
@@ -127,36 +114,37 @@ class GroqReplyModel:
         self.usage_tokens = None
         payload = self._payload(messages, stream=False)
         try:
-            async with asyncio.timeout(self.settings.free_chat_timeout_seconds):
+            async with asyncio.timeout(self.timeout):
                 async with self._client() as client:
-                    async with client.stream("POST", GROQ_ENDPOINT, headers=self._headers(stream=False), json=payload) as response:
+                    async with client.stream("POST", self.endpoint, headers=self._headers(stream=False), json=payload) as response:
                         if response.status_code != 200:
-                            raise GroqReplyError(retry_after_seconds=_retry_after(response.headers))
+                            raise ChatTransportError(status_code=response.status_code,
+                                                     retry_after_seconds=_retry_after(response.headers))
                         if "application/json" not in response.headers.get("content-type", "").lower():
-                            raise GroqReplyError()
+                            raise ChatTransportError()
                         body = bytearray()
                         async for chunk in response.aiter_bytes():
                             if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
-                                raise GroqReplyError()
+                                raise ChatTransportError()
                             body.extend(chunk)
             envelope = json.loads(body)
             if not isinstance(envelope, dict) or envelope.get("error") is not None:
-                raise GroqReplyError()
+                raise ChatTransportError()
             choices = envelope.get("choices")
             if not isinstance(choices, list) or len(choices) != 1:
-                raise GroqReplyError()
+                raise ChatTransportError()
             choice = _choice(choices[0])
             if choice.get("finish_reason") != "stop":
-                raise GroqReplyError()
+                raise ChatTransportError()
             content = _visible_content(choice.get("message"))
             if not content or not content.strip() or len(content.encode("utf-8")) > MAX_OUTPUT_BYTES:
-                raise GroqReplyError()
+                raise ChatTransportError()
             self.usage_tokens = _usage_tokens(envelope.get("usage"))
             return content.strip()
-        except GroqReplyError:
+        except ChatTransportError:
             raise
         except (TimeoutError, httpx.HTTPError, ValueError, UnicodeError, TypeError):
-            raise GroqReplyError() from None
+            raise ChatTransportError() from None
 
     async def stream(self, messages):
         self.usage_tokens = None
@@ -181,17 +169,18 @@ class GroqReplyModel:
             measurement_seen = True
 
         try:
-            async with asyncio.timeout(self.settings.free_chat_timeout_seconds):
+            async with asyncio.timeout(self.timeout):
                 async with self._client() as client:
-                    async with client.stream("POST", GROQ_ENDPOINT, headers=self._headers(stream=True), json=payload) as response:
+                    async with client.stream("POST", self.endpoint, headers=self._headers(stream=True), json=payload) as response:
                         if response.status_code != 200:
-                            raise GroqReplyError(retry_after_seconds=_retry_after(response.headers))
+                            raise ChatTransportError(status_code=response.status_code,
+                                                     retry_after_seconds=_retry_after(response.headers))
                         if "text/event-stream" not in response.headers.get("content-type", "").lower():
-                            raise GroqReplyError()
+                            raise ChatTransportError()
                         async for chunk in response.aiter_bytes():
                             response_bytes += len(chunk)
                             if response_bytes > MAX_RESPONSE_BYTES:
-                                raise GroqReplyError()
+                                raise ChatTransportError()
                             buffer += decoder.decode(chunk)
                             while "\n" in buffer:
                                 line, buffer = buffer.split("\n", 1)
@@ -208,27 +197,27 @@ class GroqReplyModel:
                                     break
                                 envelope = json.loads(data)
                                 if not isinstance(envelope, dict) or envelope.get("error") is not None:
-                                    raise GroqReplyError()
+                                    raise ChatTransportError()
                                 choices = envelope.get("choices")
                                 if not isinstance(choices, list) or len(choices) not in (0, 1):
-                                    raise GroqReplyError()
+                                    raise ChatTransportError()
                                 if not choices:
                                     if not finished or usage_seen or not isinstance(envelope.get("usage"), dict):
-                                        raise GroqReplyError()
+                                        raise ChatTransportError()
                                     usage_seen = True
                                     measure_usage(envelope["usage"])
                                     continue
                                 if finished:
-                                    raise GroqReplyError()
+                                    raise ChatTransportError()
                                 choice = _choice(choices[0])
                                 reason = choice.get("finish_reason")
                                 if reason not in (None, "stop"):
-                                    raise GroqReplyError()
+                                    raise ChatTransportError()
                                 content = _visible_content(choice.get("delta"))
                                 if content:
                                     output_bytes += len(content.encode("utf-8"))
                                     if output_bytes > MAX_OUTPUT_BYTES:
-                                        raise GroqReplyError()
+                                        raise ChatTransportError()
                                     has_visible_text = has_visible_text or bool(content.strip())
                                     yield content
                                 if reason == "stop":
@@ -240,14 +229,53 @@ class GroqReplyModel:
                                             extra.get("usage") if isinstance(extra, dict) else None):
                                         if terminal_usage is not None:
                                             if not isinstance(terminal_usage, dict):
-                                                raise GroqReplyError()
+                                                raise ChatTransportError()
                                             measure_usage(terminal_usage)
                             if done:
                                 break
             if not done or not finished or not has_visible_text:
-                raise GroqReplyError()
+                raise ChatTransportError()
             self.usage_tokens = None if measurement_untrusted else measured_tokens
-        except GroqReplyError:
+        except ChatTransportError:
             raise
         except (TimeoutError, httpx.HTTPError, ValueError, UnicodeError, TypeError):
-            raise GroqReplyError() from None
+            raise ChatTransportError() from None
+
+
+class FreeChatModel(BoundedChatModel):
+    def _validate(self, messages):
+        if (getattr(self.settings, "chat_provider", None) == "disabled"
+                or not getattr(self.settings, self.key_setting).strip()
+                or not 0 < self.timeout <= 60
+                or not 1 <= self.settings.free_chat_max_output_tokens <= 1024):
+            raise ChatTransportError()
+        # Free context is a fixed system policy and exactly the selected current
+        # user turn. This is a second allowlist boundary immediately before JSON.
+        if (not isinstance(messages, list) or len(messages) != 2
+                or [item.get("role") if isinstance(item, dict) else None for item in messages] != ["system", "user"]
+                or any(set(item) != {"role", "content"} or not isinstance(item["content"], str)
+                       or not item["content"].strip() for item in messages)):
+            raise ChatTransportError()
+        if len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) > self.settings.free_chat_max_input_bytes:
+            raise ChatTransportError()
+
+
+class GroqReplyModel(FreeChatModel):
+    endpoint = GROQ_ENDPOINT
+    key_setting = "groq_api_key"
+
+    def _payload(self, messages, *, stream: bool) -> dict:
+        self._validate(messages)
+        if self.settings.groq_model not in GROQ_MODELS:
+            raise ChatTransportError()
+        payload = {
+            "model": self.settings.groq_model,
+            "messages": messages,
+            "stream": stream,
+            "include_reasoning": False,
+            "max_completion_tokens": self.settings.free_chat_max_output_tokens,
+            "temperature": 0.4,
+        }
+        if stream:
+            payload["stream_options"] = {"include_usage": True}
+        return payload

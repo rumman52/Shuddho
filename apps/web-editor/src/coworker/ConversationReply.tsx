@@ -17,7 +17,9 @@ export default function ConversationReply({ reply, pending, error, retry, disabl
     </div>
     {complete ? <>
       <div className="rukh-answer-text"><MarkdownMessage content={reply.text} /></div>
-      {reply.context_truncated && <p className="rukh-muted">This answer used the most recent messages that fit in the conversation context.</p>}
+      {reply.context_truncated && <p className="rukh-muted">{reply.reply_mode === "free"
+        ? "Free Chat used only your latest message."
+        : "This answer used the most recent messages that fit in the conversation context."}</p>}
       {Boolean(reply.sources?.length) && <div className="rukh-answer-sources" aria-label="Answer sources">
         <strong>Sources</strong>
         <ul>{reply.sources!.map(source => <li key={source.source_id}>
