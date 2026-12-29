@@ -13,7 +13,7 @@ test("same-origin routes identify the independent Rukh applications and workspac
   assert.equal(getStandaloneAppRoute("/workspaces"), "home");
   assert.equal(getStandaloneAppRoute("/workspaces/?from=editor"), "home");
   assert.equal(getStandaloneAppRoute("/"), "default");
-  assert.equal(getStandaloneAppRoute("/unknown"), "default");
+  assert.equal(getStandaloneAppRoute("/unknown"), "not-found");
   assert.equal(getStandaloneAppRoute(undefined), "default");
 });
 
@@ -21,7 +21,7 @@ test("Rukh opens Coworker by default and keeps the workspace directory available
   assert.equal(getWorkspaceAppRoute("/"), "coworker");
   assert.equal(getWorkspaceAppRoute("/", true), "coworker");
   assert.equal(getWorkspaceAppRoute("/?from=bookmark", true), "coworker");
-  assert.equal(getWorkspaceAppRoute("/unknown", true), "home");
+  assert.equal(getWorkspaceAppRoute("/unknown", true), "not-found");
   assert.equal(getWorkspaceAppRoute("/", false), "home");
   assert.equal(getWorkspaceAppRoute(undefined, false), "home");
   assert.equal(getWorkspaceAppRoute("/coworker", false), "coworker");
@@ -64,4 +64,16 @@ test("account routes reach authentication and policy links have real pages", () 
     assert.equal(getWorkspaceAppRoute(path, false), "policy");
     assert.equal(getWorkspaceAppRoute(path + "/", true), "policy");
   }
+});
+
+test("unsupported routes cannot silently open a workspace or the public directory", () => {
+  for (const path of ["/unknown", "/login/missing", "/workspaces/missing", "/coworker/missing",
+    "/coworker/conversations", "/coworker/conversations/one/extra", "/writing/missing", "/fly/missing"]) {
+    assert.equal(getStandaloneAppRoute(path), "not-found", path);
+    assert.equal(getWorkspaceAppRoute(path, true), "not-found", path);
+    assert.equal(getWorkspaceAppRoute(path, false), "not-found", path);
+  }
+  // The retired Editor entry remains an intentional documented compatibility path.
+  assert.equal(getWorkspaceAppRoute("/editor", true), "home");
+  assert.equal(getStandaloneAppRoute("/editor/recent"), "default");
 });

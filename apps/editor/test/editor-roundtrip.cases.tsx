@@ -29,11 +29,12 @@ function visibleAlertText(tree: ReactTestRenderer): string {
   }).flatMap(node => node.children).join(" ");
 }
 
-async function withEditor(options: { delayInitialSession?: boolean; accessTier?: "free" | "unknown"; search?: string; existing?: boolean; loseMessage?: boolean; loseUpload?: boolean; loseCreate?: boolean; loseLink?: "conversation" | "document"; pauseUpload?: boolean; stale?: "unrelated" | "changed"; unavailableArtifact?: boolean; staleMetadata?: boolean; listedBinaryArtifact?: boolean; listedSourceFile?: boolean; pauseDownload?: boolean; binaryArtifactDetail?: boolean; lifecycle?: boolean; listedTextSource?: boolean; loseVersion?: boolean; pauseVersion?: boolean } = {}, run: (fixture: any) => Promise<void>) {
+async function withEditor(options: { anonymous?: boolean; noAuth?: boolean; localDraft?: string; delayInitialSession?: boolean; initialSessionFailure?: "error" | "reject"; accessTier?: "free" | "unknown"; search?: string; existing?: boolean; loseMessage?: boolean; loseUpload?: boolean; loseCreate?: boolean; loseLink?: "conversation" | "document"; pauseUpload?: boolean; stale?: "unrelated" | "changed"; unavailableArtifact?: boolean; staleMetadata?: boolean; listedBinaryArtifact?: boolean; listedSourceFile?: boolean; pauseDownload?: boolean; binaryArtifactDetail?: boolean; lifecycle?: boolean; listedTextSource?: boolean; loseVersion?: boolean; pauseVersion?: boolean } = {}, run: (fixture: any) => Promise<void>) {
   const originals = { window: globalThis.window, fetch: globalThis.fetch };
   const proto = CoworkerClient.prototype as unknown as Record<string, unknown>;
   const originalsByMethod = new Map<string, unknown>();
   const sessionStorage = storage();
+  if (options.localDraft) sessionStorage.setItem("rukh-editor-local-draft:v1", JSON.stringify({ version: 1, text: options.localDraft }));
   const location = { origin: "https://rukh.test", pathname: "/writing", search: options.search ?? `?project=${projectId}`,
     get href() { return this.origin + this.pathname + this.search; },
     assign: (url: string) => { state.destinations.push({ url, resources: structuredClone(state.project.resources) }); },
@@ -43,11 +44,14 @@ async function withEditor(options: { delayInitialSession?: boolean; accessTier?:
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
   } as unknown as Window & typeof globalThis;
   globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, preferences: {}, suggestions: [], warnings: [] }), { status: 200, headers: { "content-type": "application/json" } });
-  let session = { user: { id: "owner-a" }, access_token: "test-owner-token" };
+  let session: { user: { id: string }; access_token: string } | null = options.anonymous
+    ? null : { user: { id: "owner-a" }, access_token: "test-owner-token" };
   let initialSessionRequested = false;
   const authListeners = new Set<(event: string, next: typeof session) => void>();
-  (globalThis as any).__writingTestAuth = { auth: {
+  (globalThis as any).__writingTestAuth = options.noAuth ? null : { auth: {
     getSession: async () => {
+      if (options.initialSessionFailure === "reject") throw new Error("Session unavailable");
+      if (options.initialSessionFailure === "error") return { data: { session: null }, error: new Error("Session unavailable") };
       if (options.delayInitialSession && !initialSessionRequested) {
         initialSessionRequested = true;
         const initial = session;
@@ -89,7 +93,7 @@ async function withEditor(options: { delayInitialSession?: boolean; accessTier?:
   const chat = (id: string, title: string) => ({ id, title, message_sequence: 0, created_at: now, updated_at: now });
   if (options.existing) state.conversations.set(conversationId, chat(conversationId, "Original chat"));
   const methods: Record<string, unknown> = {
-    me: async () => ({ account_id: session.user.id, ...(options.accessTier ? { access: {
+    me: async () => ({ account_id: session!.user.id, ...(options.accessTier ? { access: {
       enabled: true, status: options.accessTier === "unknown" ? "unknown" : "known", tier: options.accessTier,
       allowed_reply_modes: options.accessTier === "free" ? ["free"] : [], default_reply_mode: options.accessTier === "free" ? "free" : null, can_start_work: false,
     } } : {}) }),
@@ -226,7 +230,7 @@ async function withEditor(options: { delayInitialSession?: boolean; accessTier?:
   try {
     await mount();
     await run({ state, sessionStorage, get tree() { return tree; }, click, text, newDocument, settle,
-      async refreshSession() { await act(async () => { for (const callback of authListeners) callback("TOKEN_REFRESHED", { ...session }); }); },
+      async refreshSession() { await act(async () => { for (const callback of authListeners) callback("TOKEN_REFRESHED", session ? { ...session } : null); }); },
       async switchOwner(id: string) {
         await act(async () => {
           session = { user: { id }, access_token: "test-owner-token" };
@@ -234,6 +238,14 @@ async function withEditor(options: { delayInitialSession?: boolean; accessTier?:
         });
         await settle();
       },
+      async signOut() {
+        await act(async () => {
+          session = null;
+          for (const callback of authListeners) callback("SIGNED_OUT", null);
+        });
+        await settle();
+      },
+      async reloadOnly() { await act(async () => tree.unmount()); await mount(); },
       async beginClick(className: string) { await act(async () => { tree.root.findByProps({ className }).props.onClick(); }); },
       async waitForUpload() {
         const deadline = Date.now() + 2000;
@@ -250,6 +262,98 @@ async function withEditor(options: { delayInitialSession?: boolean; accessTier?:
     globalThis.window = originals.window; globalThis.fetch = originals.fetch; delete (globalThis as any).__writingTestAuth;
   }
 }
+
+for (const noAuth of [false, true]) {
+  test(`anonymous Writing recovers its local draft after reload with auth ${noAuth ? "unconfigured" : "configured"}`, async () => {
+    await withEditor({ anonymous: true, noAuth, search: "" }, async f => {
+      await f.newDocument();
+      await f.text("আমি ভাত খাই। Local draft retained.");
+      await f.click("rukh-editor-back-button");
+      await f.reloadOnly();
+      const resume = f.tree.root.findAllByType("button").find((node: any) => node.children.join("") === "Continue editing");
+      assert.ok(resume, "the restored local draft is reachable from Documents");
+      await act(async () => resume.props.onClick());
+      assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "আমি ভাত খাই। Local draft retained.");
+      assert.match(f.tree.root.findByProps({ className: "rukh-editor-save-status" }).children.join(""), /this tab/);
+      assert.equal(f.state.uploads, 0);
+      assert.equal(f.state.creates, 0);
+      await f.newDocument();
+      assert.equal(f.sessionStorage.getItem("rukh-editor-local-draft:v1"), null);
+      await f.reloadOnly();
+      assert.equal(f.tree.root.findAllByType("button").some((node: any) => node.children.join("") === "Continue editing"), false);
+    });
+  });
+}
+
+test("anonymous Writing waits for the initial auth result before restoring local text", async () => {
+  await withEditor({ anonymous: true, localDraft: "Anonymous tab draft", delayInitialSession: true, search: "" }, async f => {
+    assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "");
+    assert.ok(f.sessionStorage.getItem("rukh-editor-local-draft:v1"));
+    await act(async () => f.state.releaseInitialSession());
+    const resume = f.tree.root.findAllByType("button").find((node: any) => node.children.join("") === "Continue editing");
+    assert.ok(resume);
+    assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "Anonymous tab draft");
+  });
+});
+
+for (const initialSessionFailure of ["error", "reject"] as const) {
+  test(`anonymous Writing leaves its checkpoint untouched after an auth ${initialSessionFailure} until a confirmed event`, async () => {
+    await withEditor({ anonymous: true, localDraft: "Unconfirmed anonymous checkpoint", initialSessionFailure, search: "" }, async f => {
+      const checkpoint = f.sessionStorage.getItem("rukh-editor-local-draft:v1");
+      assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "");
+      assert.equal(f.tree.root.findAllByType("button").some((node: any) => node.children.join("") === "Continue editing"), false);
+      await f.newDocument(); await f.text("New local text while auth is uncertain.");
+      assert.equal(f.sessionStorage.getItem("rukh-editor-local-draft:v1"), checkpoint);
+      assert.doesNotMatch(f.tree.root.findByProps({ className: "rukh-editor-save-status" }).children.join(""), /Saved in this tab/);
+      await f.signOut();
+      assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "New local text while auth is uncertain.");
+      assert.equal(JSON.parse(f.sessionStorage.getItem("rukh-editor-local-draft:v1")).text, "New local text while auth is uncertain.");
+    });
+  });
+}
+
+test("anonymous Writing preserves typing made during auth when the storage read fails", async () => {
+  await withEditor({ anonymous: true, delayInitialSession: true, search: "" }, async f => {
+    await f.newDocument(); await f.text("Keep text typed before auth finished.");
+    f.sessionStorage.getItem = () => { throw new DOMException("Storage is unavailable", "SecurityError"); };
+    await act(async () => f.state.releaseInitialSession());
+    assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "Keep text typed before auth finished.");
+    assert.match(visibleAlertText(f.tree), /could not restore.*draft.*tab/i);
+    assert.doesNotMatch(f.tree.root.findByProps({ className: "rukh-editor-save-status" }).children.join(""), /Saved in this tab/);
+    await f.click("rukh-editor-back-button");
+    assert.ok(f.tree.root.findAllByType("button").find((node: any) => node.children.join("") === "Continue editing"));
+    assert.equal(f.state.uploads, 0);
+  });
+});
+
+test("anonymous Writing never restores hosted document text after sign-in and sign-out", async () => {
+  await withEditor({ anonymous: true, listedTextSource: true, search: "" }, async f => {
+    await f.newDocument(); await f.text("Before sign-in local text");
+    await f.switchOwner("owner-b");
+    assert.equal(f.sessionStorage.getItem("rukh-editor-local-draft:v1"), null);
+    assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "");
+    await f.click("rukh-document-card__open");
+    assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "Original বাংলা document");
+    await f.text("PRIVATE_HOSTED_DOCUMENT_EDIT");
+    assert.equal(f.sessionStorage.getItem("rukh-editor-local-draft:v1"), null);
+    await f.signOut(); await f.reloadOnly();
+    assert.equal(f.sessionStorage.getItem("rukh-editor-local-draft:v1"), null);
+    assert.equal(f.sessionStorage.getItem("rukh-editor-draft:owner-b"), null);
+    assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "");
+    assert.equal(f.tree.root.findAllByType("button").some((node: any) => node.children.join("") === "Continue editing"), false);
+  });
+});
+
+test("anonymous Writing remains editable when its tab storage is unavailable", async () => {
+  await withEditor({ anonymous: true, search: "" }, async f => {
+    f.sessionStorage.setItem = () => { throw new DOMException("Storage is full", "QuotaExceededError"); };
+    await f.newDocument(); await f.text("Keep this local text in memory.");
+    assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "Keep this local text in memory.");
+    assert.match(visibleAlertText(f.tree), /could not preserve.*draft.*tab/i);
+    assert.doesNotMatch(f.tree.root.findByProps({ className: "rukh-editor-save-status" }).children.join(""), /Saved in this tab/);
+    assert.equal(f.state.uploads, 0);
+  });
+});
 
 test("Writing App links the project-only conversation before navigating", async () => {
   await withEditor({}, async f => {

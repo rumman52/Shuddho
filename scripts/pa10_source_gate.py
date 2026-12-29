@@ -25,8 +25,10 @@ class SourceGateError(ValueError):
     """The dispatched source has not met the read-only staging entry gate."""
 
 
-def require_qualified_source(branch: object, runs: object, jobs: object, sha: str, *, require_protected: bool = True) -> int:
-    """Return the qualified push workflow run ID, or reject incomplete evidence."""
+def require_current_main(branch: object, sha: str, *, require_protected: bool = True) -> str:
+    """Return the exact current-main SHA without inspecting CI runs or jobs."""
+    if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{40}", sha) is None:
+        raise SourceGateError("invalid source SHA")
     if not isinstance(branch, dict) or branch.get("name") != "main":
         raise SourceGateError("main branch identity could not be confirmed")
     commit = branch.get("commit")
@@ -34,6 +36,12 @@ def require_qualified_source(branch: object, runs: object, jobs: object, sha: st
         raise SourceGateError("dispatched revision is not the current main head")
     if require_protected and branch.get("protected") is not True:
         raise SourceGateError("native main branch protection is not enabled")
+    return sha
+
+
+def require_qualified_source(branch: object, runs: object, jobs: object, sha: str, *, require_protected: bool = True) -> int:
+    """Return the qualified push workflow run ID, or reject incomplete evidence."""
+    require_current_main(branch, sha, require_protected=require_protected)
     if not isinstance(runs, dict) or type(runs.get("total_count")) is not int:
         raise SourceGateError("CI workflow results unavailable")
     records = runs.get("workflow_runs")
@@ -84,7 +92,7 @@ def require_qualified_source(branch: object, runs: object, jobs: object, sha: st
 
 
 def inspect_source(repository: str, sha: str, token: str, *, ci_only: bool = False) -> tuple[int | None, int]:
-    if repository != REPOSITORY or re.fullmatch(r"[0-9a-f]{40}", sha) is None or not token:
+    if repository != REPOSITORY or not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{40}", sha) is None or not token:
         raise SourceGateError("invalid repository, source SHA, or missing GitHub token")
     # The CI-only workflow job is paired with a required live ruleset audit.
     rule_id = None if ci_only else inspect_repository(repository, token)

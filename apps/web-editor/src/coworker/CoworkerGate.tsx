@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { type Session } from "@supabase/supabase-js";
+import { isLegacyRecovery } from "@rukh/auth/location";
 import { getRukhAuthClient } from "@rukh/auth";
 import { RukhCompanionMark } from "./CoworkerWelcome";
 import CoworkerEntry from "./CoworkerEntry";
 import CoworkerWorkspace from "./CoworkerWorkspace";
 import { CoworkerClient } from "./client";
+import { authFailureCode, authFailureMessage } from "./authFeedback";
 import { authCallbackError, authDestination, authModeFromPath, authPageUrl, safeAuthReturnTo, type AuthMode } from "./authNavigation";
 
 const ENTRY_DRAFT_STORAGE_KEY = "rukh-coworker-entry-draft:v1";
@@ -28,10 +30,20 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
     () => authClientFactory(import.meta.env.VITE_SUPABASE_URL, import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY),
     [authClientFactory],
   );
-  const [initialLocation] = useState(browserLocation);
-  const [initialCallbackError] = useState(() => authCallbackError(initialLocation.pathname, initialLocation.search, initialLocation.hash));
-  const initialMode = authModeFromPath(initialLocation.pathname);
-  const [destination, setDestination] = useState(() => authDestination(initialLocation.pathname, initialLocation.search, initialLocation.origin));
+  const [{ initialMode, initialCallbackError, initialDestination, codeCallback, legacyRecovery }] = useState(() => {
+    const { pathname, search, hash, origin } = browserLocation();
+    const initialMode = authModeFromPath(pathname);
+    const initialCallbackError = authCallbackError(pathname, search, hash);
+    const callbackPath = pathname.replace(/\/+$/, "") === "/auth/callback" || initialMode === "recovery";
+    return {
+      initialMode, initialCallbackError, legacyRecovery: isLegacyRecovery({ pathname, search, hash }),
+      initialDestination: authDestination(pathname, search, origin),
+      codeCallback: callbackPath && !initialCallbackError && new URLSearchParams(search).has("code"),
+    };
+  });
+  const [destination, setDestination] = useState(initialDestination);
+  const exchange = useRef<Promise<boolean> | null>(null);
+  const titleRef = useRef<HTMLHeadingElement>(null);
   const destinationRef = useRef(destination);
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(Boolean(auth));
@@ -44,7 +56,7 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(initialCallbackError ?? "");
   const [notice, setNotice] = useState("");
-  const [outcome, setOutcome] = useState<AuthOutcome | null>(initialCallbackError ? { kind: "link-error" } : null);
+  const [outcome, setOutcome] = useState<AuthOutcome | null>(initialCallbackError && initialMode !== "signin" ? { kind: "link-error" } : null);
   const [recoveryReady, setRecoveryReady] = useState(false);
   const recoveryReadyRef = useRef(false);
   const [resendAfter, setResendAfter] = useState(0);
@@ -97,9 +109,10 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
   }
   function returnToWorkspace(next: Session) {
     const location = browserLocation();
-    if (activeAuthFlow.current || authModeFromPath(location.pathname)) {
-      const target = safeAuthReturnTo(destinationRef.current, location.origin);
-      if (target.split("?", 1)[0] === "/writing" || target.split("?", 1)[0] === "/workspaces") {
+    const conversationPath = /^\/coworker\/conversations\/[A-Za-z0-9_-]{1,128}\/?$/.test(location.pathname);
+    if (activeAuthFlow.current || authModeFromPath(location.pathname) || conversationPath) {
+      const target = safeAuthReturnTo(conversationPath ? location.pathname + location.search : destinationRef.current, location.origin);
+      if (legacyRecovery || target.split("?", 1)[0] === "/writing" || target.split("?", 1)[0] === "/workspaces") {
         setRedirecting(true);
         window.location.replace(target);
         return;
@@ -118,7 +131,7 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
     setEntryError("");
     acceptSession(next);
   }
-  const authReturnUrl = () => new URL(safeAuthReturnTo(destinationRef.current, browserLocation().origin), browserLocation().origin).href;
+  const authReturnUrl = () => new URL(authPageUrl("callback", destinationRef.current), browserLocation().origin).href;
   const recoveryReturnUrl = () => new URL(authPageUrl("recovery", destinationRef.current), browserLocation().origin).href;
 
   const client = useMemo(() => auth && session ? new CoworkerClient(
@@ -131,7 +144,9 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
 
   useEffect(() => {
     mounted.current = true;
-    if (initialCallbackError) window.history?.replaceState({}, "", authPageUrl(initialMode ?? "signin", destinationRef.current));
+    if (initialCallbackError || (!auth && codeCallback)) {
+      window.history?.replaceState({}, "", authPageUrl(initialMode ?? "signin", destinationRef.current));
+    }
     return () => { mounted.current = false; operation.current++; operationPending.current = false; };
   }, []);
   useEffect(() => {
@@ -149,7 +164,26 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
     if (!auth) { setLoading(false); return; }
     let alive = true;
     let observedSession = false;
-    auth.auth.getSession().then(({ data, error: failure }) => {
+    // Preserve the single SDK client and subscription. StrictMode can replay
+    // effects, but a provider code can only be redeemed once. Never store it.
+    if (codeCallback && !exchange.current) {
+      const query = new URLSearchParams(browserLocation().search);
+      const code = query.get("code");
+      const flowId = query.get("sb_flow_id");
+      window.history.replaceState({}, "", authPageUrl(initialMode ?? "signin", destinationRef.current));
+      exchange.current = code && query.getAll("code").length === 1 && query.getAll("sb_flow_id").length <= 1
+        ? auth.auth.exchangeCodeForSession(code, flowId === null ? undefined : { flowId })
+          .then(({ data, error }) => !error && Boolean(data.session)).catch(() => false)
+        : Promise.resolve(false);
+    }
+    if (exchange.current) {
+      exchange.current.then(ok => {
+        if (!alive || observedSession || ok) return;
+        setLoading(false);
+        setError("This link could not be verified. Use the browser where you started, or request a new link.");
+        if (initialMode === "recovery") setOutcome({ kind: "link-error" });
+      });
+    } else auth.auth.getSession().then(({ data, error: failure }) => {
       if (!alive || observedSession) return;
       acceptSession(failure ? null : data.session);
       setLoading(false);
@@ -166,13 +200,18 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
         setEntryError("Sign-in could not be reached. Please try again.");
         setError("Sign-in could not be reached. Please try again.");
       }
+    }).finally(() => {
+      // The SDK clears valid implicit fragments. Also clear rejected legacy links.
+      if (alive && legacyRecovery && isLegacyRecovery(window.location)) {
+        window.history.replaceState({}, "", authPageUrl("recovery", destinationRef.current));
+      }
     });
     const { data } = auth.auth.onAuthStateChange((event, next) => {
-      if (!alive) return;
+      if (!alive || (codeCallback && event === "INITIAL_SESSION")) return;
       observedSession = true;
       acceptSession(next);
       setLoading(false);
-      if (event === "PASSWORD_RECOVERY" && next) {
+      if (event === "PASSWORD_RECOVERY" && next && modeRef.current === "recovery") {
         invalidateOperation();
         modeRef.current = "recovery";
         recoveryReadyRef.current = true;
@@ -185,6 +224,7 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
         clearPasswords();
         setAuthOpen(true);
       } else if (event === "SIGNED_OUT") {
+        rememberDestination();
         invalidateOperation();
         recoveryReadyRef.current = false;
         setRecoveryReady(false);
@@ -210,6 +250,38 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
     } catch { /* Session storage is optional; the in-memory draft remains available. */ }
   }, [draft, session?.user.id]);
 
+  useEffect(() => {
+    if (!authOpen) return;
+    titleRef.current?.focus({ preventScroll: true });
+  }, [authOpen, loading, mode, outcome]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    function restorePage() {
+      const next = authModeFromPath(browserLocation().pathname);
+      if (!next && !authOpen && !activeAuthFlow.current) return;
+      rememberDestination();
+      if (session && next && next !== "recovery") {
+        returnToWorkspace(session);
+        return;
+      }
+      invalidateOperation();
+      clearPasswords();
+      recoveryReadyRef.current = false;
+      setRecoveryReady(false);
+      setOutcome(null);
+      setNotice("");
+      setError("");
+      setEntryError("");
+      modeRef.current = next ?? "signin";
+      setMode(modeRef.current);
+      activeAuthFlow.current = Boolean(next);
+      setAuthOpen(Boolean(next));
+    }
+    window.addEventListener?.("popstate", restorePage);
+    return () => window.removeEventListener?.("popstate", restorePage);
+  }, [authOpen, session]);
+
   function changeMode(next: AuthMode) {
     invalidateOperation();
     modeRef.current = next;
@@ -222,7 +294,9 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
     setOutcome(null);
     setAuthOpen(true);
     activeAuthFlow.current = true;
-    window.history?.replaceState({}, "", authPageUrl(next, destinationRef.current));
+    const path = authPageUrl(next, destinationRef.current);
+    if (legacyRecovery) { window.location.replace(path); return; }
+    if (path !== browserLocation().pathname + browserLocation().search) window.history?.pushState({}, "", path);
   }
   function openAuth(next: AuthMode = "signin") {
     rememberDestination();
@@ -233,16 +307,7 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
         : "Sign-in is not configured for this deployment. Your draft has not been sent.");
       if (next === "signin" && projects) return;
     }
-    invalidateOperation();
-    modeRef.current = next;
-    setMode(next);
-    setError("");
-    setNotice("");
-    setOutcome(null);
-    clearPasswords();
-    activeAuthFlow.current = true;
-    setAuthOpen(true);
-    if (next === "signup") window.history?.replaceState({}, "", authPageUrl(next, destinationRef.current));
+    changeMode(next);
   }
   function requestFirstMessage() {
     if (!draft.trim() || loading) return;
@@ -295,7 +360,7 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
       const { error } = await auth.auth.signInWithOAuth({ provider: "google", options: { redirectTo: authReturnUrl() } });
       if (error) throw error;
     } catch (failure) {
-      if (isCurrent(id)) setError(failure instanceof Error ? failure.message : "Google sign-in could not start. Please use email instead.");
+      if (isCurrent(id)) setError("Google sign-in could not start. Try again or use email.");
     } finally { endOperation(id); }
   }
   async function submit(event: FormEvent) {
@@ -309,7 +374,7 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
     const id = startOperation();
     if (id === null) return;
     const submittedMode = mode;
-    const submittedEmail = email.trim();
+    const submittedEmail = email.trim().toLowerCase();
     if (submittedMode === "reset" || submittedMode === "confirm") startCooldown();
     try {
       if (submittedMode === "reset") {
@@ -342,13 +407,24 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
         const { error, data } = await auth.auth.signInWithPassword({ email: submittedEmail, password });
         if (error) throw error;
         if (isCurrent(id) && data?.session) returnToWorkspace(data.session);
+        else if (isCurrent(id)) { clearPasswords(); setError("Sign-in could not finish. Please try again."); }
       }
     } catch (failure) {
       if (isCurrent(id)) {
-        setError(failure instanceof Error ? failure.message : "Account access could not finish. Please try again.");
-        const code = typeof failure === "object" && failure && "code" in failure ? failure.code : null;
-        if (code === "email_not_confirmed" || (submittedMode === "recovery" && ["otp_expired", "session_not_found", "refresh_token_not_found"].includes(String(code)))) {
-          clearPasswords();
+        clearPasswords();
+        const code = authFailureCode(failure);
+        if ((submittedMode === "signup" || submittedMode === "confirm") &&
+            ["user_already_exists", "email_exists", "user_not_found"].includes(code)) {
+          setOutcome({ kind: "signup", email: submittedEmail });
+          startCooldown();
+          return;
+        }
+        if (submittedMode === "reset" && code === "user_not_found") {
+          setOutcome({ kind: "reset", email: submittedEmail });
+          return;
+        }
+        setError(authFailureMessage(failure));
+        if (code === "email_not_confirmed" || (submittedMode === "recovery" && ["otp_expired", "session_not_found", "refresh_token_not_found"].includes(code))) {
           recoveryReadyRef.current = false;
           setRecoveryReady(false);
           setOutcome({ kind: "link-error" });
@@ -367,17 +443,28 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
       if (error) throw error;
       if (isCurrent(id)) { startCooldown(); setNotice("A new link has been requested. Check your inbox and spam folder."); }
     } catch (failure) {
-      if (isCurrent(id)) { startCooldown(); setError(failure instanceof Error ? failure.message : "A new email could not be requested. Please try again."); }
+      if (isCurrent(id)) {
+        startCooldown();
+        if (["user_already_exists", "email_exists", "user_not_found"].includes(authFailureCode(failure))) {
+          setNotice("If your account is eligible, check your inbox and spam folder.");
+        } else setError(authFailureMessage(failure));
+      }
     } finally { endOperation(id); }
   }
 
+  if (loading && authOpen) return <p className="cw-loading" role="status">Checking your account…</p>;
   if (redirecting) return <p className="cw-loading" role="status">Opening your workspace…</p>;
   if (session && client && mode !== "recovery" && !authOpen) {
     return <CoworkerWorkspace key={session.user.id} client={client} email={session.user.email ?? "Your account"}
       initialDraft={draft} onInitialDraftChange={setDraft}
       signOut={async () => {
+        const id = operation.current;
         const { error } = await auth!.auth.signOut({ scope: "local" });
-        if (error) throw error;
+        // Auth events may establish a newer session before this request settles.
+        // Only its original owner scope may apply the fallback local cleanup.
+        if (!isCurrent(id)) return;
+        if (error) throw new Error("Sign-out could not finish. Check your connection and try again.");
+        rememberDestination();
         acceptSession(null);
         setNotice(""); setEntryError(""); setAuthOpen(false);
       }} />;
@@ -389,7 +476,7 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
     const emailSent = outcome?.kind === "signup" || outcome?.kind === "reset";
     const title = emailSent ? "Check your inbox" : linkError ? "Let’s get you a new link" : outcome?.kind === "password-saved" ? "Password updated"
       : mode === "signup" ? "Create your account" : mode === "reset" ? "Reset your password" : mode === "recovery" ? "Choose a new password" : mode === "confirm" ? "Confirm your email" : "Welcome back";
-    const description = emailSent ? (outcome.kind === "signup" ? "Follow the confirmation link to finish creating your account." : "If this address has an account, a password reset link is on its way.")
+    const description = emailSent ? (outcome.kind === "signup" ? "If your address is eligible, follow the confirmation link in this browser to finish creating your account." : "If this address has an account, a password reset link is on its way.")
       : linkError ? "Account links can expire or be used only once. Request a fresh link below."
       : outcome?.kind === "password-saved" ? "Your account is ready. Continue to your workspace."
       : mode === "signup" ? `Create an account to open ${destinationName === "Coworker" ? "your personal AI workspace" : destinationName}.`
@@ -412,10 +499,9 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
         {mode !== "recovery" && <button type="button" className="rukh-login-back" disabled={busy} onClick={closeAuth}>← Back to {destinationName}</button>}
         <div className="rukh-login-form-content">
           <div className="rukh-login-mobile-brand"><RukhCompanionMark /><strong>rukh AI</strong></div>
-          <h2 id="rukh-login-title" tabIndex={-1}>{title}</h2>
+          <h2 ref={titleRef} id="rukh-login-title" tabIndex={-1}>{title}</h2>
           <p id="rukh-login-description">{description}</p>
           {!auth && <div className="rukh-login-unavailable" role="alert"><strong>Account access is temporarily unavailable.</strong><p>Sign-in is not configured for this deployment. Your information has not been sent. You can return to the workspace and try again later.</p></div>}
-          {loading && <p role="status">Checking your account…</p>}
           {emailSent && <section className="rukh-login-confirmation" aria-label="Email link requested">
             <p>Check <strong><bdi>{outcome.email}</bdi></strong> and your spam folder.</p>
             <button type="button" className="cw-primary rukh-login-submit" onClick={() => void resend()} disabled={unavailable || remainingSeconds > 0}>{busy ? "Requesting…" : remainingSeconds > 0 ? `Resend email in ${remainingSeconds}s` : "Resend email"}</button>
@@ -436,7 +522,7 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
               <div className="rukh-login-divider"><span>or use email</span></div>
             </>}
             <form aria-label="Account access" aria-describedby="rukh-login-description" aria-busy={busy} onSubmit={submit}>
-              {mode !== "recovery" && <label htmlFor="rukh-login-email">Email address<input id="rukh-login-email" type="email" autoComplete="email" placeholder="you@example.com" required maxLength={254} value={email} onChange={event => setEmail(event.target.value)} disabled={busy || !auth} autoFocus /></label>}
+              {mode !== "recovery" && <label htmlFor="rukh-login-email">Email address<input id="rukh-login-email" type="email" autoComplete="email" placeholder="you@example.com" required maxLength={254} value={email} onChange={event => setEmail(event.target.value)} disabled={busy || !auth} /></label>}
               {(mode === "signin" || mode === "signup" || mode === "recovery") && <div className="rukh-login-password-group">
                 <label htmlFor="rukh-login-password">{mode === "recovery" ? "New password" : "Password"}</label>
                 <span className="rukh-login-password-field">

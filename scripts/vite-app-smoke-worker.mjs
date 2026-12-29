@@ -109,7 +109,7 @@ const apps = [
 const bilingualDraft = "A local draft. বাংলা খসড়া।";
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 
-async function visibleSurface(page, kind) {
+async function visibleSurface(page, kind, writingDraftExists = false) {
   if (kind === "home") {
     await page.getByRole("heading", { name: "Think clearly. Move work forward.", exact: true }).waitFor();
     await page.getByRole("link", { name: "Open Writing Assistant", exact: true }).waitFor();
@@ -121,10 +121,14 @@ async function visibleSurface(page, kind) {
     // Keep the draft local: never activate the sign-in/send button.
   } else {
     await page.getByRole("heading", { name: "Documents", exact: true }).waitFor();
-    await page.getByRole("button", { name: "New document", exact: true }).first().click();
+    if (writingDraftExists) await page.getByRole("button", { name: "Continue editing", exact: true }).click();
+    else await page.getByRole("button", { name: "New document", exact: true }).first().click();
     const editor = page.getByRole("textbox", { name: "Bangla editor", exact: true });
-    await editor.fill(bilingualDraft);
-    assert.equal(await editor.inputValue(), bilingualDraft);
+    await editor.waitFor({ state: "visible" });
+    if (!writingDraftExists) await editor.fill(bilingualDraft);
+    assert.equal(await editor.inputValue(), bilingualDraft, writingDraftExists
+      ? "Restored Writing draft must match the saved bilingual text" : "Fresh Writing input must match the bilingual text");
+    await page.getByText("Saved in this tab", { exact: true }).waitFor();
     assert.match(await editor.getAttribute("placeholder"), /বাংলা/);
     await page.waitForFunction(() => document.querySelector('[aria-label="Word count"]')?.textContent?.trim() === "5 words");
   }
@@ -252,13 +256,15 @@ try {
             evidence.assetErrors.push(`${request.failure()?.errorText} ${new URL(request.url()).pathname}`);
           }
         });
+        let writingDraftExists = false;
         for (let index = 0; index < app.routes.length; index++) {
           const response = await page.goto(base + app.routes[index], { waitUntil: "load", timeout: 30000 });
           assert.equal(response.status(), 200);
-          await visibleSurface(page, app.kinds[index]);
+          await visibleSurface(page, app.kinds[index], writingDraftExists);
+          if (app.kinds[index] === "writing") writingDraftExists = true;
           const reloaded = await page.reload({ waitUntil: "load", timeout: 30000 });
           assert.equal(reloaded.status(), 200);
-          await visibleSurface(page, app.kinds[index]);
+          await visibleSurface(page, app.kinds[index], writingDraftExists);
           evidence.routes.push(app.routes[index]);
         }
         const token = randomUUID();

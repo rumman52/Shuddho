@@ -1,3 +1,32 @@
+const LOCAL_DRAFT_KEY = "rukh-editor-local-draft:v1";
+const LOCAL_DRAFT_MAX_BYTES = 1024 * 1024;
+// A one-byte control character can expand to six JSON characters (\u0000).
+const LOCAL_DRAFT_MAX_SERIALIZED_CHARS = LOCAL_DRAFT_MAX_BYTES * 6 + JSON.stringify({ version: 1, text: "" }).length;
+
+export function readLocalEditorDraft(storage) {
+  const raw = storage.getItem(LOCAL_DRAFT_KEY);
+  if (!raw || raw.length > LOCAL_DRAFT_MAX_SERIALIZED_CHARS) return null;
+  let value;
+  try { value = JSON.parse(raw); } catch { return null; }
+  if (!value || value.version !== 1 || typeof value.text !== "string"
+    || Object.keys(value).some(key => key !== "version" && key !== "text")
+    || new TextEncoder().encode(value.text).byteLength > LOCAL_DRAFT_MAX_BYTES) return null;
+  return value.text;
+}
+
+export function writeLocalEditorDraft(storage, text) {
+  if (typeof text !== "string" || new TextEncoder().encode(text).byteLength > LOCAL_DRAFT_MAX_BYTES) {
+    throw new Error("The local draft is too large to preserve in this tab.");
+  }
+  if (!text.trim()) { clearLocalEditorDraft(storage); return; }
+  // Local recovery never contains workspace IDs, saved-copy claims or tokens.
+  storage.setItem(LOCAL_DRAFT_KEY, JSON.stringify({ version: 1, text }));
+}
+
+export function clearLocalEditorDraft(storage) {
+  storage.removeItem(LOCAL_DRAFT_KEY);
+}
+
 export function editorDraftStorageKey(userId) {
   return `rukh-editor-draft:${userId}`;
 }

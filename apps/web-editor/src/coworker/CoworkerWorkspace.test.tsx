@@ -5,6 +5,81 @@ import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import CoworkerWorkspace, { TaskResult } from "./CoworkerWorkspace";
 import { WorkspaceError, type Artifact, type CoworkerClient, type CoworkerTask, type WorkspaceManifest } from "./client";
 
+for (const destination of ["Recent chats", "browser history"] as const) {
+test(`a saved conversation opens through ${destination} after starting a new chat`, async () => {
+  const previousWindow = globalThis.window;
+  const popstateListeners = new Set<EventListener>();
+  const location = { origin: "https://rukh.test", pathname: "/coworker", search: "?view=projects",
+    get href() { return this.origin + this.pathname + this.search; } };
+  const move = (_state: unknown, _title: string, value?: string | URL | null) => {
+    if (!value) return;
+    const next = new URL(String(value), location.origin);
+    location.pathname = next.pathname; location.search = next.search;
+  };
+  globalThis.window = {
+    location, history: { pushState: move, replaceState: move },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    addEventListener(name: string, listener: EventListener) { if (name === "popstate") popstateListeners.add(listener); },
+    removeEventListener(name: string, listener: EventListener) { if (name === "popstate") popstateListeners.delete(listener); },
+    requestAnimationFrame: (callback: FrameRequestCallback) => setTimeout(() => callback(0), 0) as unknown as number,
+    cancelAnimationFrame: (id: number) => clearTimeout(id),
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  } as unknown as Window & typeof globalThis;
+  const now = "2026-12-26T00:00:00Z";
+  const conversation = { id: "44444444-4444-4444-8444-444444444444", title: "Saved launch plan",
+    message_sequence: 1, created_at: now, updated_at: now };
+  const secondConversation = { ...conversation, id: "55555555-5555-4555-8555-555555555555", title: "Saved follow-up" };
+  const client = {
+    me: async () => ({ account_id: "account-test", workspace_name: "Test", preferences: {},
+      usage: { tasks_today: 0 }, limits: { daily_tasks: 10, upload_bytes: 1024 } }),
+    list: async () => ({ tasks: [] }), documents: async () => ({ documents: [] }),
+    skills: async () => ({ skills: [], upload_formats: [] }), projects: async () => ({ items: [] }),
+    conversations: async () => ({ items: [conversation, secondConversation] }),
+    conversationHistory: async (id: string) => ({ items: [{ id: "message-" + id, conversation_id: id,
+      sequence: 1, text: id === conversation.id ? "Retained launch details" : "Retained follow-up details",
+      selected_sources: [], resource_links: [], created_at: now }] }),
+    conversationActivityHistory: async () => ({ items: [] }),
+    workspaceManifest: async () => ({ schema_version: 1, workspace_id: "workspace-test", workspace_name: "Workspace",
+      documents: [], artifacts: [], memory: [], revision_sha256: "a".repeat(64),
+      truncated: { documents: false, artifacts: false, memory: false } }),
+    memory: async () => ({ enabled: false, facts: [] }),
+  } as unknown as CoworkerClient;
+  let tree: ReactTestRenderer | undefined;
+  try {
+    await act(async () => { tree = create(<CoworkerWorkspace client={client} email="test@example.test" signOut={async () => undefined} />); });
+    await act(async () => tree!.root.findByProps({ className: "rukh-design-new" }).props.onClick());
+    assert.equal(tree!.root.findAllByProps({ "aria-label": "Conversation messages" }).length, 0);
+    await act(async () => tree!.root.findByProps({ "aria-label": "Primary workspace navigation" })
+      .findAllByType("button").find(button => button.children.includes("Projects"))!.props.onClick());
+    if (destination === "Recent chats") {
+      await act(async () => tree!.root.findByProps({ "aria-label": "Recent chats" })
+        .findAllByType("button").find(button => button.children.includes(conversation.title))!.props.onClick());
+    } else {
+      await act(async () => {
+        location.search = "?conversation=" + conversation.id;
+        for (const listener of popstateListeners) listener(new Event("popstate"));
+      });
+    }
+    assert.ok(tree!.root.findAllByType("p").some(node => node.children.includes("Retained launch details")), "the selected saved conversation must reopen");
+    assert.equal(new URLSearchParams(location.search).get("conversation"), conversation.id);
+    if (destination === "browser history") {
+      // Back/Forward between two chats keeps the same top-level workspace view.
+      await act(async () => {
+        location.search = "?conversation=" + secondConversation.id;
+        for (const listener of popstateListeners) listener(new Event("popstate"));
+      });
+      assert.ok(tree!.root.findAllByType("p").some(node => node.children.includes("Retained follow-up details")));
+      assert.equal(tree!.root.findAllByType("p").some(node => node.children.includes("Retained launch details")), false);
+      assert.equal(new URLSearchParams(location.search).get("conversation"), secondConversation.id);
+    }
+  } finally {
+    if (tree) await act(async () => tree!.unmount());
+    globalThis.window = previousWindow;
+  }
+});
+}
+
 test("Projects view uses the approved sidebar, recent chats, account footer and Activity & context control", async () => {
   const previousWindow = globalThis.window;
   const location = { origin: "https://rukh.test", pathname: "/coworker", search: "?view=projects" };

@@ -1334,6 +1334,29 @@ def test_cancelled_provider_persists_interrupted_reply_without_readmission(conta
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("first,second", [("ordinary", "stream"), ("stream", "ordinary")])
+def test_reply_replays_across_protocols_when_mode_parameter_changes(container, first, second):
+    service, model, owner, conversation, message = setup(container)
+    if first == "stream":
+        model = StreamModel()
+        service.model = model
+    args = (owner, conversation["id"], message["id"], 1)
+    async def call(protocol, mode):
+        if protocol == "ordinary":
+            return await service.reply(*args, reply_mode=mode)
+        claim, queue = await service.prepare_stream(*args, reply_mode=mode)
+        events = [event async for event in service.stream_events(claim, queue)]
+        return events[-1][1]
+    async def exercise():
+        original = await call(first, "premium")
+        replay = await call(second, "free")
+        return original, replay
+    original, replay = asyncio.run(exercise())
+    assert original["state"] == "completed"
+    assert replay == original
+    assert model.calls == 1
+
+
 @pytest.mark.parametrize("stream", [True, False])
 def test_deepseek_auth_failure_refunds_only_this_claim_and_replays(container, stream):
     import httpx

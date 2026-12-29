@@ -1,6 +1,7 @@
 import { lazy, Suspense } from "react";
 import RukhHome from "./RukhHome";
 import PolicyPage from "./PolicyPage";
+import NotFoundPage from "./NotFoundPage";
 import "./rukh-home.css";
 import { getWorkspaceAppRoute } from "./appRoutes.mjs";
 import "./coworker/workspace.css";
@@ -21,6 +22,7 @@ export default function WorkspaceShell() {
   );
 
   if (route === "policy") return <PolicyPage kind={typeof window !== "undefined" && window.location.pathname.replace(/\/+$/, "") === "/privacy" ? "privacy" : "terms"} />;
+  if (route === "not-found") return <NotFoundPage />;
 
   if (route === "coworker") {
     return (
