@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import time
@@ -23,6 +24,13 @@ from services.api.shuddho_api.llm_provider import DEFAULT_DEEPSEEK_MODEL, LlmPro
 DEEPSEEK_ENDPOINT = "https://api.deepseek.com/chat/completions"
 MAX_RESPONSE_BYTES = 1_048_576
 DEFAULT_MAX_OUTPUT_TOKENS = 4096
+
+
+def log_deepseek_rejection(status: int, *, stream: bool) -> None:
+    # Never log exception strings, request headers, prompts or response bodies.
+    logging.getLogger("shuddho.deepseek").warning(
+        "DeepSeek request rejected status=%d streaming=%s", status, stream,
+    )
 
 
 class ResponseTooLarge(ValueError):
@@ -71,6 +79,7 @@ async def _post_review(
                 json=payload,
             ) as response:
                 if response.status_code != 200:
+                    log_deepseek_rejection(response.status_code, stream=False)
                     # Status and retry metadata suffice; never retain provider
                     # error bodies, which may echo request content.
                     headers = {}

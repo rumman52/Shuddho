@@ -826,6 +826,29 @@ class Repository(DocumentLifecycleRepository):
                 )
             return len(rows)
 
+    def has_live_worker(self) -> bool:
+        """Cheap readiness signal only. Release checks still use the full inventory."""
+        settings = self.settings
+        if not settings.source_revision or settings.chat_provider not in {"deepseek", "gemma"}:
+            return False
+        model = settings.deepseek_model if settings.chat_provider == "deepseek" else settings.gemma_model
+        with self.sessions() as db:
+            # Use database time in PostgreSQL so a concurrent heartbeat from
+            # another process is not compared with an older client timestamp.
+            now = func.statement_timestamp() if db.get_bind().dialect.name == "postgresql" else utcnow()
+            return db.scalar(select(WorkerInstance.id).where(
+                WorkerInstance.task_queue == settings.task_queue,
+                WorkerInstance.state == "running",
+                WorkerInstance.source_revision == settings.source_revision,
+                WorkerInstance.drain_requested_at.is_(None),
+                WorkerInstance.drained_at.is_(None),
+                WorkerInstance.model_provider == settings.chat_provider,
+                WorkerInstance.model_id == model,
+                WorkerInstance.heartbeat_at.between(
+                    now - timedelta(seconds=WORKER_HEARTBEAT_TTL_SECONDS), now,
+                ),
+            ).limit(1)) is not None
+
     def worker_inventory(self, *, task_queue: str | None = None) -> list[dict]:
         with self.sessions() as db:
             stmt = select(WorkerInstance).order_by(WorkerInstance.started_at.desc())

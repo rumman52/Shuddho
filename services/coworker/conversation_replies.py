@@ -9,7 +9,7 @@ import httpx
 from sqlalchemy import select
 from starlette.concurrency import run_in_threadpool
 
-from services.api.shuddho_api.llm_deepseek import DEEPSEEK_ENDPOINT, _post_review
+from services.api.shuddho_api.llm_deepseek import DEEPSEEK_ENDPOINT, _post_review, log_deepseek_rejection
 from .errors import CoworkerError
 from .access_policy import EntitlementDecision, require_chat_access, resolve_entitlement
 from .conversation_context import require_current_selected_sources
@@ -95,6 +95,7 @@ class PreparedReply:
     messages: list[dict] | None = None
     model: object | None = None
     lane: str = "legacy"
+    owner_day: tuple[str, str] | None = None
 
 
 class ReplyEventQueue(asyncio.Queue):
@@ -124,6 +125,10 @@ class ReplyEventQueue(asyncio.Queue):
             self.put_nowait(item)
 
 
+class _ProviderAuthenticationError(ValueError):
+    message = "The AI provider rejected the server credential. Contact the workspace administrator."
+
+
 class DeepSeekReplyModel:
     def __init__(self, settings, transport=None):
         self.settings, self.transport = settings, transport
@@ -134,6 +139,8 @@ class DeepSeekReplyModel:
             "stream": False, "thinking": {"type": "disabled"},
             "max_tokens": MAX_OUTPUT_TOKENS, "temperature": 0.4,
         }, self.settings.deepseek_api_key, min(60, self.settings.model_timeout_seconds), self.transport)
+        if response.status_code == 401:
+            raise _ProviderAuthenticationError()
         if response.status_code != 200:
             raise ValueError("Provider unavailable")
         data = response.json()
@@ -192,6 +199,9 @@ class DeepSeekReplyModel:
                         json=payload,
                     ) as response:
                         if response.status_code != 200:
+                            log_deepseek_rejection(response.status_code, stream=True)
+                            if response.status_code == 401:
+                                raise _ProviderAuthenticationError()
                             raise ValueError("Provider unavailable")
                         if "text/event-stream" not in response.headers.get("content-type", "").lower():
                             raise ValueError("Unexpected provider stream")
@@ -479,7 +489,8 @@ class ConversationReplyService:
                 }
             row.plain_chat_eligible = False
             self.conversations._audit(db, owner, message_id, "conversation.reply_requested")
-            return PreparedReply(dict(row.assistant_reply), messages, model, lane)
+            owner_day = None if mode == "free" else (owner, day)
+            return PreparedReply(dict(row.assistant_reply), messages, model, lane, owner_day)
 
     def claim(self, owner, conversation_id, message_id, expected_sequence, project_id=None, *, reply_mode=None):
         """Compatibility read/claim seam; inference uses the captured prepared model."""
@@ -490,9 +501,19 @@ class ConversationReplyService:
         return await run_in_threadpool(self._prepare_reply, owner, conversation_id, message_id,
                                       expected_sequence, project_id, reply_mode=reply_mode)
 
-    def release(self, message_id, actual_tokens=None):
+    def release(self, message_id, actual_tokens=None, owner_day=None):
         with self.sessions.begin() as db:
-            settle_provider_lease(db, kind="chat", resource_id=message_id, sequence=1, actual_tokens=actual_tokens)
+            # Same lock order as admission. Use the original owner day even
+            # when provider latency or a capacity lock crosses UTC midnight.
+            if owner_day is not None:
+                self.conversations._lock_account(db, owner_day[0])
+            adjustment = settle_provider_lease(
+                db, kind="chat", resource_id=message_id, sequence=1, actual_tokens=actual_tokens,
+            )
+            if owner_day is not None and adjustment is not None:
+                daily = db.get(DailyUsage, owner_day)
+                if daily is not None:
+                    daily.allocated_tokens = max(0, daily.allocated_tokens + adjustment)
 
     def free_route_failed(self, error):
         with self.sessions.begin() as db:
@@ -620,6 +641,9 @@ class ConversationReplyService:
                     **claim_result, "state": "failed", "text": "", "sources": [],
                     "error": "The AI reply could not be completed. Send a new message to try again.",
                 }
+                if isinstance(error, _ProviderAuthenticationError):
+                    result["error"] = _ProviderAuthenticationError.message
+                    actual_tokens = 0
                 if prepared.lane == "groq_free":
                     try:
                         await run_in_threadpool(self.free_route_failed, error)
@@ -627,7 +651,10 @@ class ConversationReplyService:
                         pass
             finally:
                 try:
-                    await run_in_threadpool(self.release, message_id, actual_tokens)
+                    await run_in_threadpool(
+                        self.release, message_id, actual_tokens,
+                        prepared.owner_day if actual_tokens == 0 else None,
+                    )
                 except Exception:
                     pass
             try:
@@ -699,6 +726,9 @@ class ConversationReplyService:
             # Provider diagnostics may contain private input or credentials.
             result = {**result, "state": "failed", "text": "", "sources": [],
                 "error": "The AI reply could not be completed. Check the selected source context and send a new message to try again."}
+            if isinstance(error, _ProviderAuthenticationError):
+                result["error"] = _ProviderAuthenticationError.message
+                actual_tokens = 0
             if prepared.lane == "groq_free":
                 try:
                     await run_in_threadpool(self.free_route_failed, error)
@@ -706,7 +736,10 @@ class ConversationReplyService:
                     pass
         finally:
             try:
-                await run_in_threadpool(self.release, message_id, actual_tokens)
+                await run_in_threadpool(
+                    self.release, message_id, actual_tokens,
+                    prepared.owner_day if actual_tokens == 0 else None,
+                )
             except Exception:
                 if cancelled is None:
                     raise

@@ -14,6 +14,18 @@ LLM_STATUSES = {
 DEFAULT_GEMMA_MODEL = "gemma-4-26b-a4b-it"
 DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
 
+
+def deepseek_credential(raw: str | None) -> str:
+    """Normalize the same server-side value for Writing, Chat and worker calls."""
+    key = (raw or "").strip()
+    if key[:7].lower() == "bearer ":
+        key = key[7:].strip()
+    if (not key or key.lower() == "bearer" or not key.isascii()
+            or not key.isprintable() or any(ch.isspace() for ch in key)):
+        return ""
+    return key
+
+
 @dataclass
 class LlmProviderResult:
     suggestions: list[dict[str, Any]] = field(default_factory=list)
@@ -86,14 +98,25 @@ def _truthy(value: str | None) -> bool | None:
 def resolve_llm_config(env: dict[str, str] | None = None) -> LlmProviderConfig:
     environ = env if env is not None else os.environ
     provider = (environ.get("SHUDDHO_LLM_PROVIDER") or "deepseek").strip().lower()
-    enabled_flag = _truthy(environ.get("SHUDDHO_ENABLE_LLM"))
+    mode = environ.get("SHUDDHO_ENABLE_LLM")
+    enabled_flag = _truthy(mode)
+    if mode == "staging_cohort":
+        # Older builds parse this as false, so rollback cannot expose paid AI.
+        # The API also verifies the principal and cohort before each transport.
+        enabled_flag = (
+            provider == "deepseek"
+            and environ.get("RENDER_SERVICE_NAME") == "shuddho-api-staging"
+            and environ.get("SHUDDHO_COWORKER_ENV") == "staging"
+            and environ.get("SHUDDHO_COMPETITION_COLOCATED_WORKER") == "true"
+            and environ.get("SHUDDHO_COWORKER_COHORT_ENFORCED") == "true"
+        )
     if provider in {"disabled", "none", "off"}:
         return LlmProviderConfig(False, "disabled", "", None, False, ["llm_disabled"], "disabled")
     if provider not in {"gemma", "deepseek"}:
         return LlmProviderConfig(False, provider, "", None, False, ["unsupported_llm_provider"], "unsupported_provider")
     if provider == "deepseek":
         model = (environ.get("DEEPSEEK_MODEL") or DEFAULT_DEEPSEEK_MODEL).strip()
-        key = (environ.get("DEEPSEEK_API_KEY") or "").strip() or None
+        key = deepseek_credential(environ.get("DEEPSEEK_API_KEY")) or None
         missing_warning = "deepseek_api_key_missing"
         model_prefix = "deepseek-"
     else:

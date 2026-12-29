@@ -113,6 +113,18 @@ class PlannerFailure(CoworkerError):
         self.output_tokens = output_tokens
 
 
+def _check_planner_response(response: httpx.Response, message: str) -> None:
+    if response.status_code == 401:
+        raise PlannerFailure(
+            "planner_authentication_failed",
+            "The AI provider rejected the server credential. Contact the workspace administrator.",
+            total_tokens=0, input_tokens=0, output_tokens=0,
+        )
+    if response.status_code != 200:
+        raise PlannerFailure("planner_unavailable", message,
+                             retryable=response.status_code in {408, 429, 500, 502, 503, 504})
+
+
 class DeepSeekAgentPlanner:
     def __init__(self, settings: Settings, transport=None):
         self.settings = settings
@@ -205,9 +217,7 @@ class DeepSeekAgentPlanner:
             raise PlannerFailure("planner_connection", "The planner could not be reached.", retryable=True) from None
         except ResponseTooLarge:
             raise PlannerFailure("planner_output_limit", "The planner response exceeded its limit.") from None
-        if response.status_code != 200:
-            retryable = response.status_code in {408, 429, 500, 502, 503, 504}
-            raise PlannerFailure("planner_unavailable", "The planner is temporarily unavailable.", retryable=retryable)
+        _check_planner_response(response, "The planner is temporarily unavailable.")
 
         total_tokens = None
         input_tokens = None
@@ -261,9 +271,7 @@ class DeepSeekAgentPlanner:
             raise PlannerFailure("planner_connection", "Task brief provider unavailable.", retryable=True) from None
         except ResponseTooLarge:
             raise PlannerFailure("planner_output_limit", "Task brief response exceeded its limit.") from None
-        if response.status_code != 200:
-            raise PlannerFailure("planner_unavailable", "Task brief provider unavailable.",
-                retryable=response.status_code in {408, 429, 500, 502, 503, 504})
+        _check_planner_response(response, "Task brief provider unavailable.")
         tokens = None
         try:
             data = response.json()
@@ -323,11 +331,7 @@ class DeepSeekAgentPlanner:
             raise PlannerFailure("planner_connection", "The code proposal model could not be reached.", retryable=True) from None
         except ResponseTooLarge:
             raise PlannerFailure("planner_output_limit", "The code proposal response exceeded its limit.") from None
-        if response.status_code != 200:
-            raise PlannerFailure(
-                "planner_unavailable", "The code proposal model is temporarily unavailable.",
-                retryable=response.status_code in {408, 429, 500, 502, 503, 504},
-            )
+        _check_planner_response(response, "The code proposal model is temporarily unavailable.")
         usage_tokens = None
         try:
             data = response.json()
@@ -416,12 +420,7 @@ class DeepSeekAgentPlanner:
             raise PlannerFailure("planner_connection", "The Fly code proposal model could not be reached.", retryable=True) from None
         except ResponseTooLarge:
             raise PlannerFailure("planner_output_limit", "The Fly code proposal response exceeded its limit.") from None
-        if response.status_code != 200:
-            raise PlannerFailure(
-                "planner_unavailable",
-                "The Fly code proposal model is temporarily unavailable.",
-                retryable=response.status_code in {408, 429, 500, 502, 503, 504},
-            )
+        _check_planner_response(response, "The Fly code proposal model is temporarily unavailable.")
         usage_tokens = None
         try:
             data = response.json()
@@ -493,9 +492,7 @@ class DeepSeekAgentPlanner:
             raise PlannerFailure("planner_connection", "The planner could not be reached.", retryable=True) from None
         except ResponseTooLarge:
             raise PlannerFailure("planner_output_limit", "The planner response exceeded its limit.") from None
-        if response.status_code != 200:
-            retryable = response.status_code in {408, 429, 500, 502, 503, 504}
-            raise PlannerFailure("planner_unavailable", "The planner is temporarily unavailable.", retryable=retryable)
+        _check_planner_response(response, "The planner is temporarily unavailable.")
         total_tokens = None
         try:
             data = response.json()

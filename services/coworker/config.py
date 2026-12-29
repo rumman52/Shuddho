@@ -259,6 +259,8 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        from services.api.shuddho_api.llm_provider import deepseek_credential
+
         value = cls(
             database_url=_normalize_database_url(
                 os.getenv("SHUDDHO_COWORKER_DATABASE_URL", ""),
@@ -455,8 +457,8 @@ class Settings:
             chat_provider=os.getenv("SHUDDHO_LLM_PROVIDER", "deepseek").strip().lower(),
             gemma_model=os.getenv("GEMMA_MODEL", "gemma-4-26b-a4b-it"),
             gemma_api_key=os.getenv("GOOGLE_API_KEY", ""),
-            deepseek_model=os.getenv("DEEPSEEK_MODEL", "deepseek-flash"),
-            deepseek_api_key=os.getenv("DEEPSEEK_API_KEY", ""),
+            deepseek_model=(os.getenv("DEEPSEEK_MODEL") or "deepseek-flash").strip(),
+            deepseek_api_key=deepseek_credential(os.getenv("DEEPSEEK_API_KEY")),
             access_policy_enabled=os.getenv("SHUDDHO_ACCESS_POLICY_ENABLED", "false").lower() == "true",
             chat_tier_routing_enabled=os.getenv("SHUDDHO_CHAT_TIER_ROUTING_ENABLED", "false").lower() == "true",
             entitlement_source=os.getenv("SHUDDHO_ENTITLEMENT_SOURCE", "").strip(),

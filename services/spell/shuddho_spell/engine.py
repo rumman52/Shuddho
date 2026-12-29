@@ -460,12 +460,20 @@ def _build_reverse_confusions() -> dict[str, tuple[str, ...]]:
 
 
 def _build_reverse_correction_map(correction_map: dict[str, str]) -> dict[str, tuple[str, ...]]:
-    reverse_map: dict[str, list[str]] = {}
+    # Most entries are one-to-one. Keep the final tuple immediately instead
+    # of building a second 95k-entry dictionary of mostly singleton lists.
+    reverse_map: dict[str, tuple[str, ...]] = {}
+    collisions: dict[str, list[str]] = {}
     for source, target in correction_map.items():
-        reverse_map.setdefault(target, [])
-        if source not in reverse_map[target]:
-            reverse_map[target].append(source)
-    return {key: tuple(values) for key, values in reverse_map.items()}
+        if target not in reverse_map:
+            reverse_map[target] = (source,)
+        else:
+            if target not in collisions:
+                collisions[target] = list(reverse_map[target])
+            collisions[target].append(source)
+    for target, sources in collisions.items():
+        reverse_map[target] = tuple(sources)
+    return reverse_map
 
 
 REVERSE_BANGLA_CONFUSIONS = _build_reverse_confusions()
