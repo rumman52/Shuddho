@@ -3,15 +3,26 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlunparse
 
 
-def _optional_limit(name: str, default: int) -> int:
+def _chat_key(name: str) -> str:
+    """Reject malformed credentials before reserving a provider slot."""
+    key = os.getenv(name, "").strip()
+    if key[:7].lower() == "bearer ":
+        key = key[7:].strip()
+    if key.lower() == "bearer" or not key.isascii() or not key.isprintable() or any(c.isspace() for c in key):
+        return ""
+    return key
+
+
+def _optional_limit(name: str, default: int, *, invalid: int = 0) -> int:
     try:
         return int(os.getenv(name, str(default)))
     except (TypeError, ValueError):
-        return 0
+        return invalid
 
 
 def enabled() -> bool:
@@ -126,7 +137,7 @@ class Settings:
     negotiation_proposal_promotion_enabled: bool = False
     agent_linkedin_proposals_enabled: bool = False
     cohort_enforced: bool = False
-    cohort_account_ids: frozenset[str] = field(default_factory=frozenset)
+    cohort_account_ids: frozenset[str] = field(default_factory=frozenset, repr=False)
     cohort_max_users: int = 25
     google_client_id: str = ""
     google_client_secret: str = field(default="", repr=False)
@@ -235,6 +246,17 @@ class Settings:
     groq_api_key: str = field(default="", repr=False)
     groq_model: str = "openai/gpt-oss-20b"
     groq_free_account_verified: bool = False
+    gemini_free_api_key: str = field(default="", repr=False)
+    gemini_free_account_verified: bool = False
+    openrouter_api_key: str = field(default="", repr=False)
+    openrouter_free_account_verified: bool = False
+    xai_api_key: str = field(default="", repr=False)
+    grok_premium_enabled: bool = False
+    premium_chat_primary: str = "deepseek"
+    competition_colocated_worker: bool = False
+    staging_free_account_id: str = field(default="", repr=False)
+    staging_paid_account_id: str = field(default="", repr=False)
+    staging_plans_expire_at: str = ""
     free_chat_max_input_bytes: int = 4096
     free_chat_max_output_tokens: int = 1024
     free_chat_timeout_seconds: int = 45
@@ -465,15 +487,26 @@ class Settings:
             entitlement_source_version=os.getenv("SHUDDHO_ENTITLEMENT_SOURCE_VERSION", "").strip(),
             entitlement_max_age_seconds=_optional_limit("SHUDDHO_ENTITLEMENT_MAX_AGE_SECONDS", 300),
             free_chat_admission_enabled=os.getenv("SHUDDHO_FREE_CHAT_ADMISSION_ENABLED", "false").lower() == "true",
-            groq_api_key=os.getenv("GROQ_API_KEY", ""),
+            groq_api_key=_chat_key("GROQ_API_KEY"),
             groq_model=os.getenv("SHUDDHO_GROQ_MODEL", "openai/gpt-oss-20b"),
             groq_free_account_verified=os.getenv("SHUDDHO_GROQ_FREE_ACCOUNT_VERIFIED", "false").lower() == "true",
+            gemini_free_api_key=_chat_key("GEMINI_FREE_API_KEY"),
+            gemini_free_account_verified=os.getenv("SHUDDHO_GEMINI_FREE_ACCOUNT_VERIFIED", "false").lower() == "true",
+            openrouter_api_key=_chat_key("OPENROUTER_API_KEY"),
+            openrouter_free_account_verified=os.getenv("SHUDDHO_OPENROUTER_FREE_ACCOUNT_VERIFIED", "false").lower() == "true",
+            xai_api_key=_chat_key("XAI_API_KEY"),
+            grok_premium_enabled=os.getenv("SHUDDHO_GROK_PREMIUM_ENABLED", "false").lower() == "true",
+            premium_chat_primary=os.getenv("SHUDDHO_PREMIUM_CHAT_PRIMARY", "deepseek").strip().lower(),
+            competition_colocated_worker=os.getenv("SHUDDHO_COMPETITION_COLOCATED_WORKER", "false").lower() == "true",
+            staging_free_account_id=os.getenv("SHUDDHO_STAGING_FREE_ACCOUNT_ID", "").strip(),
+            staging_paid_account_id=os.getenv("SHUDDHO_STAGING_PAID_ACCOUNT_ID", "").strip(),
+            staging_plans_expire_at=os.getenv("SHUDDHO_STAGING_PLANS_EXPIRE_AT", "").strip(),
             free_chat_max_input_bytes=_optional_limit("SHUDDHO_FREE_CHAT_MAX_INPUT_BYTES", 4096),
             free_chat_max_output_tokens=_optional_limit("SHUDDHO_FREE_CHAT_MAX_OUTPUT_TOKENS", 1024),
             free_chat_timeout_seconds=_optional_limit("SHUDDHO_FREE_CHAT_TIMEOUT_SECONDS", 45),
             free_chat_max_concurrent_calls=_optional_limit("SHUDDHO_FREE_CHAT_MAX_CONCURRENT_CALLS", 2),
             free_chat_max_concurrent_per_account=_optional_limit("SHUDDHO_FREE_CHAT_MAX_CONCURRENT_PER_ACCOUNT", 1),
-            free_chat_paid_reserved_calls=_optional_limit("SHUDDHO_FREE_CHAT_PAID_RESERVED_CALLS", 6),
+            free_chat_paid_reserved_calls=_optional_limit("SHUDDHO_FREE_CHAT_PAID_RESERVED_CALLS", 6, invalid=-1),
             free_chat_rpm=_optional_limit("SHUDDHO_FREE_CHAT_RPM", 0),
             free_chat_rpd=_optional_limit("SHUDDHO_FREE_CHAT_RPD", 0),
             free_chat_tpm=_optional_limit("SHUDDHO_FREE_CHAT_TPM", 0),
@@ -495,28 +528,74 @@ class Settings:
         value.validate()
         return value
 
+    def limited_staging(self) -> bool:
+        return bool(
+            self.environment == "staging" and self.competition_colocated_worker
+            and self.cohort_enforced and 1 <= len(self.cohort_account_ids) <= 2
+            and all(re.fullmatch("[a-f0-9]{64}", item) for item in self.cohort_account_ids)
+        )
+
+    def staging_plan_deadline(self) -> datetime | None:
+        if not (self.limited_staging() and self.entitlement_source == "staging-cohort"
+                and self.entitlement_source_version == "v1" and len(self.cohort_account_ids) == 2
+                and self.cohort_account_ids == {self.staging_free_account_id, self.staging_paid_account_id}):
+            return None
+        try:
+            value = datetime.fromisoformat(self.staging_plans_expire_at)
+            return value.astimezone(timezone.utc) if value.tzinfo else None
+        except (ValueError, OverflowError):
+            return None
+
+    def shared_staging_slot(self) -> bool:
+        # Explicit opt-in. A malformed reserved-calls setting must never opt in.
+        return (self.limited_staging() and self.provider_max_concurrent_calls == 1
+                and self.provider_max_concurrent_per_workspace == 1
+                and self.free_chat_paid_reserved_calls == 0 and self.free_chat_max_concurrent_calls == 1)
+
+    def free_chat_providers(self) -> tuple[str, ...]:
+        routes = []
+        if (self.groq_free_account_verified and self.groq_api_key.strip()
+                and self.groq_model == "openai/gpt-oss-20b"):
+            routes.append("groq")
+        if self.gemini_free_account_verified and self.gemini_free_api_key.strip():
+            routes.append("gemini")
+        if self.openrouter_free_account_verified and self.openrouter_api_key.strip():
+            routes.append("openrouter")
+        return tuple(routes)
+
+    def premium_chat_providers(self) -> tuple[str, ...]:
+        if self.chat_provider != "deepseek" or not (self.access_policy_enabled and self.chat_tier_routing_enabled):
+            return ()
+        routes = ["deepseek"] if self.chat_provider_configured else []
+        if self.grok_premium_enabled and self.xai_api_key.strip():
+            routes.append("grok")
+        if self.premium_chat_primary == "grok":
+            routes.reverse()
+        return tuple(routes)
+
     def entitlement_configured(self) -> bool:
         return bool(
-            self.entitlement_source and len(self.entitlement_source) <= 80
+            (self.entitlement_source != "staging-cohort" or self.staging_plan_deadline() is not None)
+            and self.entitlement_source and len(self.entitlement_source) <= 80
             and self.entitlement_source_version and len(self.entitlement_source_version) <= 80
             and 1 <= self.entitlement_max_age_seconds <= 300
         )
 
     def free_chat_configured(self) -> bool:
         # Invalid optional-route configuration closes only this route. It must
-        # never crash the paid API or make unrelated requests contact Groq.
+        # never crash the paid API or contact a different tier.
         return bool(
             self.chat_provider != "disabled"
             and self.access_policy_enabled and self.chat_tier_routing_enabled
             and self.entitlement_configured() and self.free_chat_admission_enabled
-            and self.groq_free_account_verified and self.groq_api_key.strip()
-            and self.groq_model == "openai/gpt-oss-20b"
+            and self.free_chat_providers()
             and 1 <= self.free_chat_max_input_bytes <= 4096
             and 1 <= self.free_chat_max_output_tokens <= 1024
             and 1 <= self.free_chat_timeout_seconds <= 60
             and self.free_chat_timeout_seconds < self.provider_lease_seconds
             and 1 <= self.free_chat_max_concurrent_per_account <= self.free_chat_max_concurrent_calls <= 8
-            and 1 <= self.free_chat_paid_reserved_calls < self.provider_max_concurrent_calls
+            and (self.shared_staging_slot()
+                 or 1 <= self.free_chat_paid_reserved_calls < self.provider_max_concurrent_calls)
             and self.free_chat_max_concurrent_calls <= self.provider_max_concurrent_calls - self.free_chat_paid_reserved_calls
             and min(self.free_chat_rpm, self.free_chat_rpd, self.free_chat_tpm,
                     self.free_chat_tpd, self.free_chat_account_rpd) > 0
@@ -540,6 +619,12 @@ class Settings:
         }).configured
 
     def validate(self) -> None:
+        if self.chat_tier_routing_enabled and not self.access_policy_enabled:
+            raise ValueError("Tiered chat requires the server access policy for both Chat and Work")
+        if self.chat_tier_routing_enabled and self.chat_provider not in {"deepseek", "disabled"}:
+            raise ValueError("Tiered routing requires DeepSeek for paid Work")
+        if self.chat_tier_routing_enabled and self.premium_chat_primary not in {"deepseek", "grok"}:
+            raise ValueError("Invalid premium chat provider")
         if not 1 <= self.max_conversations <= 1000 or not 1 <= self.max_conversation_messages <= 2000:
             raise ValueError("Conversation limits are outside supported bounds")
         if self.source_revision is not None:

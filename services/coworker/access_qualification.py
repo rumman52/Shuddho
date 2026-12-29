@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .access_policy import ACCESS_POLICY_VERSION
+from .conversation_providers import FREE_ADAPTERS, GrokPremiumChat
 from .conversation_reply_contract import FREE_CONTEXT_POLICY
 from .runtime_identity import build_runtime_identity, canonical_sha256, qualify_worker_inventory
 
@@ -9,12 +10,16 @@ ACCESS_SCHEMA_REVISION = "0075_document_lifecycle"
 
 
 def work_access_identity(settings) -> dict:
+    binding = [settings.entitlement_source, settings.entitlement_source_version]
+    if settings.entitlement_source == "staging-cohort":
+        binding.extend([settings.staging_free_account_id, settings.staging_paid_account_id,
+                        settings.staging_plans_expire_at, bool(settings.staging_plan_deadline())])
     return {
         "schema_version": 1,
         "policy_version": ACCESS_POLICY_VERSION,
         "enabled": settings.access_policy_enabled,
         "resolver": "local-authoritative-projection-v1",
-        "source_binding_sha256": canonical_sha256([settings.entitlement_source, settings.entitlement_source_version]),
+        "source_binding_sha256": canonical_sha256(binding),
         "max_age_seconds": settings.entitlement_max_age_seconds,
     }
 
@@ -47,6 +52,8 @@ def chat_access_manifest(settings, repository) -> dict:
     """Authenticated diagnostic evidence, never a subscription or rollout grant."""
     workers = repository.worker_inventory(task_queue=settings.task_queue)
     policy = work_access_identity(settings)
+    free = settings.free_chat_providers()
+    premium = settings.premium_chat_providers()
     runtime = build_runtime_identity(settings, repository)
     fleet = qualify_worker_inventory(runtime, workers)
     return {
@@ -63,7 +70,14 @@ def chat_access_manifest(settings, repository) -> dict:
         "free_chat_admission_enabled": settings.free_chat_admission_enabled,
         "free_route_configured": settings.free_chat_configured(),
         "entitlement_source_configured": settings.entitlement_configured(),
-        "free_model": settings.groq_model,
+        "free_model": settings.groq_model if "groq" in free else None,
+        "free_routes": {name: settings.groq_model if name == "groq" else FREE_ADAPTERS[name].model_id
+                        for name in free},
+        "premium_routes": {name: settings.deepseek_model if name == "deepseek" else GrokPremiumChat.model_id
+                           for name in premium},
+        "premium_primary": premium[0] if premium else None,
+        "single_slot_staging": settings.shared_staging_slot(),
+        "temporary_staging_plans": settings.entitlement_source == "staging-cohort",
         "free_context_policy": FREE_CONTEXT_POLICY,
         "free_limits": {name: getattr(settings, "free_chat_" + name) for name in (
             "rpm", "rpd", "tpm", "tpd", "account_rpd", "max_input_bytes", "max_output_tokens",

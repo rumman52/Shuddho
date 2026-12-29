@@ -58,6 +58,7 @@ export const WorkspaceAccessContext = createContext<WorkspaceAccessState>(legacy
 export const useWorkspaceAccess = () => useContext(WorkspaceAccessContext);
 
 export function workAccessMessage(access: WorkspaceAccessState): string {
+  if (access.ready && access.tier === "paid") return "Work is temporarily unavailable. You can still review saved work.";
   return access.ready
     ? "Work requires a paid account. Your saved work, downloads and stop or cleanup controls remain available."
     : "Account access is unavailable. You can review saved history and stop or clean up existing work. Refresh access to try again.";

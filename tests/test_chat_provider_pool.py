@@ -1,0 +1,319 @@
+"""Run the real claim, transport and worker paths with synthetic traffic only."""
+import asyncio
+import json
+from dataclasses import replace
+from datetime import timedelta
+from uuid import uuid4
+
+import httpx
+import pytest
+from sqlalchemy import select
+
+from test_chat_tier_routing import append, configured, container, invoke
+from test_competition_staging_supervisor import env, launcher
+from test_coworker import account, draft, signed_client
+
+from services.coworker.access_policy import access_projection, require_work_access, resolve_entitlement
+from services.coworker.access_qualification import work_access_sha256
+from services.coworker.config import Settings
+from services.coworker.conversation_replies import ConversationReplyService, DeepSeekReplyModel
+from services.coworker.conversation_schemas import ConversationCreate
+from services.coworker.drafting import DeepSeekDraftModel
+from services.coworker.errors import CoworkerError
+from services.coworker.models import (
+    AccountEntitlement, ConversationMessage, DailyUsage, ProviderDailyUsage, ProviderLease,
+    ProviderQuotaWindow, ProviderRouteHealth, utcnow,
+)
+from services.coworker.provider_capacity import acquire_free_chat_lease, acquire_provider_lease, release_provider_lease
+from services.coworker.runner import DocumentRunner
+from services.coworker.schemas import TaskCreate
+
+
+KEYS = {
+    "groq": ("api.groq.com", "fixture-free", "openai/gpt-oss-20b"),
+    "gemini": ("generativelanguage.googleapis.com", "fixture-google", "gemini-3.1-flash-lite"),
+    "openrouter": ("openrouter.ai", "fixture-router", "openrouter/free"),
+    "grok": ("api.x.ai", "fixture-xai", "grok-4.7"),
+}
+EXTRA = dict(gemini_free_api_key="fixture-google", gemini_free_account_verified=True,
+             openrouter_api_key="fixture-router", openrouter_free_account_verified=True,
+             xai_api_key="fixture-xai", grok_premium_enabled=True)
+
+
+def answer(request):
+    choice = {"index": 0, "finish_reason": "stop"}
+    part = {"role": "assistant", "content": "বাংলা উত্তর"}
+    if json.loads(request.content)["stream"]:
+        frame = json.dumps({"choices": [{**choice, "delta": part}]})
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              text=f"data: {frame}\n\ndata: [DONE]\n\n")
+    return httpx.Response(200, json={"choices": [{**choice, "message": part}]})
+
+
+def routed_service(container, settings, handler):
+    transport = httpx.MockTransport(handler)
+    container.settings = container.conversations.settings = container.repository.settings = settings
+    service = ConversationReplyService(container.conversations, settings,
+        DeepSeekReplyModel(settings, transport), chat_transport=transport)
+    container.conversation_replies = service
+    return service
+
+
+@pytest.mark.parametrize("provider", KEYS)
+@pytest.mark.parametrize("streaming", [False, True])
+def test_fixed_adapter_end_to_end(container, provider, streaming):
+    paid = provider == "grok"
+    _, owner, chat, _ = configured(container, "PAID" if paid else "FREE", settings_changes=EXTRA)
+    settings = replace(container.settings, groq_free_account_verified=provider == "groq",
+                       gemini_free_account_verified=provider == "gemini", premium_chat_primary="grok")
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return answer(request)
+
+    service = routed_service(container, settings, respond)
+    append(container, owner, chat, "prior sensitive text")
+    message = append(container, owner, chat)
+    mode = "premium" if paid else "free"
+    result = asyncio.run(invoke(service, owner, chat, message, mode, streaming))
+    assert result["text"] == "বাংলা উত্তর" and result["reply_mode"] == mode
+    assert "_routing" not in result and len(calls) == 1
+    request = calls[0]
+    host, key, model = KEYS[provider]
+    assert request.url.host == host and request.url.scheme == "https"
+    assert request.headers["authorization"] == f"Bearer {key}"
+    body = json.loads(request.content)
+    assert body["model"] == model and body["stream"] is streaming
+    assert not {"tools", "functions", "plugins"} & body.keys()
+    if not paid:
+        assert [item["role"] for item in body["messages"]] == ["system", "user"]
+        assert "prior sensitive text" not in str(body) and body["messages"][-1]["content"] == message["text"]
+    if provider == "openrouter":
+        assert body["provider"]["max_price"] == {"completion": 0, "prompt": 0, "request": 0}
+    with service.sessions() as db:
+        receipt = db.get(ConversationMessage, message["id"]).assistant_reply["_routing"]
+        assert (receipt["provider"], receipt["model"]) == (provider, model)
+        assert (db.scalar(select(ProviderDailyUsage)) is not None) == paid
+        assert (db.scalar(select(DailyUsage)) is not None) == paid
+        assert db.scalar(select(ProviderLease)) is None
+
+
+@pytest.mark.parametrize("mode,hosts", [
+    ("free", ["api.groq.com", "generativelanguage.googleapis.com", "openrouter.ai"]),
+    ("premium", ["api.deepseek.com", "api.x.ai"]),
+])
+def test_outage_isolated_by_provider_and_tier_never_replays(container, mode, hosts):
+    _, owner, chat, _ = configured(container, "PAID", settings_changes=EXTRA)
+    calls = []
+
+    def fail(request):
+        calls.append(request.url.host)
+        return httpx.Response(429, headers={"retry-after": "180"}, text="private upstream details")
+
+    service = routed_service(container, container.settings, fail)
+    for index, host in enumerate(hosts):
+        message = append(container, owner, chat)
+        for stream in (False, True):
+            result = asyncio.run(invoke(service, owner, chat, message, mode, stream))
+            assert result["state"] == "failed" and "private upstream" not in str(result)
+        assert calls == hosts[:index + 1] and calls[-1] == host
+    message = append(container, owner, chat)
+    with pytest.raises(CoworkerError) as exc:
+        asyncio.run(invoke(service, owner, chat, message, mode))
+    assert exc.value.code == f"{mode}_chat_cooldown" and calls == hosts
+    with service.sessions() as db:
+        assert len(db.scalars(select(ProviderRouteHealth)).all()) == len(hosts)
+        assert db.get(ConversationMessage, message["id"]).assistant_reply is None
+        if mode == "free":
+            windows = db.scalars(select(ProviderQuotaWindow)).all()
+            # A run may straddle a minute or UTC day boundary.
+            for scope, seconds in (("organization", 60), ("organization", 86400), (owner, 86400)):
+                assert sum(w.requests for w in windows if w.scope == scope and w.window_seconds == seconds) == 3
+            assert db.scalar(select(ProviderDailyUsage)) is None
+
+
+def staging(container):
+    free, paid = (account(container, subject) for subject in ("free-trial", "paid-trial"))
+    settings = replace(container.settings, **EXTRA, chat_tier_routing_enabled=True, access_policy_enabled=True,
+        conversations_enabled=True, conversation_replies_enabled=True, work_services_enabled=True,
+        deepseek_api_key="fixture-deepseek", groq_api_key="fixture-free", groq_free_account_verified=True,
+        free_chat_admission_enabled=True, free_chat_rpm=5, free_chat_rpd=20,
+        free_chat_tpm=20000, free_chat_tpd=100000, premium_chat_primary="grok",
+        environment="staging", competition_colocated_worker=True, cohort_enforced=True,
+        cohort_account_ids=frozenset({free, paid}), staging_free_account_id=free,
+        staging_paid_account_id=paid, entitlement_source="staging-cohort", entitlement_source_version="v1",
+        staging_plans_expire_at=(utcnow() + timedelta(minutes=30)).isoformat(),
+        provider_max_concurrent_calls=1, provider_max_concurrent_per_workspace=1,
+        free_chat_paid_reserved_calls=0, free_chat_max_concurrent_calls=1)
+    return settings, free, paid
+
+
+def test_empty_projection_allows_only_two_verified_temporary_accounts(container, signed_client):
+    settings, free, paid = staging(container)
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.host)
+        return answer(request)
+
+    service = routed_service(container, settings, respond)
+    client, headers = signed_client
+    for subject, owner, modes in (("free-trial", free, ["free"]), ("paid-trial", paid, ["free", "premium"])):
+        auth = headers(subject)
+        profile = client.get("/api/v1/me", headers=auth).json()["access"]
+        assert profile["allowed_reply_modes"] == modes and profile["can_start_work"] == (owner == paid)
+        chat, _ = container.conversations.create(owner, ConversationCreate(title="Routing"), str(uuid4()))
+        for mode in ("premium", "free"):
+            message = append(container, owner, chat)
+            path = f'/api/v1/conversations/{chat["id"]}/messages/{message["id"]}/reply'
+            response = client.post(path, headers=auth, json={"expected_sequence": message["sequence"], "reply_mode": mode})
+            assert response.status_code == (200 if mode in modes else 403)
+            assert "_routing" not in response.text and "fixture-" not in response.text
+    assert calls == ["api.groq.com", "api.x.ai", "api.groq.com"]
+    with service.sessions() as db:
+        assert db.scalar(select(AccountEntitlement)) is None
+        assert not resolve_entitlement(db, settings, paid, now=utcnow() + timedelta(hours=1)).is_fresh()
+        assert resolve_entitlement(db, settings, "other").tier == "UNKNOWN"
+        assert resolve_entitlement(db, settings, paid).expires_at <= utcnow() + timedelta(seconds=300)
+        for change in (dict(environment="production"), dict(cohort_enforced=False),
+                       dict(competition_colocated_worker=False), dict(staging_free_account_id=paid),
+                       dict(staging_plans_expire_at="bad-date"), dict(auth_issuer="other")):
+            assert resolve_entitlement(db, replace(settings, **change), paid).tier == "UNKNOWN"
+        assert work_access_sha256(settings) != work_access_sha256(replace(
+            settings, staging_free_account_id=paid, staging_paid_account_id=free))
+
+
+def test_one_slot_honors_paid_work_and_never_allows_overlap(container):
+    settings, free, paid = staging(container)
+    assert settings.shared_staging_slot() and settings.free_chat_configured()
+    for change in (dict(environment="production"), dict(cohort_enforced=False),
+                   dict(competition_colocated_worker=False), dict(free_chat_paid_reserved_calls=1)):
+        assert not replace(settings, **change).free_chat_configured()
+    sessions = container.repository.sessions
+    with sessions.begin() as db:
+        acquire_free_chat_lease(db, settings, owner_id=free, resource_id="one", sequence=1, reserved_tokens=200)
+    with pytest.raises(CoworkerError) as err, sessions.begin() as db:
+        acquire_provider_lease(db, settings, owner_id=paid, kind="chat", resource_id="two", sequence=1, reserved_tokens=200)
+    assert err.value.code == "provider_capacity_busy"
+    with sessions.begin() as db:
+        release_provider_lease(db, kind="chat", resource_id="one", sequence=1)
+        acquire_provider_lease(db, settings, owner_id=paid, kind="chat", resource_id="two", sequence=1, reserved_tokens=200)
+    with pytest.raises(CoworkerError) as err, sessions.begin() as db:
+        acquire_free_chat_lease(db, settings, owner_id=free, resource_id="three", sequence=1, reserved_tokens=200)
+    assert err.value.code == "free_chat_capacity_busy"
+
+
+def test_work_output_uses_only_deepseek_even_with_grok_primary(container):
+    settings, free, paid = staging(container)
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop",
+            "message": {"content": draft().model_dump_json()}}], "usage": {"total_tokens": 150}})
+
+    service = routed_service(container, settings, respond)
+    payload = TaskCreate(instruction="Prepare the project report and email.", notes="The project completed twelve reviews.")
+    with pytest.raises(CoworkerError) as err:
+        container.repository.create_task(free, payload, "free-denied")
+    assert err.value.code == "paid_access_required"
+    task = container.repository.create_task(paid, payload, "paid-accepted")[0]
+    with pytest.raises(CoworkerError) as err, service.sessions.begin() as db:
+        acquire_free_chat_lease(db, settings, owner_id=free, resource_id="queued", sequence=1, reserved_tokens=200)
+    assert err.value.code == "free_chat_capacity_busy"
+    runner = DocumentRunner(container, DeepSeekDraftModel(settings, httpx.MockTransport(respond)))
+    asyncio.run(runner.run_for_test(task["id"]))
+    result = container.repository.get_task(paid, task["id"])
+    assert result["state"] == "completed" and result["artifacts"]
+    assert len(calls) == 1 and calls[0].url.host == "api.deepseek.com"
+    assert calls[0].headers["authorization"] == "Bearer fixture-deepseek"
+    assert json.loads(calls[0].content)["model"] == settings.deepseek_model
+    without_key = replace(settings, deepseek_api_key="")
+    with service.sessions() as db:
+        profile = access_projection(db, without_key, paid)
+        assert "premium" in profile["allowed_reply_modes"] and not profile["can_start_work"]
+        with pytest.raises(CoworkerError) as err:
+            require_work_access(db, without_key, paid)
+        assert err.value.code == "work_provider_unavailable"
+
+
+def test_render_free_environment_round_trip_no_keys_in_settings_display(monkeypatch):
+    free, paid = "b" * 64, "c" * 64
+    source = env() | {
+        "SHUDDHO_COWORKER_COHORT_ACCOUNT_IDS": f"{free},{paid}",
+        "SHUDDHO_ACCESS_POLICY_ENABLED": "true", "SHUDDHO_CHAT_TIER_ROUTING_ENABLED": "true",
+        "SHUDDHO_CONVERSATIONS_ENABLED": "true", "SHUDDHO_CONVERSATION_REPLIES_ENABLED": "true",
+        "SHUDDHO_ENTITLEMENT_SOURCE": "staging-cohort", "SHUDDHO_ENTITLEMENT_SOURCE_VERSION": "v1",
+        "SHUDDHO_STAGING_FREE_ACCOUNT_ID": free, "SHUDDHO_STAGING_PAID_ACCOUNT_ID": paid,
+        "SHUDDHO_STAGING_PLANS_EXPIRE_AT": (utcnow() + timedelta(minutes=30)).isoformat(),
+        "SHUDDHO_FREE_CHAT_ADMISSION_ENABLED": "true", "SHUDDHO_FREE_CHAT_MAX_CONCURRENT_CALLS": "1",
+        "SHUDDHO_FREE_CHAT_PAID_RESERVED_CALLS": "0", "SHUDDHO_FREE_CHAT_RPM": "2",
+        "SHUDDHO_FREE_CHAT_RPD": "12", "SHUDDHO_FREE_CHAT_TPM": "16000", "SHUDDHO_FREE_CHAT_TPD": "80000",
+        "GROQ_API_KEY": "fixture-groq", "GEMINI_FREE_API_KEY": "fixture-google",
+        "OPENROUTER_API_KEY": "fixture-router", "XAI_API_KEY": "fixture-xai",
+        "SHUDDHO_GROQ_FREE_ACCOUNT_VERIFIED": "true", "SHUDDHO_GEMINI_FREE_ACCOUNT_VERIFIED": "true",
+        "SHUDDHO_OPENROUTER_FREE_ACCOUNT_VERIFIED": "true", "SHUDDHO_GROK_PREMIUM_ENABLED": "true",
+    }
+    assert launcher().validate(source) == 10000
+    for key, value in source.items():
+        monkeypatch.setenv(key, value)
+    settings = Settings.from_env()
+    assert settings.free_chat_configured() and settings.shared_staging_slot()
+    assert settings.free_chat_providers() == ("groq", "gemini", "openrouter")
+    assert settings.premium_chat_providers() == ("deepseek", "grok")
+    assert all(value not in repr(settings) for key, value in source.items() if key.endswith("_API_KEY"))
+    monkeypatch.setenv("SHUDDHO_FREE_CHAT_PAID_RESERVED_CALLS", "malformed")
+    assert not Settings.from_env().free_chat_configured()
+    monkeypatch.setenv("SHUDDHO_ACCESS_POLICY_ENABLED", "false")
+    with pytest.raises(ValueError, match="access policy"):
+        Settings.from_env()
+
+
+def test_free_keys_alone_never_authorize_or_switch_to_a_paid_account(container):
+    settings, _, _ = staging(container)
+    unchecked = replace(settings, groq_free_account_verified=False, gemini_free_account_verified=False,
+                        openrouter_free_account_verified=False, grok_premium_enabled=False)
+    assert not unchecked.free_chat_configured() and unchecked.free_chat_providers() == ()
+    assert unchecked.premium_chat_providers() == ("deepseek",)
+    assert replace(settings, chat_provider="disabled").premium_chat_providers() == ()
+    assert not replace(settings, chat_provider="disabled").free_chat_configured()
+
+
+def test_staging_mapping_cannot_replace_a_stored_downgrade(container):
+    from test_chat_tier_routing import publish
+
+    settings, _, paid = staging(container)
+    container.settings = replace(settings, entitlement_source="fixture-authority", entitlement_source_version="fixture-v1")
+    publish(container, paid, "FREE")
+    with container.repository.sessions() as db:
+        assert resolve_entitlement(db, settings, paid).tier == "UNKNOWN"
+        assert resolve_entitlement(db, container.settings, paid).tier == "FREE"
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize("status", [200, 401])
+def test_grok_usage_and_authentication_rejection_update_both_paid_ledgers(container, streaming, status):
+    _, owner, chat, _ = configured(container, "PAID", settings_changes={**EXTRA, "premium_chat_primary": "grok"})
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        if status != 200:
+            return httpx.Response(status, text="private upstream detail")
+        usage = {"prompt_tokens": 20, "completion_tokens": 40, "total_tokens": 60}
+        if streaming:
+            frame = json.dumps({"choices": [], "usage": usage})
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                text=answer(request).text.replace("data: [DONE]", f"data: {frame}\n\ndata: [DONE]"))
+        return httpx.Response(200, json={**answer(request).json(), "usage": usage})
+
+    service = routed_service(container, container.settings, respond)
+    response = asyncio.run(invoke(service, owner, chat, append(container, owner, chat), "premium", streaming))
+    assert len(calls) == 1 and response["state"] == ("completed" if status == 200 else "failed")
+    assert "private upstream detail" not in str(response)
+    with service.sessions() as db:
+        expected = 60 if status == 200 else 0
+        assert db.scalar(select(ProviderDailyUsage.allocated_tokens)) == expected
+        assert db.scalar(select(DailyUsage.allocated_tokens)) == expected
+        assert db.scalar(select(ProviderLease)) is None

@@ -37,11 +37,20 @@ def pg_container(tmp_path):
     settings = Settings(database_url=url, auth_issuer=ISSUER, environment="development",
                         storage_backend="local", local_storage_path=tmp_path / "objects")
     value = Container.create(settings)
-    with value.repository.sessions.begin() as db:
-        for table in (ProviderLease, ProviderQuotaWindow, ProviderRouteHealth, ProviderDailyUsage):
-            db.execute(delete(table))
-    yield value
-    value.repository.sessions.kw["bind"].dispose()
+
+    def clear_test_capacity():
+        with value.repository.sessions.begin() as db:
+            for table in (ProviderLease, ProviderQuotaWindow, ProviderRouteHealth, ProviderDailyUsage):
+                db.execute(delete(table))
+
+    clear_test_capacity()
+    try:
+        yield value
+    finally:
+        # Some tests intentionally stop with a live claim. Keep later worker
+        # capacity tests independent of which contender won the final race.
+        clear_test_capacity()
+        value.repository.sessions.kw["bind"].dispose()
 
 
 def test_cross_replica_ordinary_stream_and_mode_race_admits_one_transport(pg_container):
@@ -109,3 +118,33 @@ def test_committed_free_claim_is_replay_only_after_process_loss_and_route_close(
             assert list(db.scalars(select(ProviderQuotaWindow.requests))) == [1, 1, 1]
     finally:
         sessions.kw["bind"].dispose()
+
+
+def test_colocated_free_premium_and_worker_compete_for_one_postgres_slot(pg_container):
+    from test_chat_provider_pool import staging
+    from services.coworker.errors import CoworkerError
+    from services.coworker.provider_capacity import acquire_free_chat_lease, acquire_provider_lease
+
+    settings, free, paid = staging(pg_container)
+    sessions = pg_container.repository.sessions
+    barrier = Barrier(6)
+
+    def contend(kind):
+        barrier.wait()
+        try:
+            with sessions.begin() as db:
+                args = dict(resource_id=str(uuid4()), sequence=1, reserved_tokens=500)
+                if kind == "free":
+                    acquire_free_chat_lease(db, settings, owner_id=free, **args)
+                else:
+                    acquire_provider_lease(db, settings, owner_id=paid, kind=kind, **args)
+            return "admitted"
+        except CoworkerError as error:
+            return error.code
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        winners = list(pool.map(contend, ["free", "chat", "draft"] * 2))
+    assert winners.count("admitted") == 1
+    assert set(winners) <= {"admitted", "provider_capacity_busy", "free_chat_capacity_busy"}
+    with sessions() as db:
+        assert db.scalar(select(func.count()).select_from(ProviderLease)) == 1

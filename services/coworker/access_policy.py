@@ -7,6 +7,7 @@ ordered receipt. Empty configuration and absent rows mean UNKNOWN, never FREE.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from uuid import uuid4
@@ -45,13 +46,30 @@ class EntitlementDecision:
 
 
 def resolve_entitlement(db, settings, owner: str, now: datetime | None = None) -> EntitlementDecision:
-    """One primary-key read; no cached stale authorization and no remote calls."""
+    """Local authorization only. Test grants cannot override a real projection."""
     now = _aware(now or utcnow())
     unknown = EntitlementDecision(account_id=owner, tier="UNKNOWN")
     if not settings.entitlement_configured():
         return unknown
     try:
         row = db.get(AccountEntitlement, owner, populate_existing=True)
+        if settings.entitlement_source == "staging-cohort":
+            from .auth import Principal
+            deadline = settings.staging_plan_deadline()
+            if (row is not None or owner not in settings.cohort_account_ids
+                    or deadline is None or now >= deadline):
+                return unknown
+            account = db.get(Account, owner)
+            if (account is None or account.issuer != settings.auth_issuer
+                    or Principal(account.issuer, account.subject, 0).account_id != owner):
+                return unknown
+            tier = "PAID" if owner == settings.staging_paid_account_id else "FREE"
+            binding = f"{owner}:{tier}:{deadline.isoformat()}"
+            return EntitlementDecision(
+                owner, tier, settings.entitlement_source, ACCESS_POLICY_VERSION,
+                sha256(binding.encode()).hexdigest(), now,
+                min(deadline, now + timedelta(seconds=settings.entitlement_max_age_seconds)),
+            )
     except SQLAlchemyError:
         # The caller aborts admission and its transaction; do not use old values.
         return unknown
@@ -80,7 +98,7 @@ def require_chat_access(decision: EntitlementDecision, mode: str | None = None) 
     return mode
 
 
-def require_work_access(db, settings, owner: str, *, operation: str = "work") -> EntitlementDecision:
+def require_paid_access(db, settings, owner: str) -> EntitlementDecision:
     if not getattr(settings, "access_policy_enabled", False):
         # No entitlement read on legacy deployments. This is not persisted as an
         # authoritative grant and must never be used by the routed Chat path.
@@ -91,6 +109,19 @@ def require_work_access(db, settings, owner: str, *, operation: str = "work") ->
     if decision.tier != "PAID":
         raise CoworkerError("paid_access_required", "New Coworker work requires paid access.", 403)
     return decision
+
+
+def require_work_access(db, settings, owner: str, *, operation: str = "work") -> EntitlementDecision:
+    decision = require_paid_access(db, settings, owner)
+    if not work_provider_available(settings):
+        raise CoworkerError("work_provider_unavailable", "Paid Work requires a configured DeepSeek provider.", 503)
+    return decision
+
+
+def work_provider_available(settings) -> bool:
+    return not getattr(settings, "chat_tier_routing_enabled", False) or (
+        settings.chat_provider == "deepseek" and settings.chat_provider_configured
+    )
 
 
 def access_projection(db, settings, owner: str) -> dict:
@@ -104,13 +135,14 @@ def access_projection(db, settings, owner: str) -> dict:
     if known and settings.conversations_enabled and settings.conversation_replies_enabled:
         if settings.chat_tier_routing_enabled and settings.free_chat_configured():
             modes.append("free")
-        if (decision.tier == "PAID" and settings.chat_provider_configured
-                and (not settings.chat_tier_routing_enabled or settings.chat_provider == "deepseek")):
+        premium = (bool(settings.premium_chat_providers()) if settings.chat_tier_routing_enabled
+                   else settings.chat_provider_configured)
+        if decision.tier == "PAID" and premium:
             modes.append("premium")
     default = "premium" if decision.tier == "PAID" and "premium" in modes else (modes[0] if modes else None)
     return {"enabled": True, "status": "known" if known else "unknown",
             "tier": decision.tier.lower() if known else "unknown", "allowed_reply_modes": modes,
-            "default_reply_mode": default, "can_start_work": known and decision.tier == "PAID"}
+            "default_reply_mode": default, "can_start_work": known and decision.tier == "PAID" and work_provider_available(settings)}
 
 
 def publish_entitlement(db, settings, *, owner: str, tier: Tier, source: str,
@@ -125,7 +157,7 @@ def publish_entitlement(db, settings, *, owner: str, tier: Tier, source: str,
     """
     now = utcnow()
     observed_at, expires_at = _aware(observed_at), _aware(expires_at)
-    if (not settings.entitlement_configured() or source != settings.entitlement_source
+    if (source == "staging-cohort" or not settings.entitlement_configured() or source != settings.entitlement_source
         or source_version != settings.entitlement_source_version
         or tier not in {"FREE", "PAID", "UNKNOWN"}
         or not revision or len(revision) > 128

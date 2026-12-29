@@ -124,3 +124,17 @@ test("a disconnected reply keeps visible partial text and offers recovery withou
     assert.equal(tree!.root.findByProps({ "aria-label": "Retry AI reply" }).props.disabled, false);
   } finally { if (tree) await act(async () => { tree!.unmount(); }); }
 });
+
+test("Free Chat explains that older turns were excluded", async () => {
+  let tree: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      tree = create(<ConversationReply
+        reply={{ state: "completed", text: "বাংলায় উত্তর", reply_mode: "free", context_truncated: true }}
+        pending={false} retry={() => undefined} disabled={false} />);
+    });
+    assert.match(JSON.stringify(tree!.toJSON()), /Free Chat used only your latest message/);
+  } finally {
+    if (tree) await act(async () => tree!.unmount());
+  }
+});

@@ -1270,7 +1270,8 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
               <button type="button" aria-label="Chat with Rukh" aria-pressed={intent === "chat"}
                 disabled={composerDisabled} onClick={() => setChoice("chat")}>Chat</button>
               <button type="button" aria-label="Work" aria-pressed={intent === "work"}
-                disabled={composerDisabled || !access.canStartWork} title={!access.canStartWork ? "Work requires a paid account." : undefined}
+                disabled={composerDisabled || !access.canStartWork}
+                title={!access.canStartWork ? (access.tier === "paid" ? "Work is temporarily unavailable." : "Work requires a paid account.") : undefined}
                 onClick={() => { if (access.canStartWork) setChoice("work"); }}>Work</button>
             </div>
             {(access.enabled || explicitFree) && intent === "chat" && <label className="rukh-reply-mode">Chat mode
@@ -1299,8 +1300,9 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
               disabled={composerDisabled || dictating || Boolean(unavailable) || !draft.trim()}><NavigationIcon name="arrow" /></button>
           </div>
         </form>
-        <p className="rukh-composer-hint" role="status">{unavailable || (intent === "work" ? "Review before starting · No automatic actions" :
-          intent === "chat" && replyMode === "free" ? "Free Chat · Plain text only · Files and project context require Premium Chat" :
+        <p className="rukh-composer-hint" role="status">{unavailable || (intent === "work" ? (access.enabled ? "Work uses DeepSeek · Review before starting · No automatic actions" : "Review before starting · No automatic actions") :
+          intent === "chat" && replyMode === "free" ? "Only this message goes to Groq, Gemini or OpenRouter. Avoid sensitive text." :
+          intent === "chat" && replyMode === "premium" ? "DeepSeek or Grok can use chat history and selected files." :
           intent === "chat" ? "Enter to send · Shift + Enter for a new line" : "Save only · No AI reply or task")}
           {!access.ready && <> <button type="button" className="cw-text-button" onClick={access.refreshAccess}>Refresh access</button></>}
           {projectId && !access.canStartWork && <> <a href="/coworker">Open Free Chat</a></>}

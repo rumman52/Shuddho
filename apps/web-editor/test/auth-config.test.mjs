@@ -223,6 +223,8 @@ test("production cannot use the staging issuer, the staging API, or a privileged
       { VITE_COWORKER_API_BASE_URL: "http://identity.example.test" },
       { VITE_API_BASE_URL: "//outside.example.test" },
       { VITE_SUPABASE_URL: "https://bsmbvjenpvcyfjzwtuax.supabase.co.:8443" },
+      ...["GROQ", "OPENROUTER", "GEMINI_FREE", "GEMINI", "GOOGLE", "DEEPSEEK", "XAI", "GROK"]
+        .map(provider => ({ ["VITE_" + provider + "_API_KEY"]: "never_print_fixture" })),
       { VITE_SUPABASE_SERVICE_ROLE_KEY: "never_print_fixture" },
       { VITE_SOME_KEY: "a." + Buffer.from(JSON.stringify({ role: "service_role" })).toString("base64url") + ".never_print_fixture" },
       { VITE_SOME_KEY: "sb_secret_never_print_fixture" },

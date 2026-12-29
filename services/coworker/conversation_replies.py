@@ -14,11 +14,12 @@ from .errors import CoworkerError
 from .access_policy import EntitlementDecision, require_chat_access, resolve_entitlement
 from .conversation_context import require_current_selected_sources
 from .conversation_grounding import check_grounded_citations
+from .conversation_groq import ChatTransportError
 from .conversation_reply_contract import FREE_CONTEXT_POLICY, ROUTING_METADATA_KEY, public_reply
 from .models import ConversationMessage, DailyUsage, Project, ProjectResource, utcnow
 from .provider_capacity import (
     acquire_free_chat_lease, acquire_provider_lease, record_free_route_failure,
-    settle_provider_lease,
+    select_chat_provider, settle_provider_lease,
 )
 from .repository import iso, not_found
 
@@ -96,6 +97,21 @@ class PreparedReply:
     model: object | None = None
     lane: str = "legacy"
     owner_day: tuple[str, str] | None = None
+
+    @property
+    def provider(self):
+        return self.result.get(ROUTING_METADATA_KEY, {}).get("provider")
+
+    def usage(self):
+        # Only attempt-local adapters can supply a trusted measurement.
+        if self.lane == "groq_free" or self.provider == "grok":
+            return getattr(self.model, "usage_tokens", None)
+        return None
+
+    def authentication_rejected(self, error):
+        return isinstance(error, _ProviderAuthenticationError) or (
+            self.provider == "grok" and isinstance(error, ChatTransportError) and error.status_code == 401
+        )
 
 
 class ReplyEventQueue(asyncio.Queue):
@@ -268,7 +284,7 @@ class DeepSeekReplyModel:
 
 class ConversationReplyService:
     def __init__(self, conversations, settings, model=None, grounding=None, *, groq_model=None,
-                 entitlement_resolver=None):
+                 entitlement_resolver=None, chat_transport=None):
         self.conversations, self.settings = conversations, settings
         self.grounding = grounding
         if model is not None:
@@ -282,6 +298,7 @@ class ConversationReplyService:
             self.model = None  # Unsupported configuration is refused at admission.
         self.sessions = conversations.sessions
         self.groq_model = groq_model
+        self.chat_transport = chat_transport
         # The production resolver reads a trusted local projection. Injected
         # resolvers run outside admission locks, never in the streaming producer.
         self.entitlement_resolver = entitlement_resolver
@@ -408,6 +425,8 @@ class ConversationReplyService:
                 mode = require_chat_access(decision, reply_mode if routing else "premium")
             lane = "groq_free" if mode == "free" else "legacy"
             grounding = None
+            provider = self.settings.chat_provider
+            model_id = self.settings.deepseek_model if provider == "deepseek" else self.settings.gemma_model
             if mode == "free":
                 if not self.settings.free_chat_configured():
                     raise CoworkerError("free_chat_unavailable", "Free Chat is temporarily unavailable.", 503)
@@ -419,14 +438,20 @@ class ConversationReplyService:
                     raise CoworkerError("free_chat_context_unavailable", "Free Chat accepts a plain message without project, file or Work context. Use Premium Chat for this context.", 409)
                 messages = build_free_reply_messages(row.text, max_bytes=self.settings.free_chat_max_input_bytes)
                 truncated = row.sequence > 1
-                from .conversation_groq import GroqReplyModel
-                configured_model = self.groq_model or GroqReplyModel(self.settings)
-                factory = getattr(configured_model, "for_attempt", None)
-                model = factory() if callable(factory) else configured_model
+                from .conversation_providers import FREE_ADAPTERS
+                provider = select_chat_provider(db, self.settings.free_chat_providers(), mode)
+                adapter = FREE_ADAPTERS[provider]
+                model_id = self.settings.groq_model if provider == "groq" else adapter.model_id
+                if provider == "groq" and self.groq_model is not None:
+                    factory = getattr(self.groq_model, "for_attempt", None)
+                    model = factory() if callable(factory) else self.groq_model
+                else:
+                    model = adapter(self.settings, self.chat_transport)
                 output_tokens = self.settings.free_chat_max_output_tokens
             else:
-                if (not self.settings.chat_provider_configured or self.model is None
-                        or (routing and self.settings.chat_provider != "deepseek")):
+                premium = self.settings.premium_chat_providers() if routing else ()
+                available = bool(premium) if routing else self.settings.chat_provider_configured
+                if not available or self.model is None:
                     raise CoworkerError("conversation_replies_unavailable", "AI chat is not enabled for this workspace.", 409)
                 model = self.model
                 project_context = None
@@ -445,6 +470,12 @@ class ConversationReplyService:
                       "selected_sources": item.selected_sources} for item in reversed(history)],
                     project_context, grounding,
                 )
+                if "grok" in premium:
+                    provider = select_chat_provider(db, premium, mode)
+                    if provider == "grok":
+                        from .conversation_providers import GrokPremiumChat
+                        model = GrokPremiumChat(self.settings, self.chat_transport)
+                        model_id = model.model_id
                 output_tokens = MAX_OUTPUT_TOKENS
             # UTF-8 bytes plus framing/output is a conservative token reservation.
             reservation = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) + output_tokens + 512
@@ -452,7 +483,7 @@ class ConversationReplyService:
                 raise self._unavailable_entitlement()
             if mode == "free":
                 acquire_free_chat_lease(db, self.settings, owner_id=owner, resource_id=message_id,
-                                        sequence=1, reserved_tokens=reservation)
+                                        sequence=1, reserved_tokens=reservation, health_lane=f"{provider}_free")
             else:
                 day = utcnow().date().isoformat()
                 daily = db.get(DailyUsage, (owner, day))
@@ -480,9 +511,7 @@ class ConversationReplyService:
                 row.assistant_reply["reply_mode"] = mode
                 row.assistant_reply[ROUTING_METADATA_KEY] = {
                     "version": 1, "mode": mode,
-                    "provider": "groq" if mode == "free" else self.settings.chat_provider,
-                    "model": self.settings.groq_model if mode == "free" else (
-                        self.settings.deepseek_model if self.settings.chat_provider == "deepseek" else self.settings.gemma_model),
+                    "provider": provider, "model": model_id,
                     "context_policy": FREE_CONTEXT_POLICY if mode == "free" else "paid-grounding-v1",
                     "entitlement_revision": decision.revision, "policy_version": decision.policy_version,
                     "observed_at": iso(decision.observed_at), "expires_at": iso(decision.expires_at),
@@ -515,9 +544,22 @@ class ConversationReplyService:
                 if daily is not None:
                     daily.allocated_tokens = max(0, daily.allocated_tokens + adjustment)
 
-    def free_route_failed(self, error):
-        with self.sessions.begin() as db:
-            record_free_route_failure(db, self.settings, retry_after_seconds=getattr(error, "retry_after_seconds", None))
+    async def _route_failed(self, prepared, error):
+        receipt = prepared.result.get(ROUTING_METADATA_KEY)
+        if not receipt or (receipt["mode"] != "free" and "grok" not in self.settings.premium_chat_providers()):
+            return
+
+        def record():
+            with self.sessions.begin() as db:
+                record_free_route_failure(
+                    db, self.settings, health_lane=f"{receipt['provider']}_{receipt['mode']}",
+                    retry_after_seconds=getattr(error, "retry_after_seconds", None),
+                )
+        try:
+            await run_in_threadpool(record)
+        except Exception:
+            # A health-write failure must not prevent release or persist private diagnostics.
+            pass
 
     @staticmethod
     def validate_grounded_text(text, reply):
@@ -630,8 +672,7 @@ class ConversationReplyService:
                     **claim_result, "state": "completed", "text": text,
                     "completed_at": iso(utcnow()),
                 }
-                if prepared.lane == "groq_free":
-                    actual_tokens = getattr(model, "usage_tokens", None)
+                actual_tokens = prepared.usage()
             except asyncio.CancelledError as error:
                 cancelled = error
                 result = self.interrupted_reply(claim_result)
@@ -641,19 +682,15 @@ class ConversationReplyService:
                     **claim_result, "state": "failed", "text": "", "sources": [],
                     "error": "The AI reply could not be completed. Send a new message to try again.",
                 }
-                if isinstance(error, _ProviderAuthenticationError):
+                if prepared.authentication_rejected(error):
                     result["error"] = _ProviderAuthenticationError.message
                     actual_tokens = 0
-                if prepared.lane == "groq_free":
-                    try:
-                        await run_in_threadpool(self.free_route_failed, error)
-                    except Exception:
-                        pass
+                await self._route_failed(prepared, error)
             finally:
                 try:
                     await run_in_threadpool(
                         self.release, message_id, actual_tokens,
-                        prepared.owner_day if actual_tokens == 0 else None,
+                        prepared.owner_day if actual_tokens is not None else None,
                     )
                 except Exception:
                     pass
@@ -717,8 +754,7 @@ class ConversationReplyService:
                 raise ValueError("Invalid model output")
             self.validate_grounded_text(text, result)
             result = {**result, "state": "completed", "text": text, "completed_at": iso(utcnow())}
-            if prepared.lane == "groq_free":
-                actual_tokens = getattr(model, "usage_tokens", None)
+            actual_tokens = prepared.usage()
         except asyncio.CancelledError as error:
             cancelled = error
             result = self.interrupted_reply(result)
@@ -726,19 +762,15 @@ class ConversationReplyService:
             # Provider diagnostics may contain private input or credentials.
             result = {**result, "state": "failed", "text": "", "sources": [],
                 "error": "The AI reply could not be completed. Check the selected source context and send a new message to try again."}
-            if isinstance(error, _ProviderAuthenticationError):
+            if prepared.authentication_rejected(error):
                 result["error"] = _ProviderAuthenticationError.message
                 actual_tokens = 0
-            if prepared.lane == "groq_free":
-                try:
-                    await run_in_threadpool(self.free_route_failed, error)
-                except Exception:
-                    pass
+            await self._route_failed(prepared, error)
         finally:
             try:
                 await run_in_threadpool(
                     self.release, message_id, actual_tokens,
-                    prepared.owner_day if actual_tokens == 0 else None,
+                    prepared.owner_day if actual_tokens is not None else None,
                 )
             except Exception:
                 if cancelled is None:

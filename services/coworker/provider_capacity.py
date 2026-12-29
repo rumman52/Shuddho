@@ -64,8 +64,8 @@ def acquire_provider_lease(
 
     decision = None
     if getattr(settings, "access_policy_enabled", False):
-        from .access_policy import require_work_access
-        decision = require_work_access(db, settings, owner_id, operation="provider.paid_admission")
+        from .access_policy import require_paid_access
+        decision = require_paid_access(db, settings, owner_id)
 
     active_calls = int(db.scalar(select(func.count()).select_from(ProviderLease)) or 0)
     owner_calls = int(db.scalar(
@@ -219,11 +219,35 @@ def provider_capacity_snapshot(db) -> dict:
     }
 
 
+# Keep the original quota/lease key across upgrades. Adding a provider must
+# never multiply a user's allowance. Only circuit health is per provider.
 FREE_CHAT_LANE = "groq_free"
 
 
+def select_chat_provider(db, providers: tuple[str, ...], mode: str) -> str:
+    """Choose before dispatch, under the same lock as the subsequent lease."""
+    _serialize(db)
+    now = utcnow()
+    cooling = set(db.scalars(select(ProviderRouteHealth.route_lane).where(
+        ProviderRouteHealth.route_lane.in_([f"{name}_{mode}" for name in providers]),
+        ProviderRouteHealth.cooldown_until > now,
+    )))
+    for name in providers:
+        if f"{name}_{mode}" not in cooling:
+            return name
+    raise CoworkerError(f"{mode}_chat_cooldown", "Chat is recovering. Try again shortly.", 503)
+
+
+def _pending_work(db, now) -> bool:
+    from .models import AgentRun, Task
+    return any(db.scalar(select(model.id).where(
+        model.state.in_(("queued", "running")), model.cancel_requested.is_(False),
+        model.deadline_at > now,
+    ).limit(1)) is not None for model in (Task, AgentRun))
+
+
 def acquire_free_chat_lease(db, settings, *, owner_id: str, resource_id: str,
-                            sequence: int, reserved_tokens: int) -> str:
+                            sequence: int, reserved_tokens: int, health_lane: str = FREE_CHAT_LANE) -> str:
     """Serialize one free claim with the existing global admission lock.
 
     Two adjacent fixed windows are counted, conservatively covering every rolling
@@ -243,7 +267,7 @@ def acquire_free_chat_lease(db, settings, *, owner_id: str, resource_id: str,
         if existing.owner_id != owner_id or existing.reserved_tokens != reserved_tokens or existing.route_lane != FREE_CHAT_LANE:
             raise CoworkerError("provider_reservation", "The provider reservation could not be recovered.", 409)
         return existing.id
-    health = db.get(ProviderRouteHealth, FREE_CHAT_LANE)
+    health = db.get(ProviderRouteHealth, health_lane)
     if health is not None:
         until = health.cooldown_until
         if until.tzinfo is None:
@@ -251,6 +275,8 @@ def acquire_free_chat_lease(db, settings, *, owner_id: str, resource_id: str,
         if now < until:
             raise CoworkerError("free_chat_cooldown", "Free Chat is recovering. Try again shortly.", 503)
     active = int(db.scalar(select(func.count()).select_from(ProviderLease)) or 0)
+    if settings.shared_staging_slot() and _pending_work(db, now):
+        raise CoworkerError("free_chat_capacity_busy", "Free Chat is busy. Try again shortly.", 429)
     free = int(db.scalar(select(func.count()).select_from(ProviderLease).where(ProviderLease.route_lane == FREE_CHAT_LANE)) or 0)
     owner = int(db.scalar(select(func.count()).select_from(ProviderLease).where(
         ProviderLease.route_lane == FREE_CHAT_LANE, ProviderLease.owner_id == owner_id)) or 0)
@@ -299,7 +325,8 @@ def acquire_free_chat_lease(db, settings, *, owner_id: str, resource_id: str,
     return lease.id
 
 
-def record_free_route_failure(db, settings, *, retry_after_seconds: int | None = None) -> None:
+def record_free_route_failure(db, settings, *, retry_after_seconds: int | None = None,
+                              health_lane: str = FREE_CHAT_LANE) -> None:
     """A shared, bounded circuit cooldown; never retry the dispatched claim."""
     _serialize(db)
     seconds = settings.free_chat_cooldown_seconds
@@ -307,9 +334,9 @@ def record_free_route_failure(db, settings, *, retry_after_seconds: int | None =
         seconds = max(seconds, min(retry_after_seconds, 300))
     seconds = max(1, min(seconds, 300))
     until = utcnow() + timedelta(seconds=seconds)
-    health = db.get(ProviderRouteHealth, FREE_CHAT_LANE)
+    health = db.get(ProviderRouteHealth, health_lane)
     if health is None:
-        db.add(ProviderRouteHealth(route_lane=FREE_CHAT_LANE, cooldown_until=until))
+        db.add(ProviderRouteHealth(route_lane=health_lane, cooldown_until=until))
     else:
         existing = health.cooldown_until
         if existing.tzinfo is None:

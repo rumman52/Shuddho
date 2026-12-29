@@ -87,3 +87,24 @@ def test_unbound_or_incomplete_external_approvals_cannot_qualify():
         value["approvals"][name]["runtime_sha256"] = "0"*64
         with pytest.raises(ValueError):
             qualify(value)
+
+
+def test_new_route_manifest_binds_model_approvals_and_excludes_staging_exceptions():
+    data = bundle()
+    data["runtime"].update(free_model=None, free_routes={"gemini": "gemini-3.1-flash-lite"},
+                           premium_routes={"deepseek": "deepseek-flash", "grok": "grok-4.7"},
+                           premium_primary="deepseek")
+
+    def bind(value):
+        for entry in value["approvals"].values():
+            entry["runtime_sha256"] = canonical_sha256(value["runtime"])
+        return value
+
+    assert qualify(bind(data))["activated"] is False
+    for change in ({"single_slot_staging": True}, {"temporary_staging_plans": True},
+                   {"free_routes": {"openrouter": "openrouter/auto"}},
+                   {"premium_routes": {"gemini": "gemini-3.1-flash-lite"}}, {"premium_primary": "groq"}):
+        test = deepcopy(data)
+        test["runtime"].update(change)
+        with pytest.raises(ValueError):
+            qualify(bind(test))
