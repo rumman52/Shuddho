@@ -15,7 +15,7 @@ import httpx
 
 from scripts.cohort_release_gate import validate_rollout
 from scripts.pr_ci_reuse import CI_PATH
-from scripts.ruke_pilot_eval import REQUIRED_DAY9_CI
+from scripts.native_ci_receipt import REQUIRED_DAY9_CI
 from scripts.staging_release_evidence import (
     StagingReleaseEvidenceError, _read_rollout_manifest, parse_time,
     passed as release_passed, require_revision, write_private_json,
