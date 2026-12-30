@@ -466,6 +466,7 @@ export type FlyRepositoryTest = Omit<SandboxExecution, "kind" | "state" | "resul
 export type FlyTestOptions = { profile: FlyTestProfile; case_manifest_path?: string };
 export type FlyTestAdmission = { session_id: string; session: SandboxSession; execution: FlyRepositoryTest; idempotent: boolean };
 export type Workspace = {
+  account_only?: boolean;
   access?: import("./workspaceAccess").WorkspaceAccess;
   account_id: string; workspace_name: string; preferences: { language?: string; writing_goal?: string; tone_goal?: string; personal_dictionary?: string[] };
   usage: { tasks_today: number }; limits: { daily_tasks: number; upload_bytes: number };

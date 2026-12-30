@@ -92,8 +92,12 @@ async def require_principal(request: Request) -> Principal:
     container = getattr(request.app.state, "coworker", None)
     if container is None:
         raise CoworkerError("coworker_unavailable", "The coworker workspace is not available yet.", 503)
+    return await verify_bearer(request, container.verifier)
+
+
+async def verify_bearer(request: Request, verifier: JwtVerifier) -> Principal:
     authorization = request.headers.get("authorization", "")
     scheme, _, token = authorization.partition(" ")
     if scheme.lower() != "bearer" or not token:
         raise CoworkerError("sign_in_required", "Sign in to use your coworker workspace.", 401)
-    return await container.verifier.verify(token)
+    return await verifier.verify(token)
