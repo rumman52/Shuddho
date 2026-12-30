@@ -504,9 +504,12 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     setActivity([]);
     if (!selected) return;
     const controller = new AbortController();
+    const page = window.document;
+    let timer: number | undefined;
     let polling = false;
+    let refreshOnSettle = false;
     const reload = async () => {
-      if (polling || controller.signal.aborted) return;
+      if (polling || controller.signal.aborted || page?.hidden) return;
       polling = true;
       const revision = refreshOrder.current.start();
       try {
@@ -533,11 +536,34 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
           setError(cause instanceof Error ? cause.message : "Could not refresh conversation.");
       } finally {
         polling = false;
+        if (refreshOnSettle) {
+          refreshOnSettle = false;
+          void reload();
+        }
       }
     };
-    void reload();
-    const timer = window.setInterval(() => { void reload(); }, 5000);
-    return () => { controller.abort(); window.clearInterval(timer); refreshOrder.current.invalidate(); };
+    // Pause only automatic reads. Streaming replies and user actions have
+    // separate lifetimes and must survive a tab change.
+    const syncVisibility = () => {
+      if (page?.hidden) {
+        window.clearInterval(timer);
+        timer = undefined;
+        refreshOnSettle = false;
+      } else if (timer === undefined) {
+        // Coalesce quick returns while a pre-hide request is still in flight.
+        if (polling) refreshOnSettle = true;
+        else void reload();
+        timer = window.setInterval(() => { void reload(); }, 5000);
+      }
+    };
+    page?.addEventListener("visibilitychange", syncVisibility);
+    syncVisibility();
+    return () => {
+      page?.removeEventListener("visibilitychange", syncVisibility);
+      window.clearInterval(timer);
+      controller.abort();
+      refreshOrder.current.invalidate();
+    };
   }, [client, selected]);
 
   async function linkProjectConversation(conversationId: string) {

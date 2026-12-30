@@ -34,15 +34,79 @@ function fixture(initial = [] as typeof record[]) {
   };
   return { client, calls };
 }
-async function mount(run: (tree: ReactTestRenderer, data: ReturnType<typeof fixture>) => Promise<void>, data = fixture(), extraProps: Partial<React.ComponentProps<typeof ConversationWorkspace>> = {}, search = "") {
+async function mount(run: (tree: ReactTestRenderer, data: ReturnType<typeof fixture>) => Promise<void>, data = fixture(), extraProps: Partial<React.ComponentProps<typeof ConversationWorkspace>> = {}, search = "", page?: EventTarget & { hidden: boolean }) {
   const previous = globalThis.window;
-  globalThis.window = { location: { search }, setInterval, clearInterval } as unknown as Window & typeof globalThis;
+  globalThis.window = { location: { search }, document: page, setInterval, clearInterval } as unknown as Window & typeof globalThis;
   let tree!: ReactTestRenderer;
   try {
     await act(async () => { tree = create(<ConversationWorkspace client={data.client as unknown as CoworkerClient} openAgent={() => undefined} {...extraProps} />); });
     await run(tree, data);
   } finally { if (tree) await act(async () => tree.unmount()); globalThis.window = previous; }
 }
+for (const initiallyHidden of [false, true]) {
+  test(`conversation polling follows visibility (initially hidden: ${initiallyHidden})`, async context => {
+    context.mock.timers.enable({ apis: ["setInterval"] });
+    const page = Object.assign(new EventTarget(), { hidden: initiallyHidden });
+    const data = fixture([record]);
+    const reads = { history: 0, activity: 0, list: 0 };
+    data.client.conversationHistory = async () => { reads.history++; return { items: [] }; };
+    data.client.conversationActivityHistory = async () => { reads.activity++; return { items: [] }; };
+    data.client.conversations = async () => { reads.list++; return { items: [record] }; };
+    const visibility = (hidden: boolean) => act(async () => {
+      page.hidden = hidden;
+      page.dispatchEvent(new Event("visibilitychange"));
+    });
+    const advance = (ms: number) => act(async () => { context.mock.timers.tick(ms); });
+    const expectPolls = (count: number) => assert.deepEqual(reads, {
+      history: count, activity: count, list: 1 + count, // Initial list discovery is separate.
+    });
+    let count = initiallyHidden ? 0 : 1;
+    await mount(async () => {
+      expectPolls(count);
+      await visibility(true);
+      await advance(20 * 60 * 1000);
+      expectPolls(count);
+      await visibility(false);
+      expectPolls(++count);
+      await advance(4999);
+      expectPolls(count);
+      await advance(1);
+      expectPolls(++count);
+      await visibility(true);
+      await visibility(false);
+      expectPolls(++count);
+    }, data, {}, "", page);
+    await visibility(true);
+    await visibility(false);
+    await advance(5000);
+    expectPolls(count);
+  });
+}
+
+test("returning to a slow conversation queues only one refresh after the current read", async () => {
+  const page = Object.assign(new EventTarget(), { hidden: false });
+  const data = fixture([record]);
+  let complete!: () => void;
+  const pending = new Promise<void>(resolve => { complete = resolve; });
+  let reads = 0;
+  data.client.conversationHistory = async () => {
+    if (++reads === 1) await pending;
+    return { items: [] };
+  };
+  await mount(async () => {
+    assert.equal(reads, 1);
+    await act(async () => {
+      for (const hidden of [true, false, true, false]) {
+        page.hidden = hidden;
+        page.dispatchEvent(new Event("visibilitychange"));
+      }
+    });
+    assert.equal(reads, 1);
+    await act(async () => { complete(); await pending; });
+    assert.equal(reads, 2);
+  }, data, {}, "", page);
+});
+
 async function send(tree: ReactTestRenderer, text: string) {
   await act(async () => tree.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: text } }));
   await act(async () => tree.root.findByProps({ "aria-label": "Message composer" }).props.onSubmit({ preventDefault() {} }));
@@ -1303,6 +1367,8 @@ test("reconnect preserves message identity and mode after a lost response", asyn
 
 test("a history poll cannot erase an in-flight delta and resumes after the reply closes", async context => {
   context.mock.timers.enable({ apis: ["setInterval"] });
+  const page = Object.assign(new EventTarget(), { hidden: false });
+  let streamSignal!: AbortSignal;
   const data = fixture([record]);
   const message = { id: "saved-message", conversation_id: record.id, sequence: 1, text: "Hello",
     selected_sources: [], resource_links: [], created_at: timestamp };
@@ -1318,7 +1384,8 @@ test("a history poll cannot erase an in-flight delta and resumes after the reply
   Object.assign(data.client, {
     runtimeManifest: async () => ({ capabilities: { conversation_replies: true } }),
     replyToConversationMessageStream: async (_id: string, _mid: string, _seq: number,
-      update: (reply: { state: "generating"; text: string }) => void) => {
+      update: (reply: { state: "generating"; text: string }) => void, signal: AbortSignal) => {
+      streamSignal = signal;
       update({ state: "generating", text: "Delta_44বাংলা" });
       await new Promise<void>(resolve => { finish = resolve; });
       settled = true;
@@ -1331,11 +1398,24 @@ test("a history poll cannot erase an in-flight delta and resumes after the reply
     try {
       assert.match(JSON.stringify(tree.toJSON()), /Delta_44বাংলা/);
       await act(async () => { context.mock.timers.tick(5000); });
+      const beforeHide = reads;
+      await act(async () => {
+        page.hidden = true;
+        page.dispatchEvent(new Event("visibilitychange"));
+        context.mock.timers.tick(5000);
+      });
+      assert.equal(reads, beforeHide);
+      assert.equal(streamSignal.aborted, false);
+      await act(async () => {
+        page.hidden = false;
+        page.dispatchEvent(new Event("visibilitychange"));
+      });
+      assert.equal(reads, beforeHide + 1);
       assert.match(JSON.stringify(tree.toJSON()), /Delta_44বাংলা/);
     } finally { await act(async () => { finish(); }); }
     const before = reads;
     await act(async () => { context.mock.timers.tick(5000); });
     assert.ok(reads > before);
     assert.match(JSON.stringify(tree.toJSON()), /Delta_44বাংলা উত্তর/);
-  }, data);
+  }, data, {}, "", page);
 });
