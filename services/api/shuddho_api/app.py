@@ -402,10 +402,16 @@ app.add_middleware(
 # writing profile is never used to establish ownership of coworker resources.
 from services.coworker.config import enabled as coworker_enabled
 
-if coworker_enabled():
-    from services.coworker.api import mount as mount_coworker
+account_only = os.getenv("SHUDDHO_ACCOUNT_ONLY", "false").lower() == "true"
+if account_only and (
+    coworker_enabled() or _colocated_worker()
+    or os.getenv("SHUDDHO_ENABLE_LLM", "").lower() != "false"
+    or os.getenv("SHUDDHO_ACCESS_POLICY_ENABLED", "").lower() != "true"
+):
+    raise RuntimeError("Account-only access requires policy enforcement, Coworker off and AI off.")
+
+if coworker_enabled() or account_only:
     from services.coworker.config import Settings as CoworkerSettings
-    from services.coworker.container import Container as CoworkerContainer
     from services.coworker.migrate import DatabaseReadinessError, check as check_database_revision
 
     coworker_settings = CoworkerSettings.from_env()
@@ -419,7 +425,15 @@ if coworker_enabled():
         raise DatabaseReadinessError(
             f"Coworker database readiness failed ({type(error).__name__})."
         ) from None
-    mount_coworker(app, CoworkerContainer.create(coworker_settings))
+    if account_only:
+        from services.coworker.account_api import mount_account
+
+        mount_account(app, coworker_settings)
+    else:
+        from services.coworker.api import mount as mount_coworker
+        from services.coworker.container import Container as CoworkerContainer
+
+        mount_coworker(app, CoworkerContainer.create(coworker_settings))
 
 normalizer = BanglaNormalizer()
 spell_engine = SpellEngine(

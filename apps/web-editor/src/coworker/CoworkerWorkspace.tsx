@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEve
 import { CoworkerClient, WorkspaceError, isTextArtifact, terminal, type ConversationRecord, type CoworkerTask, type CoworkerView, type EmailDraft, type ResearchOptions, type SkillId, type SourceDocument, type WorkSkill, type Workspace } from "./client";
 import DraftPreview, { draftTitle } from "./DraftPreview";
 import ActionWorkspace from "./ActionWorkspace";
+import AccountOverview from "./AccountOverview";
 import AgentWorkspace from "./AgentWorkspace";
 import ConversationWorkspace from "./ConversationWorkspace";
 import WorkspaceNavigation from "./WorkspaceNavigation";
@@ -79,13 +80,22 @@ export function TaskResult({ task, client, revise, prepareEmail, prepareSocial }
   </section>;
 }
 
-export default function CoworkerWorkspace({ client, email, signOut, initialDraft = "", onInitialDraftChange }: {
+type WorkspaceProps = {
   client: CoworkerClient;
   email: string;
   signOut: () => Promise<void>;
   initialDraft?: string;
   onInitialDraftChange?: (draft: string) => void;
-}) {
+};
+
+export default function CoworkerWorkspace(props: WorkspaceProps) {
+  // Choose before mounting any chat, task or connector effects.
+  return import.meta.env.VITE_ACCOUNT_ONLY === "true"
+    ? <AccountOverview key={props.email} client={props.client} email={props.email} signOut={props.signOut} />
+    : <FullWorkspace {...props} />;
+}
+
+function FullWorkspace({ client, email, signOut, initialDraft = "", onInitialDraftChange }: WorkspaceProps) {
   const [chatEntry, setChatEntry] = useState({ revision: 0, startEmpty: false });
   const [projectEntryRevision, setProjectEntryRevision] = useState(0);
   const [projectCreateMode, setProjectCreateMode] = useState(false);
