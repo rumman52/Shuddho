@@ -554,7 +554,8 @@ class Settings:
 
     def free_chat_providers(self) -> tuple[str, ...]:
         routes = []
-        if (self.groq_free_account_verified and self.groq_api_key.strip()
+        if (self.entitlement_source != "staging-free"
+                and self.groq_free_account_verified and self.groq_api_key.strip()
                 and self.groq_model == "openai/gpt-oss-20b"):
             routes.append("groq")
         if self.gemini_free_account_verified and self.gemini_free_api_key.strip():
@@ -564,7 +565,8 @@ class Settings:
         return tuple(routes)
 
     def premium_chat_providers(self) -> tuple[str, ...]:
-        if self.chat_provider != "deepseek" or not (self.access_policy_enabled and self.chat_tier_routing_enabled):
+        if (self.entitlement_source == "staging-free" or self.chat_provider != "deepseek"
+                or not (self.access_policy_enabled and self.chat_tier_routing_enabled)):
             return ()
         routes = ["deepseek"] if self.chat_provider_configured else []
         if self.grok_premium_enabled and self.xai_api_key.strip():
@@ -574,6 +576,11 @@ class Settings:
         return tuple(routes)
 
     def entitlement_configured(self) -> bool:
+        if self.entitlement_source == "staging-free":
+            return bool(self.limited_staging() and self.auth_issuer
+                        and self.access_policy_enabled and self.chat_tier_routing_enabled
+                        and self.entitlement_source_version == "v1"
+                        and 1 <= self.entitlement_max_age_seconds <= 300)
         return bool(
             (self.entitlement_source != "staging-cohort" or self.staging_plan_deadline() is not None)
             and self.entitlement_source and len(self.entitlement_source) <= 80

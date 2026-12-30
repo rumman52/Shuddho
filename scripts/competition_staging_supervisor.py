@@ -59,9 +59,20 @@ def validate(env: dict[str, str]) -> int:
     ):
         if env.get(name, "false").lower() != "false":
             raise LauncherError(f"{name} must remain false in the staging demo.")
-    for name in ("DEEPSEEK_API_KEY", "DEEPSEEK_MODEL"):
-        if not env.get(name, "").strip():
-            raise LauncherError(f"{name} is required.")
+    free_only = (
+        env.get("SHUDDHO_ENTITLEMENT_SOURCE") == "staging-free"
+        and env.get("SHUDDHO_ENTITLEMENT_SOURCE_VERSION") == "v1"
+        and env.get("SHUDDHO_ACCESS_POLICY_ENABLED") == "true"
+        and env.get("SHUDDHO_CHAT_TIER_ROUTING_ENABLED") == "true"
+        and any(env.get(f"SHUDDHO_{provider}_FREE_ACCOUNT_VERIFIED") == "true"
+                and env.get(key, "").strip() for provider, key in (
+                    ("GEMINI", "GEMINI_FREE_API_KEY"), ("OPENROUTER", "OPENROUTER_API_KEY"),
+                ))
+    )
+    if not free_only:
+        for name in ("DEEPSEEK_API_KEY", "DEEPSEEK_MODEL"):
+            if not env.get(name, "").strip():
+                raise LauncherError(f"{name} is required.")
     try:
         staging_prerequisite_preflight.validate(env, credential_scope="hosted")
     except staging_prerequisite_preflight.PreflightFailure as error:
