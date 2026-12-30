@@ -317,3 +317,86 @@ def test_grok_usage_and_authentication_rejection_update_both_paid_ledgers(contai
         assert db.scalar(select(ProviderDailyUsage.allocated_tokens)) == expected
         assert db.scalar(select(DailyUsage.allocated_tokens)) == expected
         assert db.scalar(select(ProviderLease)) is None
+
+
+def free_only(settings, owner):
+    return replace(
+        settings, entitlement_source="staging-free", cohort_account_ids=frozenset({owner}),
+        staging_free_account_id="", staging_paid_account_id="", staging_plans_expire_at="", deepseek_api_key="")
+
+
+def test_staging_free_boot_needs_only_a_verified_free_provider():
+    source = env() | {
+        "SHUDDHO_ENTITLEMENT_SOURCE": "staging-free", "SHUDDHO_ENTITLEMENT_SOURCE_VERSION": "v1",
+        "SHUDDHO_ACCESS_POLICY_ENABLED": "true", "SHUDDHO_CHAT_TIER_ROUTING_ENABLED": "true",
+        "SHUDDHO_FREE_CHAT_ADMISSION_ENABLED": "true", "SHUDDHO_GEMINI_FREE_ACCOUNT_VERIFIED": "true",
+        "GEMINI_FREE_API_KEY": "fixture-google",
+    }
+    del source["DEEPSEEK_API_KEY"], source["DEEPSEEK_MODEL"]
+    assert launcher().validate(source) == 10000
+    for key in ("SHUDDHO_GEMINI_FREE_ACCOUNT_VERIFIED", "GEMINI_FREE_API_KEY",
+                "SHUDDHO_ACCESS_POLICY_ENABLED", "SHUDDHO_CHAT_TIER_ROUTING_ENABLED",
+                "SHUDDHO_COWORKER_COHORT_ENFORCED", "SHUDDHO_ENTITLEMENT_SOURCE"):
+        with pytest.raises(launcher().LauncherError):
+            launcher().validate(source | {key: ""})
+
+
+@pytest.mark.parametrize("provider", ["gemini", "openrouter"])
+def test_staging_free_existing_login_gets_plain_chat_without_paid_identity(container, signed_client, provider):
+    settings, owner, other = staging(container)
+    settings = replace(free_only(settings, owner), gemini_free_account_verified=provider == "gemini")
+    hits = []
+
+    def respond(request):
+        hits.append(request.url.host)
+        return answer(request)
+
+    routed_service(container, settings, respond)
+    client, headers = signed_client
+    auth = headers("free-trial")
+    profile = client.get("/api/v1/me", headers=auth)
+    assert profile.status_code == 200
+    assert profile.json()["access"] == {
+        "enabled": True, "status": "known", "tier": "free", "allowed_reply_modes": ["free"],
+        "default_reply_mode": "free", "can_start_work": False,
+    }
+    assert settings.premium_chat_providers() == ()
+    assert settings.free_chat_providers() == (("gemini", "openrouter") if provider == "gemini" else ("openrouter",))
+    assert client.get("/api/v1/me", headers=headers("paid-trial")).status_code == 403
+    chat, _ = container.conversations.create(owner, ConversationCreate(title="Free"), str(uuid4()))
+    message = append(container, owner, chat)
+    path = f'/api/v1/conversations/{chat["id"]}/messages/{message["id"]}/reply'
+    payload = {"expected_sequence": message["sequence"]}
+    assert client.post(path, headers=auth, json=dict(payload, reply_mode="premium")).status_code == 403
+    for _ in range(2):
+        result = client.post(path, headers=auth, json=payload)
+        assert result.status_code == 200 and result.json()["reply_mode"] == "free"
+    assert hits == [KEYS[provider][0]]
+    with container.repository.sessions() as db:
+        assert db.get(AccountEntitlement, owner) is None
+        assert resolve_entitlement(db, settings, other).tier == "UNKNOWN"
+        with pytest.raises(CoworkerError, match="paid access"):
+            require_work_access(db, settings, owner)
+
+
+def test_staging_free_never_overrides_stored_decisions_or_production(container):
+    from test_chat_tier_routing import publish
+
+    base, owner, other = staging(container)
+    settings = free_only(base, owner)
+    with container.repository.sessions() as db:
+        decision = resolve_entitlement(db, settings, owner)
+        assert decision.tier == "FREE" and decision.is_fresh()
+        assert not decision.is_fresh(now=decision.observed_at + timedelta(seconds=301))
+        for change in (dict(environment="production"), dict(cohort_enforced=False),
+                       dict(competition_colocated_worker=False), dict(entitlement_source_version="v2"),
+                       dict(auth_issuer="different"), dict(cohort_account_ids=frozenset({other})),
+                       dict(chat_tier_routing_enabled=False), dict(access_policy_enabled=False)):
+            changed = replace(settings, **change)
+            assert resolve_entitlement(db, changed, owner).tier == "UNKNOWN"
+            assert work_access_sha256(changed) != work_access_sha256(settings)
+    container.settings = replace(settings, entitlement_source="fixture-authority", entitlement_source_version="fixture-v1")
+    publish(container, owner, "PAID")
+    with container.repository.sessions() as db:
+        assert resolve_entitlement(db, settings, owner).tier == "UNKNOWN"
+        assert resolve_entitlement(db, container.settings, owner).tier == "PAID"

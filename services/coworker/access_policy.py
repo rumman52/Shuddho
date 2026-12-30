@@ -2,7 +2,8 @@
 
 The projection writer is deliberately not an HTTP API. An independently reviewed
 billing/provisioning integration must normalize business states and publish an
-ordered receipt. Empty configuration and absent rows mean UNKNOWN, never FREE.
+ordered receipt. Only explicitly configured staging cohorts can operate without
+a receipt. The free-only staging policy cannot issue paid decisions.
 """
 from __future__ import annotations
 
@@ -53,22 +54,29 @@ def resolve_entitlement(db, settings, owner: str, now: datetime | None = None) -
         return unknown
     try:
         row = db.get(AccountEntitlement, owner, populate_existing=True)
-        if settings.entitlement_source == "staging-cohort":
+        if settings.entitlement_source in {"staging-cohort", "staging-free"}:
             from .auth import Principal
-            deadline = settings.staging_plan_deadline()
-            if (row is not None or owner not in settings.cohort_account_ids
-                    or deadline is None or now >= deadline):
+            if row is not None or owner not in settings.cohort_account_ids:
                 return unknown
             account = db.get(Account, owner)
             if (account is None or account.issuer != settings.auth_issuer
                     or Principal(account.issuer, account.subject, 0).account_id != owner):
                 return unknown
-            tier = "PAID" if owner == settings.staging_paid_account_id else "FREE"
-            binding = f"{owner}:{tier}:{deadline.isoformat()}"
+            # The operator-maintained allowlist is the grant for free-only staging.
+            # Keep its revision stable across the preflight and locked recheck.
+            tier = "FREE"
+            expires = now + timedelta(seconds=settings.entitlement_max_age_seconds)
+            binding = f"staging-free:v1:{owner}"
+            if settings.entitlement_source == "staging-cohort":
+                deadline = settings.staging_plan_deadline()
+                if deadline is None or now >= deadline:
+                    return unknown
+                tier = "PAID" if owner == settings.staging_paid_account_id else "FREE"
+                expires = min(deadline, expires)
+                binding = f"{owner}:{tier}:{deadline.isoformat()}"
             return EntitlementDecision(
                 owner, tier, settings.entitlement_source, ACCESS_POLICY_VERSION,
-                sha256(binding.encode()).hexdigest(), now,
-                min(deadline, now + timedelta(seconds=settings.entitlement_max_age_seconds)),
+                sha256(binding.encode()).hexdigest(), now, expires,
             )
     except SQLAlchemyError:
         # The caller aborts admission and its transaction; do not use old values.
@@ -157,7 +165,8 @@ def publish_entitlement(db, settings, *, owner: str, tier: Tier, source: str,
     """
     now = utcnow()
     observed_at, expires_at = _aware(observed_at), _aware(expires_at)
-    if (source == "staging-cohort" or not settings.entitlement_configured() or source != settings.entitlement_source
+    if (source in {"staging-cohort", "staging-free"} or not settings.entitlement_configured()
+        or source != settings.entitlement_source
         or source_version != settings.entitlement_source_version
         or tier not in {"FREE", "PAID", "UNKNOWN"}
         or not revision or len(revision) > 128

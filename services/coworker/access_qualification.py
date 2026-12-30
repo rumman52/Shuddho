@@ -11,6 +11,9 @@ ACCESS_SCHEMA_REVISION = "0075_document_lifecycle"
 
 def work_access_identity(settings) -> dict:
     binding = [settings.entitlement_source, settings.entitlement_source_version]
+    if settings.entitlement_source == "staging-free":
+        binding.extend([settings.auth_issuer, sorted(settings.cohort_account_ids),
+                        settings.entitlement_configured()])
     if settings.entitlement_source == "staging-cohort":
         binding.extend([settings.staging_free_account_id, settings.staging_paid_account_id,
                         settings.staging_plans_expire_at, bool(settings.staging_plan_deadline())])
@@ -77,7 +80,7 @@ def chat_access_manifest(settings, repository) -> dict:
                            for name in premium},
         "premium_primary": premium[0] if premium else None,
         "single_slot_staging": settings.shared_staging_slot(),
-        "temporary_staging_plans": settings.entitlement_source == "staging-cohort",
+        "temporary_staging_plans": settings.entitlement_source in {"staging-cohort", "staging-free"},
         "free_context_policy": FREE_CONTEXT_POLICY,
         "free_limits": {name: getattr(settings, "free_chat_" + name) for name in (
             "rpm", "rpd", "tpm", "tpd", "account_rpd", "max_input_bytes", "max_output_tokens",
