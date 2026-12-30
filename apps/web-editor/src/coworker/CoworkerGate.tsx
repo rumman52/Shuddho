@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { type Session } from "@supabase/supabase-js";
 import { isLegacyRecovery } from "@rukh/auth/location";
 import { getRukhAuthClient } from "@rukh/auth";
+import { liveGoogleUrl, usesLiveGoogle } from "./liveGoogle";
 import { RukhCompanionMark } from "./CoworkerWelcome";
 import CoworkerEntry from "./CoworkerEntry";
 import CoworkerWorkspace from "./CoworkerWorkspace";
@@ -357,8 +358,14 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
     const id = startOperation();
     if (id === null || !auth) return;
     try {
-      const { error } = await auth.auth.signInWithOAuth({ provider: "google", options: { redirectTo: authReturnUrl() } });
+      const { origin } = browserLocation();
+      const live = usesLiveGoogle(origin, import.meta.env.VITE_SUPABASE_URL);
+      const { data, error } = await auth.auth.signInWithOAuth({
+        provider: "google",
+        options: live ? { redirectTo: origin + "/coworker", skipBrowserRedirect: true } : { redirectTo: authReturnUrl() },
+      });
       if (error) throw error;
+      if (live && isCurrent(id)) window.location.assign(liveGoogleUrl(data.url, data.flowId, destinationRef.current));
     } catch (failure) {
       if (isCurrent(id)) setError("Google sign-in could not start. Try again or use email.");
     } finally { endOperation(id); }
