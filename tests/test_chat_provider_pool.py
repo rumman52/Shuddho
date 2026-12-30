@@ -84,18 +84,45 @@ def test_fixed_adapter_end_to_end(container, provider, streaming):
     assert request.url.host == host and request.url.scheme == "https"
     assert request.headers["authorization"] == f"Bearer {key}"
     body = json.loads(request.content)
-    assert body["model"] == model and body["stream"] is streaming
+    assert body["model"] == model
+    assert body["stream"] is (streaming and provider != "openrouter")
     assert not {"tools", "functions", "plugins"} & body.keys()
     if not paid:
         assert [item["role"] for item in body["messages"]] == ["system", "user"]
         assert "prior sensitive text" not in str(body) and body["messages"][-1]["content"] == message["text"]
     if provider == "openrouter":
+        assert request.headers["accept"] == "application/json"
+        assert body["provider"]["allow_fallbacks"] is False
         assert body["provider"]["max_price"] == {"completion": 0, "prompt": 0, "request": 0}
     with service.sessions() as db:
         receipt = db.get(ConversationMessage, message["id"]).assistant_reply["_routing"]
         assert (receipt["provider"], receipt["model"]) == (provider, model)
         assert (db.scalar(select(ProviderDailyUsage)) is not None) == paid
         assert (db.scalar(select(DailyUsage)) is not None) == paid
+        assert db.scalar(select(ProviderLease)) is None
+
+
+@pytest.mark.parametrize("status", [200, 429])
+def test_openrouter_stream_rejects_partial_output_and_never_retries(container, caplog, status):
+    _, owner, chat, _ = configured(container, "FREE", settings_changes=EXTRA)
+    settings = replace(container.settings, groq_free_account_verified=False, gemini_free_account_verified=False)
+    requests = []
+
+    def incomplete(request):
+        requests.append(request.url.host)
+        return httpx.Response(status, json={"choices": [{"finish_reason": "length",
+            "message": {"content": "private partial response"}}]})
+
+    service = routed_service(container, settings, incomplete)
+    message = append(container, owner, chat, "private user request")
+    for stream in (True, False):
+        result = asyncio.run(invoke(service, owner, chat, message, "free", stream))
+        assert result["state"] == "failed" and not result["text"]
+    assert requests == ["openrouter.ai"]
+    assert ("http_429" if status == 429 else "invalid_response") in caplog.text
+    assert all(value not in caplog.text for value in ("private partial response", "private user request", "fixture-router"))
+    with service.sessions() as db:
+        assert db.get(ProviderRouteHealth, "openrouter_free") is not None
         assert db.scalar(select(ProviderLease)) is None
 
 

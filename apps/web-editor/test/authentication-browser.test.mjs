@@ -19,15 +19,15 @@ const account = {
   app_metadata: {}, user_metadata: {}, created_at: "2026-12-26T00:00:00Z",
 };
 
-async function startServer(authConfigured) {
+async function startServer(authConfigured, issuer = identity) {
   const server = await createServer({
     root: fileURLToPath(new URL("..", import.meta.url)),
     configFile: fileURLToPath(new URL("../vite.config.ts", import.meta.url)),
-    cacheDir: join(cacheRoot, authConfigured ? "configured" : "unavailable"),
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
+    cacheDir: join(cacheRoot, issuer !== identity ? "pilot" : authConfigured ? "configured" : "unavailable"),
+    server: { host: "127.0.0.1", port: 0, strictPort: false, ...(issuer !== identity ? { hmr: false } : {}) },
     define: {
       "import.meta.env.VITE_COWORKER_ENABLED": '"true"',
-      "import.meta.env.VITE_SUPABASE_URL": JSON.stringify(authConfigured ? identity : ""),
+      "import.meta.env.VITE_SUPABASE_URL": JSON.stringify(authConfigured ? issuer : ""),
       "import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY": JSON.stringify(authConfigured ? "sb_publishable_auth_browser_test" : ""),
       "import.meta.env.VITE_COWORKER_API_BASE_URL": '"/backend"',
       "import.meta.env.VITE_COWORKER_APP_URL": '"/coworker"',
@@ -53,14 +53,24 @@ after(async () => {
   if (cacheRoot) await rm(cacheRoot, { recursive: true, force: true });
 });
 
-async function fixture(viewport = { width: 1440, height: 900 }) {
+async function fixture(viewport = { width: 1440, height: 900 }, pilot) {
   const context = await browser.newContext({ viewport });
+  if (pilot) {
+    // Route this origin exclusively to local Vite. Block every other request
+    // except the synthetic endpoints registered below.
+    await context.route("**/*", route => route.abort());
+    await context.route(pilot.origin + "/**", async route => {
+      const url = new URL(route.request().url());
+      const response = await route.fetch({ url: pilot.local + url.pathname + url.search, maxRedirects: 0 });
+      return route.fulfill({ response });
+    });
+  }
   const state = { owner: account, refreshes: 0, exchanges: [], failure: "", signIns: [], signUps: [], resets: [], resends: [], updates: [], unexpected: [] };
   const session = () => ({
     access_token: "auth-browser-owner-token", refresh_token: "auth-browser-refresh-token", token_type: "bearer",
     expires_in: 3600, expires_at: Math.floor(Date.now() / 1000) + 3600, user: state.owner,
   });
-  await context.route(identity + "/auth/v1/**", async route => {
+  await context.route((pilot?.issuer ?? identity) + "/auth/v1/**", async route => {
     const request = route.request();
     const url = new URL(request.url());
     const headers = {
@@ -101,7 +111,10 @@ async function fixture(viewport = { width: 1440, height: 900 }) {
   page.setDefaultTimeout(15000);
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
-  return { page, state, errors, async close() { await context.close(); } };
+  return { page, state, errors, async close() {
+    if (pilot) await context.unrouteAll({ behavior: "wait" });
+    await context.close();
+  } };
 }
 
 const authUrl = (path, returnTo) => configured.base + path + (returnTo ? "?" + new URLSearchParams({ returnTo }) : "");
@@ -250,6 +263,8 @@ test("signup validates confirmation and enables email resend only after its cool
     assert.equal(await f.page.getByLabel("Password", { exact: true }).count(), 0);
     await f.page.clock.fastForward(60_000);
     await f.page.getByRole("button", { name: "Resend email", exact: true }).click();
+    // The click starts an asynchronous PKCE challenge before the HTTP request.
+    await f.page.getByRole("button", { name: /Resend email in \d+s/ }).waitFor();
     assert.equal(f.state.resends.length, 1);
     assert.equal(f.state.resends[0].payload.type, "signup");
     assert.equal(f.state.resends[0].payload.email, account.email);
@@ -395,6 +410,35 @@ test("Google PKCE callback is exchanged once by the originating browser before r
     assert.deepEqual(state.unexpected, []);
     assert.deepEqual(f.errors, []);
   } finally { await f.close(); }
+});
+
+test("the live pilot keeps exact Google returns, per-tab PKCE and safe workspace navigation", async () => {
+  const issuer = "https://bsmbvjenpvcyfjzwtuax.supabase.co";
+  const origin = "https://rukhai.vercel.app";
+  const local = await startServer(true, issuer);
+  const f = await fixture(undefined, { issuer, origin, local: local.base });
+  try {
+    const { page, state } = f;
+    await page.goto(origin + "/coworker?code=unsolicited");
+    await page.waitForURL(origin + "/coworker");
+    assert.equal(state.exchanges.length, 0);
+    await page.goto(origin + "/login?returnTo=%2Fworkspaces");
+    const request = page.waitForRequest(issuer + "/auth/v1/authorize**");
+    await page.getByRole("button", { name: "Continue with Google" }).click();
+    const authorize = new URL((await request).url());
+    assert.equal(authorize.searchParams.get("code_challenge_method"), "s256");
+    assert.equal(authorize.searchParams.get("provider"), "google");
+    assert.equal(authorize.searchParams.get("redirect_to"), origin + "/coworker");
+    await page.goto(origin + "/coworker?code=synthetic&returnTo=https://untrusted.example");
+    await page.waitForURL(origin + "/workspaces");
+    assert.equal(state.exchanges.length, 1);
+    assert.ok(state.exchanges[0].payload.code_verifier);
+    await page.goto(origin + "/coworker?code=replay");
+    await page.waitForURL(origin + "/coworker");
+    assert.equal(state.exchanges.length, 1);
+    assert.deepEqual(state.unexpected, []);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); await local.server.close(); }
 });
 
 test("recovery code needs its own verifier and is removed before password update", async () => {
