@@ -1,6 +1,7 @@
 import { loadEnv } from "vite";
 import { authConfigurationStatus } from "../../../packages/auth/src/public-config.mjs";
 import { buildIdentity } from "./build-identity.mjs";
+import { livePilotSettings } from "./live-pilot.mjs";
 
 // Use the same mode/files as Vite so .env.production and hosting values agree.
 const env = { ...loadEnv("production", process.cwd(), ""), ...process.env };
@@ -25,6 +26,7 @@ function validProductionApi(base) {
   } catch { return false; }
 }
 const { configured, required, invalid } = authConfigurationStatus(env);
+livePilotSettings(process.env, env);
 if (invalid) {
   console.error("Invalid public authentication configuration. Set both VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY to valid public settings, or clear both for a deliberate anonymous build. Never put service secrets in VITE_ variables.");
   process.exitCode = 1;

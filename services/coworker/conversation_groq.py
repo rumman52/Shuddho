@@ -17,10 +17,13 @@ MAX_RESPONSE_BYTES = 1_048_576
 class ChatTransportError(ValueError):
     """Safe failure envelope; upstream bodies and request material are discarded."""
 
-    def __init__(self, *, retry_after_seconds: int | None = None, status_code: int | None = None):
+    def __init__(self, *, retry_after_seconds: int | None = None, status_code: int | None = None,
+                 transport_failure: bool = False, timed_out: bool = False):
         super().__init__("Chat provider could not complete the reply.")
         self.retry_after_seconds = retry_after_seconds
         self.status_code = status_code
+        self.transport_failure = transport_failure
+        self.timed_out = timed_out
 
 
 # Preserve the original adapter's import contract.
@@ -143,7 +146,11 @@ class BoundedChatModel:
             return content.strip()
         except ChatTransportError:
             raise
-        except (TimeoutError, httpx.HTTPError, ValueError, UnicodeError, TypeError):
+        except (TimeoutError, httpx.TimeoutException):
+            raise ChatTransportError(timed_out=True) from None
+        except httpx.HTTPError:
+            raise ChatTransportError(transport_failure=True) from None
+        except (ValueError, UnicodeError, TypeError):
             raise ChatTransportError() from None
 
     async def stream(self, messages):

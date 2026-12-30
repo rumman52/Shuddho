@@ -17,7 +17,8 @@ const publicKey = "sb_publishable_build_fixture";
 function isolatedEnvironment(overrides = {}) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (key.startsWith("VITE_") || ["VERCEL_ENV", "VERCEL_GIT_COMMIT_SHA", "GITHUB_SHA", "SHUDDHO_BUILD_REVISION"].includes(key)) delete env[key];
+    if (key.startsWith("VITE_") || key.startsWith("VERCEL_") || key.startsWith("SHUDDHO_LIVE_PILOT")
+        || ["GITHUB_SHA", "SHUDDHO_BUILD_REVISION"].includes(key)) delete env[key];
   }
   return { ...env, ...overrides };
 }
@@ -214,7 +215,38 @@ test("browser settings reject ambiguous URLs, malformed tokens and mismatched le
   assert.equal(publicAuthConfig("https://example.supabase.co", "x." + payload + ".y"), false);
 });
 
-test("production cannot use the staging issuer, the staging API, or a privileged browser variable", () => {
+test("the shared Free Chat pilot is confined to the approved Vercel project, repository and endpoints", () => {
+  const pilot = {
+    VERCEL_ENV: "production", VERCEL_PROJECT_ID: "prj_s6ry2nRhUO8Qs87OkKJvgx7nvbRk",
+    VERCEL_GIT_REPO_ID: "1178653125", VERCEL_GIT_COMMIT_REF: "main", SHUDDHO_LIVE_PILOT: "ali-free-v1",
+    VITE_SUPABASE_URL: "https://cngbbhciurqyxcvfhwsp.supabase.co", VITE_SUPABASE_PUBLISHABLE_KEY: publicKey,
+    SHUDDHO_LIVE_PILOT_PUBLISHABLE_KEY: "sb_publishable_isolated_fixture",
+    VITE_COWORKER_API_BASE_URL: "/backend", VITE_COWORKER_ENABLED: "false",
+  };
+  inBuildFixture(directory => {
+    const check = overrides => spawnSync(process.execPath, [authCheck], {
+      cwd: directory, encoding: "utf8", env: isolatedEnvironment({ ...pilot, ...overrides }),
+    });
+    assert.equal(check({}).status, 0);
+    assert.equal(check({ SHUDDHO_LIVE_PILOT: "" }).status, 0);
+    for (const overrides of [
+      { SHUDDHO_LIVE_PILOT: "unknown" }, { VERCEL_PROJECT_ID: "other" }, { VERCEL_GIT_REPO_ID: "other" },
+      { SHUDDHO_LIVE_PILOT_PUBLISHABLE_KEY: publicKey }, { SHUDDHO_LIVE_PILOT_PUBLISHABLE_KEY: "" },
+      { SHUDDHO_LIVE_PILOT_PUBLISHABLE_KEY: "sb_secret_never_print_fixture" },
+      { VERCEL_GIT_COMMIT_REF: "feature" }, { VITE_SUPABASE_URL: publicUrl },
+      { VITE_COWORKER_API_BASE_URL: "https://other.example" }, { VITE_API_BASE_URL: "https://other.example" },
+      { VITE_COWORKER_API_BASE_URL: pilot.VITE_COWORKER_API_BASE_URL + "/untrusted" },
+      { VITE_SUPABASE_PUBLISHABLE_KEY: "" }, { VITE_OPENROUTER_API_KEY: "never_print_fixture" },
+      { VITE_MICROSOFT_ACTIONS_ENABLED: "true" }, { VITE_ENABLE_LOCAL_FALLBACK: "true" },
+    ]) {
+      const result = check(overrides);
+      assert.equal(result.status, 1, Object.keys(overrides)[0]);
+      assert.doesNotMatch(result.stdout + result.stderr, /never_print_fixture/);
+    }
+  });
+});
+
+test("production cannot use the staging issuer, the staging API, or a privileged browser variable by default", () => {
   inBuildFixture(directory => {
     for (const overrides of [
       { VITE_SUPABASE_URL: "https://bsmbvjenpvcyfjzwtuax.supabase.co/" },
