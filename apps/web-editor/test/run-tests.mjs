@@ -1,5 +1,6 @@
 import { copyFile, mkdir, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { describe } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 
@@ -63,6 +64,7 @@ await rm(outdir, { recursive: true, force: true });
 await mkdir(outdir, { recursive: true });
 await copyFile(join(root, "src/App.tsx"), join(outdir, "App.tsx"));
 
+const bundles = [];
 for (const testFile of tests) {
   if (process.argv.length > 2 && !process.argv.slice(2).some(filter => testFile.includes(filter))) continue;
   const outfile = join(outdir, testFile.replace(/\W+/g, "_") + ".mjs");
@@ -94,7 +96,13 @@ for (const testFile of tests) {
       "import.meta.env.VITE_EDITOR_APP_URL": '"/writing"',
     },
   });
-  await import(pathToFileURL(outfile));
+  bundles.push(pathToFileURL(outfile));
 }
+
+// Register every module before a running test can install a temporary window.
+// Otherwise App can read a Chat fixture's browser globals during import.
+await describe("Web editor", async () => {
+  for (const bundle of bundles) await import(bundle);
+});
 
 await rm(outdir, { recursive: true, force: true });
