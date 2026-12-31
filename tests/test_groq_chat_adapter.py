@@ -12,6 +12,7 @@ from services.coworker.conversation_groq import GROQ_ENDPOINT, GroqReplyError, G
 def settings(**changes):
     return SimpleNamespace(**{
         "groq_api_key": "fixture-only-groq",
+        "groq_free_account_verified": True,
         "groq_model": "openai/gpt-oss-20b",
         "free_chat_max_input_bytes": 4096,
         "free_chat_max_output_tokens": 1024,
@@ -41,6 +42,13 @@ START = {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "ব
                        "finish_reason": None}]}
 STOP = {"choices": [{"index": 0, "delta": {"content": "উত্তর"}, "finish_reason": "stop"}]}
 TRAILER = {"choices": [], "usage": USAGE}
+
+
+def test_groq_unverified_key_never_dispatches():
+    model = GroqReplyModel(settings(groq_free_account_verified=False),
+                           httpx.MockTransport(lambda _: pytest.fail("unverified dispatch")))
+    with pytest.raises(GroqReplyError):
+        asyncio.run(model.generate(MESSAGES))
 
 
 def test_groq_generate_uses_fixed_provider_and_visible_text_only():

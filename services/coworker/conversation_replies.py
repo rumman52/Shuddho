@@ -439,7 +439,10 @@ class ConversationReplyService:
                 messages = build_free_reply_messages(row.text, max_bytes=self.settings.free_chat_max_input_bytes)
                 truncated = row.sequence > 1
                 from .conversation_providers import FREE_ADAPTERS
-                provider = select_chat_provider(db, self.settings.free_chat_providers(), mode)
+                provider = select_chat_provider(
+                    db, self.settings.free_chat_providers(), mode,
+                    rotate_free=self.settings.entitlement_source == "staging-free",
+                )
                 adapter = FREE_ADAPTERS[provider]
                 model_id = self.settings.groq_model if provider == "groq" else adapter.model_id
                 if provider == "groq" and self.groq_model is not None:

@@ -318,3 +318,41 @@ test("a failed skills catalog keeps retained tasks visible and blocks new drafts
     assert.equal(upload().props.accept, ".txt");
   } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
 });
+
+test("chat distinguishes a pending profile from a failed refresh and never reuses stale access", async () => {
+  const restore = browser();
+  let tree: ReactTestRenderer | undefined;
+  let succeed!: () => void;
+  let fail!: () => void;
+  const client = {
+    me: () => new Promise((resolve, reject) => {
+      succeed = () => resolve({ account_id: "test", workspace_name: "Test", access: free,
+        preferences: {}, usage: { tasks_today: 0 }, limits: { daily_tasks: 1, upload_bytes: 1 } });
+      fail = () => reject(new Error("Workspace timed out"));
+    }),
+    conversations: async () => ({ items: [] }),
+    runtimeManifest: async () => ({ capabilities: { conversation_replies: true } }),
+  } as unknown as CoworkerClient;
+  const view = () => JSON.stringify(tree!.toJSON());
+  const send = () => tree!.root.findByProps({ "aria-label": "Message composer" }).findByProps({ type: "submit" });
+  let focus!: () => void;
+  window.addEventListener = (name, listener) => { if (name === "focus") focus = listener as () => void; };
+  try {
+    await act(async () => { tree = create(<CoworkerWorkspace client={client} email="test@example.test" signOut={async () => undefined} />); });
+    assert.match(view(), /Connecting to your workspace/);
+    assert.doesNotMatch(view(), /Access unavailable|Refresh access/);
+    await act(async () => tree!.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: "Hello" } }));
+    assert.equal(send().props.disabled, true);
+    await act(async () => succeed());
+    assert.equal(send().props.disabled, false);
+    await act(async () => focus());
+    assert.equal(send().props.disabled, true);
+    await act(async () => fail());
+    assert.match(view(), /Refresh access/);
+    assert.doesNotMatch(view(), /Connecting to your workspace/);
+    assert.equal(send().props.disabled, true);
+    await act(async () => tree!.root.findAllByType("button").find(button => button.children.includes("Refresh access"))!.props.onClick());
+    await act(async () => succeed());
+    assert.equal(send().props.disabled, false);
+  } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
+});

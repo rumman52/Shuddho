@@ -7,6 +7,36 @@ import logging
 from .conversation_groq import BoundedChatModel, ChatTransportError, FreeChatModel, GroqReplyModel
 
 
+def _log_free_failure(provider: str, error: ChatTransportError) -> None:
+    # Never include upstream bodies, request data, auth headers or exception text.
+    reason = "invalid_response"
+    if error.status_code is not None:
+        reason = f"http_{error.status_code}"
+    elif error.timed_out:
+        reason = "timeout"
+    elif error.transport_failure:
+        reason = "transport"
+    logging.getLogger(__name__).warning("%s free reply failed (%s)", provider, reason)
+
+
+class GroqFreeChat(GroqReplyModel):
+    async def generate(self, messages):
+        try:
+            return await super().generate(messages)
+        except ChatTransportError as error:
+            _log_free_failure("Groq", error)
+            raise
+
+    async def stream(self, messages):
+        if self.settings.entitlement_source == "staging-free":
+            # Keep the browser event stream but accept only a complete,
+            # validated answer from the free pilot. No partial reply or retry.
+            yield await self.generate(messages)
+            return
+        async for part in super().stream(messages):
+            yield part
+
+
 class GeminiFreeChat(FreeChatModel):
     endpoint = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
     key_setting = "gemini_free_api_key"
@@ -32,15 +62,7 @@ class OpenRouterFreeChat(FreeChatModel):
         try:
             return await super().generate(messages)
         except ChatTransportError as error:
-            # Never include upstream bodies, request data, auth headers or exception text.
-            reason = "invalid_response"
-            if error.status_code is not None:
-                reason = f"http_{error.status_code}"
-            elif error.timed_out:
-                reason = "timeout"
-            elif error.transport_failure:
-                reason = "transport"
-            logging.getLogger(__name__).warning("OpenRouter free reply failed (%s)", reason)
+            _log_free_failure("OpenRouter", error)
             raise
 
     async def stream(self, messages):
@@ -86,4 +108,4 @@ class GrokPremiumChat(BoundedChatModel):
         }
 
 
-FREE_ADAPTERS = {"groq": GroqReplyModel, "gemini": GeminiFreeChat, "openrouter": OpenRouterFreeChat}
+FREE_ADAPTERS = {"groq": GroqFreeChat, "gemini": GeminiFreeChat, "openrouter": OpenRouterFreeChat}

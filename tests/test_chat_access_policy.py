@@ -193,6 +193,47 @@ def test_shared_cooldown_does_not_block_paid(foundation):
         acquire_provider_lease(db, settings, owner_id="paid", kind="draft", resource_id="p", sequence=1, reserved_tokens=10)
 
 
+@pytest.mark.parametrize("limit,second_owner", [
+    ("free_chat_account_rpd", "free"), ("free_chat_rpd", "second"), ("free_chat_tpd", "second"),
+])
+def test_free_daily_limits_reset_at_utc_midnight_only(foundation, monkeypatch, limit, second_owner):
+    from services.coworker import provider_capacity as capacity
+
+    sessions, settings = foundation
+    settings = replace(settings, **{limit: 150 if limit == "free_chat_tpd" else 1})
+    now = datetime(2026, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+    monkeypatch.setattr(capacity, "utcnow", lambda: now)
+    for name in ("yesterday", "today"):
+        with sessions.begin() as db:
+            admit(db, settings, resource=name)
+            release_provider_lease(db, kind="chat", resource_id=name, sequence=1)
+        with pytest.raises(CoworkerError, match="00:00 UTC") as exc, sessions.begin() as db:
+            admit(db, settings, owner=second_owner)
+        assert exc.value.code == "free_chat_quota"
+        now += timedelta(seconds=1)
+    with sessions() as db:
+        days = list(db.scalars(select(ProviderQuotaWindow).where(ProviderQuotaWindow.window_seconds == 86400)))
+        assert len(days) == 4 and all((day.requests, day.allocated_tokens) == (1, 100) for day in days)
+
+
+def test_free_midnight_keeps_minute_guard(foundation, monkeypatch):
+    from services.coworker import provider_capacity as capacity
+
+    sessions, settings = foundation
+    settings = replace(settings, free_chat_rpm=1)
+    now = datetime(2026, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+    monkeypatch.setattr(capacity, "utcnow", lambda: now)
+    with sessions.begin() as db:
+        admit(db, settings, resource="before")
+        release_provider_lease(db, kind="chat", resource_id="before", sequence=1)
+    now += timedelta(seconds=1)
+    with pytest.raises(CoworkerError, match="minute"), sessions.begin() as db:
+        admit(db, settings, owner="second")
+    now += timedelta(minutes=1)
+    with sessions.begin() as db:
+        admit(db, settings, owner="second")
+
+
 def test_free_admission_uses_time_after_provider_lock_wait(foundation, monkeypatch):
     from services.coworker import provider_capacity as capacity
 

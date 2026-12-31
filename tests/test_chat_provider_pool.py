@@ -368,10 +368,11 @@ def test_staging_free_boot_needs_only_a_verified_free_provider():
             launcher().validate(source | {key: ""})
 
 
-@pytest.mark.parametrize("provider", ["gemini", "openrouter"])
+@pytest.mark.parametrize("provider", ["groq", "gemini", "openrouter"])
 def test_staging_free_existing_login_gets_plain_chat_without_paid_identity(container, signed_client, provider):
     settings, owner, other = staging(container)
-    settings = replace(free_only(settings, owner), gemini_free_account_verified=provider == "gemini")
+    settings = replace(free_only(settings, owner), groq_free_account_verified=provider == "groq",
+                       gemini_free_account_verified=provider == "gemini")
     hits = []
 
     def respond(request):
@@ -388,7 +389,7 @@ def test_staging_free_existing_login_gets_plain_chat_without_paid_identity(conta
         "default_reply_mode": "free", "can_start_work": False,
     }
     assert settings.premium_chat_providers() == ()
-    assert settings.free_chat_providers() == (("gemini", "openrouter") if provider == "gemini" else ("openrouter",))
+    assert settings.free_chat_providers() == ((provider, "openrouter") if provider != "openrouter" else ("openrouter",))
     assert client.get("/api/v1/me", headers=headers("paid-trial")).status_code == 403
     chat, _ = container.conversations.create(owner, ConversationCreate(title="Free"), str(uuid4()))
     message = append(container, owner, chat)
@@ -404,6 +405,82 @@ def test_staging_free_existing_login_gets_plain_chat_without_paid_identity(conta
         assert resolve_entitlement(db, settings, other).tier == "UNKNOWN"
         with pytest.raises(CoworkerError, match="paid access"):
             require_work_access(db, settings, owner)
+
+
+def test_staging_free_groq_only_boot_requires_verified_key_and_fixed_model():
+    source = env() | {
+        "SHUDDHO_ENTITLEMENT_SOURCE": "staging-free", "SHUDDHO_ENTITLEMENT_SOURCE_VERSION": "v1",
+        "SHUDDHO_ACCESS_POLICY_ENABLED": "true", "SHUDDHO_CHAT_TIER_ROUTING_ENABLED": "true",
+        "SHUDDHO_FREE_CHAT_ADMISSION_ENABLED": "true", "SHUDDHO_GROQ_FREE_ACCOUNT_VERIFIED": "true",
+        "GROQ_API_KEY": "fixture-free",
+    }
+    del source["DEEPSEEK_API_KEY"], source["DEEPSEEK_MODEL"]
+    assert launcher().validate(source) == 10000
+    for key in ("GROQ_API_KEY", "SHUDDHO_GROQ_FREE_ACCOUNT_VERIFIED", "SHUDDHO_GROQ_MODEL",
+                "SHUDDHO_FREE_CHAT_ADMISSION_ENABLED"):
+        with pytest.raises(launcher().LauncherError):
+            launcher().validate(source | {key: ""})
+
+
+@pytest.mark.parametrize("status", [200, 401, 429])
+def test_free_pilot_groq_checks_one_complete_answer_and_redacts_failures(container, caplog, status):
+    settings, owner, _ = staging(container)
+    settings = free_only(settings, owner)
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        if status == 200:
+            return answer(request)
+        return httpx.Response(status, text="private upstream error")
+
+    service = routed_service(container, settings, respond)
+    chat, _ = container.conversations.create(owner, ConversationCreate(title="Free"), str(uuid4()))
+    message = append(container, owner, chat, "private prompt")
+    result = asyncio.run(invoke(service, owner, chat, message, "free", True))
+    replay = asyncio.run(invoke(service, owner, chat, message, "free"))
+    assert len(calls) == 1 and calls[0].url.host == "api.groq.com"
+    assert calls[0].headers["accept"] == "application/json"
+    body = json.loads(calls[0].content)
+    assert body["stream"] is False and "stream_options" not in body
+    assert body["include_reasoning"] is False
+    assert result["state"] == replay["state"] == ("completed" if status == 200 else "failed")
+    assert result["text"] == ("বাংলা উত্তর" if status == 200 else "")
+    if status != 200:
+        assert f"Groq free reply failed (http_{status})" in caplog.text
+        assert all(value not in caplog.text for value in ("private prompt", "private upstream error", "fixture-free"))
+        with service.sessions() as db:
+            assert db.get(ProviderRouteHealth, "groq_free") is not None
+            assert db.scalar(select(ProviderLease)) is None
+
+
+def test_staging_free_rotates_healthy_routes_with_one_allowance(container):
+    settings, owner, _ = staging(container)
+    settings = replace(free_only(settings, owner), free_chat_rpd=4)
+    hits = []
+
+    def respond(request):
+        hits.append(request.url.host)
+        return answer(request)
+
+    service = routed_service(container, settings, respond)
+    chat, _ = container.conversations.create(owner, ConversationCreate(title="Free"), str(uuid4()))
+    for _ in range(3):
+        message = append(container, owner, chat)
+        assert asyncio.run(invoke(service, owner, chat, message, "free", True))["text"] == "বাংলা উত্তর"
+        assert asyncio.run(invoke(service, owner, chat, message, "free"))["text"] == "বাংলা উত্তর"
+    assert hits == [KEYS[name][0] for name in ("groq", "gemini", "openrouter")]
+    with service.sessions.begin() as db:
+        db.add(ProviderRouteHealth(route_lane="groq_free", cooldown_until=utcnow() + timedelta(minutes=1)))
+    asyncio.run(invoke(service, owner, chat, append(container, owner, chat), "free"))
+    assert hits[-1] == KEYS["openrouter"][0]
+    with pytest.raises(CoworkerError) as exc:
+        asyncio.run(invoke(service, owner, chat, append(container, owner, chat), "free"))
+    assert exc.value.code == "free_chat_quota" and len(hits) == 4
+    with service.sessions() as db:
+        assert db.scalar(select(ProviderDailyUsage)) is None
+        assert db.scalar(select(DailyUsage)) is None
+        assert db.scalar(select(ProviderLease)) is None
 
 
 def test_staging_free_never_overrides_stored_decisions_or_production(container):

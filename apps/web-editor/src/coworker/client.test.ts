@@ -1064,3 +1064,44 @@ test("account initialization distinguishes transport failures, expired access, d
     await assert.rejects(client.me(controller.signal), error => error instanceof DOMException && error.name === "AbortError");
   } finally { globalThis.fetch = previous; }
 });
+
+test("the sleeping staging API can finish chat startup without retrying or extending writes", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const calls: string[] = [];
+  const signals: AbortSignal[] = [];
+  const profile = { account_id: "test", workspace_name: "Test", preferences: {},
+    usage: { tasks_today: 0 }, limits: { daily_tasks: 1, upload_bytes: 1 } };
+  t.mock.method(globalThis, "fetch", (url: string, options: RequestInit) => {
+    const signal = options.signal!;
+    signals.push(signal);
+    calls.push((options.method ?? "GET") + " " + new URL(url, "https://test.example").pathname);
+    return new Promise<Response>((resolve, reject) => {
+      signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+      if (url.endsWith("/me")) setTimeout(() => resolve(Response.json(profile)), 70_000);
+    });
+  });
+  const staging = new CoworkerClient("https://shuddho-api-staging.onrender.com/", async () => "fixture");
+  const normal = new CoworkerClient("/backend", async () => "fixture");
+  const controller = new AbortController();
+  const pending = Promise.allSettled([staging.me(), staging.conversations(undefined, { startup: true }), staging.runtimeManifest(controller.signal),
+    staging.createConversation("Test", "new-conversation-1"), normal.me(), staging.conversations()]);
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(20_000);
+  assert.deepEqual(signals.map(signal => signal.aborted), [false, false, false, true, true, true]);
+  controller.abort();
+  assert.equal(signals[2].aborted, true);
+  t.mock.timers.tick(50_000);
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(20_000);
+  assert.equal(signals[1].aborted, true);
+  const [me, list, manifest, write, gateway, poll] = await pending;
+  assert.deepEqual(me, { status: "fulfilled", value: profile });
+  for (const result of [list, write, gateway, poll]) {
+    assert.equal(result.status, "rejected");
+    assert.equal(result.reason.name, "FetchTimeoutError");
+  }
+  assert.equal(manifest.status, "rejected");
+  assert.equal(manifest.reason.name, "AbortError");
+  assert.deepEqual(calls, ["GET /api/v1/me", "GET /api/v1/conversations", "GET /api/v1/runtime-manifest",
+    "POST /api/v1/conversations", "GET /backend/api/v1/me", "GET /api/v1/conversations"]);
+});
