@@ -64,10 +64,15 @@ def validate(env: dict[str, str]) -> int:
         and env.get("SHUDDHO_ENTITLEMENT_SOURCE_VERSION") == "v1"
         and env.get("SHUDDHO_ACCESS_POLICY_ENABLED") == "true"
         and env.get("SHUDDHO_CHAT_TIER_ROUTING_ENABLED") == "true"
-        and any(env.get(f"SHUDDHO_{provider}_FREE_ACCOUNT_VERIFIED") == "true"
-                and env.get(key, "").strip() for provider, key in (
-                    ("GEMINI", "GEMINI_FREE_API_KEY"), ("OPENROUTER", "OPENROUTER_API_KEY"),
-                ))
+        and env.get("SHUDDHO_FREE_CHAT_ADMISSION_ENABLED") == "true"
+        and any(
+            env.get(f"SHUDDHO_{provider}_FREE_ACCOUNT_VERIFIED") == "true"
+            and env.get(key, "").strip()
+            and (provider != "GROQ" or env.get("SHUDDHO_GROQ_MODEL", "openai/gpt-oss-20b") == "openai/gpt-oss-20b")
+            for provider, key in (
+                ("GROQ", "GROQ_API_KEY"), ("GEMINI", "GEMINI_FREE_API_KEY"), ("OPENROUTER", "OPENROUTER_API_KEY"),
+            )
+        )
     )
     if not free_only:
         for name in ("DEEPSEEK_API_KEY", "DEEPSEEK_MODEL"):

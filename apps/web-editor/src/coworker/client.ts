@@ -635,9 +635,16 @@ export class CoworkerClient {
     return response;
   }
 
-  private async json<T>(path: string, options: RequestInit = {}): Promise<T> {
-    return (await this.response(path, options)).json() as Promise<T>;
+  private async json<T>(path: string, options: RequestInit = {}, timeout?: number): Promise<T> {
+    return (await this.response(path, options, timeout)).json() as Promise<T>;
   }
+
+  // The free staging instance can take over a minute to wake. Give only
+  // workspace startup reads extra time, without replaying any request.
+  private get startupTimeoutMs() {
+    return this.base === "https://shuddho-api-staging.onrender.com" ? 90_000 : undefined;
+  }
+
   runtimeManifest(signal?: AbortSignal) {
     return this.json<{
       capabilities: { agent_runtime?: boolean; runtime_v3?: boolean; conversation_replies?: boolean; grounded_conversation_replies?: boolean; projects?: boolean; fly_github?: boolean };
@@ -649,7 +656,7 @@ export class CoworkerClient {
         document_versions?: boolean;
         document_trash?: boolean;
       };
-    }>("/api/v1/runtime-manifest?editor_route_support=true", { signal });
+    }>("/api/v1/runtime-manifest?editor_route_support=true", { signal }, this.startupTimeoutMs);
   }
   async replyToConversationMessageStream(
     id: string, messageId: string, sequence: number,
@@ -904,8 +911,9 @@ export class CoworkerClient {
   deleteProject(id: string, revision: number) {
     return this.json<{ message: string }>(`/api/v1/projects/${identifier(id)}`, { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expected_revision: revision }) });
   }
-  conversations(signal?: AbortSignal) {
-    return this.json<{ items: ConversationRecord[] }>("/api/v1/conversations", { signal });
+  conversations(signal?: AbortSignal, { startup = false } = {}) {
+    return this.json<{ items: ConversationRecord[] }>("/api/v1/conversations", { signal },
+      startup ? this.startupTimeoutMs : undefined);
   }
   conversation(id: string, signal?: AbortSignal) {
     return this.json<ConversationRecord>(`/api/v1/conversations/${identifier(id)}`, { signal });
@@ -1035,7 +1043,7 @@ export class CoworkerClient {
       503, "workspace_unavailable",
     );
     try {
-      const profile = await this.json<Workspace>("/api/v1/me", { signal });
+      const profile = await this.json<Workspace>("/api/v1/me", { signal }, this.startupTimeoutMs);
       // Only a real legacy profile may use the flag-off fallback. A 200 from
       // the SPA shell or an unrelated JSON response must never enable Work.
       if (typeof profile?.account_id !== "string" || !profile.account_id.trim() ||

@@ -124,12 +124,13 @@ function FullWorkspace({ client, email, signOut, initialDraft = "", onInitialDra
   const navigationTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [profileOwner, setProfileOwner] = useState<{ client: CoworkerClient; email: string } | null>(null);
-  const [accessLoading, setAccessLoading] = useState(true);
+  const [accessStatus, setAccessStatus] = useState<"loading" | "ready" | "failed">("loading");
   const [accessRevision, setAccessRevision] = useState(0);
-  const refreshAccess = useCallback(() => { setAccessLoading(true); setAccessRevision(value => value + 1); }, []);
+  const refreshAccess = useCallback(() => { setAccessStatus("loading"); setAccessRevision(value => value + 1); }, []);
   const access = {
-    ...resolveWorkspaceAccess(workspace?.access, Boolean(!accessLoading && workspace && profileOwner?.client === client && profileOwner.email === email)),
+    ...resolveWorkspaceAccess(workspace?.access, Boolean(accessStatus === "ready" && workspace && profileOwner?.client === client && profileOwner.email === email)),
     accountId: profileOwner?.client === client && profileOwner.email === email ? workspace?.account_id ?? null : null,
+    loading: accessStatus === "loading",
     refreshAccess,
   };
   const [recentConversations, setRecentConversations] = useState<ConversationRecord[]>([]);
@@ -175,7 +176,7 @@ function FullWorkspace({ client, email, signOut, initialDraft = "", onInitialDra
     setFocusAgentRunId(null);
     setWorkspace(null);
     setProfileOwner(null);
-    setAccessLoading(true);
+    setAccessStatus("loading");
     setSkills([originalService]);
     setUploadFormats(["txt", "docx", "pdf"]);
     setSkillId("report_email");
@@ -240,13 +241,17 @@ function FullWorkspace({ client, email, signOut, initialDraft = "", onInitialDra
   useEffect(() => {
     const controller = new AbortController();
     setError("");
-    setAccessLoading(true);
+    setAccessStatus("loading");
     client.me(controller.signal).then(profile => {
       if (controller.signal.aborted) return;
       setWorkspace(profile);
       setProfileOwner({ client, email });
-      setAccessLoading(false);
-    }).catch(error => { if (!controller.signal.aborted) setError(message(error)); });
+      setAccessStatus("ready");
+    }).catch(error => {
+      if (controller.signal.aborted) return;
+      setAccessStatus("failed");
+      setError(message(error));
+    });
     return () => controller.abort();
   }, [client, email, accessRevision]);
 

@@ -46,6 +46,16 @@ legacy `GOOGLE_API_KEY`. OpenRouter can choose different downstream models.
 Set an account spending limit for each paid provider, including reasoning usage.
 Replace a rejected DeepSeek key in Render. Grok cannot rescue a rejected Work run.
 
+### Free-only staging
+
+With `SHUDDHO_ENTITLEMENT_SOURCE=staging-free` and version `v1`, the authenticated
+staging cohort can use plain Free Chat. Enable access policy, tier routing and
+free admission. Use only the verified free routes in the table above. No paid
+identity or paid provider credentials are required for this mode. To check the
+pool, send one small synthetic message per healthy route within the shared
+limits. Check each saved routing receipt and confirm paid usage stays unchanged.
+Do not force cooldowns or replay a dispatched request to test another route.
+
 ### Two test accounts and one shared slot
 
 Use two approved disposable accounts in the staging identity project. Use
@@ -217,9 +227,10 @@ explicit `groq_free` lane. Free reservations never change paid DailyUsage or
 ProviderDailyUsage. All calls share the existing physical concurrency ceiling;
 outside the single-slot staging exception, a free sublimit protects paid capacity. Per-account
 free concurrency, organization RPM/RPD/TPM/TPD and account RPD use durable quota
-windows. Current and previous windows are counted conservatively to cover rolling
-limits; this can keep a minute/day allowance closed longer than a provider's own
-reset. It intentionally does not promise maximum utilization of a free plan.
+windows. Daily request and token allowances reset at 00:00 UTC. Prior daily
+rows stay available for settlement and retention. The current and previous
+minute are both counted to guard against bursts, even at midnight. Upstream
+providers can have different reset times and may still rate limit requests.
 
 Known consistent total usage can settle a reservation. Conflicting or invalid
 terminal/trailer usage is untrusted even when the visible answer is valid, so it
@@ -229,9 +240,10 @@ lock, so waiting across a window boundary cannot charge an old bucket or shorten
 a new lease. The lease key stays
 logical-message/attempt based, with no provider in its uniqueness. A durable
 route cooldown bounds repeated provider failures across replicas. For a new
-message the service chooses the first available verified free provider in order
-(Groq, Gemini, OpenRouter) or the configured premium primary followed by its
-paid alternate. A dispatched message never moves to another provider. The API
+message in `staging-free`, the service rotates through healthy verified routes
+(Groq, Gemini, OpenRouter) using the shared UTC day's admission count. Other
+modes keep ordered free selection or the configured premium primary followed by
+its paid alternate. A dispatched message never moves to another provider. The API
 keeps all free traffic on the shared quota ledger even when the provider changes.
 Work always uses its existing DeepSeek adapter.
 

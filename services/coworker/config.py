@@ -554,8 +554,7 @@ class Settings:
 
     def free_chat_providers(self) -> tuple[str, ...]:
         routes = []
-        if (self.entitlement_source != "staging-free"
-                and self.groq_free_account_verified and self.groq_api_key.strip()
+        if (self.groq_free_account_verified and self.groq_api_key.strip()
                 and self.groq_model == "openai/gpt-oss-20b"):
             routes.append("groq")
         if self.gemini_free_account_verified and self.gemini_free_api_key.strip():

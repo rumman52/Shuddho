@@ -273,7 +273,7 @@ class GroqReplyModel(FreeChatModel):
 
     def _payload(self, messages, *, stream: bool) -> dict:
         self._validate(messages)
-        if self.settings.groq_model not in GROQ_MODELS:
+        if not self.settings.groq_free_account_verified or self.settings.groq_model not in GROQ_MODELS:
             raise ChatTransportError()
         payload = {
             "model": self.settings.groq_model,

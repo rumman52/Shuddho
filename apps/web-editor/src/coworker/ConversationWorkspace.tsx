@@ -116,7 +116,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   const workAvailable = runtimeWorkAvailable && access.canStartWork;
   const weeklyBriefingCreateAvailable = runtimeWeeklyBriefingCreateAvailable && access.canStartWork;
   const groundedAvailable = runtimeGroundedAvailable && access.canStartWork && (!access.enabled || replyMode === "premium");
-  const intent: SubmissionIntent = choice ?? (explicitFree || chatAvailable || !capabilitiesReady ? "chat" : "save");
+  const intent: SubmissionIntent = choice ?? (explicitFree || access.loading || chatAvailable || !capabilitiesReady ? "chat" : "save");
   const canUseSources = access.canStartWork && (!access.enabled || intent === "work" || replyMode === "premium");
   const submitting = useRef(false);
   const scope = useRef<AbortController | null>(null);
@@ -264,7 +264,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   useEffect(() => {
     const controller = new AbortController();
     setListReady(false); setError("");
-    client.conversations(controller.signal).then(({ items }) => {
+    client.conversations(controller.signal, { startup: true }).then(({ items }) => {
       if (controller.signal.aborted) return;
       setDisabled(false);
       setListReady(true);
@@ -878,7 +878,8 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   const hasGeneratingReply = messages.some(item => item.assistant_reply?.state === "generating");
   const composerDisabled = working || uploadingSource || Boolean(replyingId) || hasGeneratingReply || disabled || !listReady
     || projectContextLoading || Boolean(projectContextError);
-  const unavailable = !access.ready ? "Account access is unavailable. Refresh access before sending."
+  const unavailable = access.loading ? "Connecting to your workspace… This can take a minute."
+    : !access.ready ? "Account access is unavailable. Refresh access before sending."
     : intent === "chat" && freeModeUnavailable ? (access.enabled
       ? "Free Chat is unavailable. Choose an available Chat mode explicitly to continue."
       : "Free Chat is unavailable. Choose standard Chat explicitly to continue.")
@@ -1303,7 +1304,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
             {(access.enabled || explicitFree) && intent === "chat" && <label className="rukh-reply-mode">Chat mode
               <select aria-label="Chat reply mode" value={replyMode ?? ""} disabled={composerDisabled || !access.canStartChat || !access.enabled}
                 onChange={event => { if (event.target.value === "free" || event.target.value === "premium") chooseReplyMode(event.target.value); }}>
-                {!replyMode && <option value="">Access unavailable</option>}
+                {!replyMode && <option value="">{access.loading ? "Connecting…" : "Access unavailable"}</option>}
                 {freeModeUnavailable && <option value="free" disabled>Free Chat unavailable</option>}
                 {access.replyModes.map(mode => <option key={mode} value={mode}>{mode === "free" ? "Free Chat" : "Premium Chat"}</option>)}
               </select>
@@ -1330,7 +1331,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
           intent === "chat" && replyMode === "free" ? "Only this message goes to Groq, Gemini or OpenRouter. Avoid sensitive text." :
           intent === "chat" && replyMode === "premium" ? "DeepSeek or Grok can use chat history and selected files." :
           intent === "chat" ? "Enter to send · Shift + Enter for a new line" : "Save only · No AI reply or task")}
-          {!access.ready && <> <button type="button" className="cw-text-button" onClick={access.refreshAccess}>Refresh access</button></>}
+          {!access.ready && !access.loading && <> <button type="button" className="cw-text-button" onClick={access.refreshAccess}>Refresh access</button></>}
           {projectId && !access.canStartWork && <> <a href="/coworker">Open Free Chat</a></>}
         </p>
     </section>

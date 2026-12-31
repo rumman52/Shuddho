@@ -224,7 +224,7 @@ def provider_capacity_snapshot(db) -> dict:
 FREE_CHAT_LANE = "groq_free"
 
 
-def select_chat_provider(db, providers: tuple[str, ...], mode: str) -> str:
+def select_chat_provider(db, providers: tuple[str, ...], mode: str, *, rotate_free: bool = False) -> str:
     """Choose before dispatch, under the same lock as the subsequent lease."""
     _serialize(db)
     now = utcnow()
@@ -232,10 +232,16 @@ def select_chat_provider(db, providers: tuple[str, ...], mode: str) -> str:
         ProviderRouteHealth.route_lane.in_([f"{name}_{mode}" for name in providers]),
         ProviderRouteHealth.cooldown_until > now,
     )))
-    for name in providers:
-        if f"{name}_{mode}" not in cooling:
-            return name
-    raise CoworkerError(f"{mode}_chat_cooldown", "Chat is recovering. Try again shortly.", 503)
+    healthy = [name for name in providers if f"{name}_{mode}" not in cooling]
+    if not healthy:
+        raise CoworkerError(f"{mode}_chat_cooldown", "Chat is recovering. Try again shortly.", 503)
+    if rotate_free and mode == "free" and len(healthy) > 1:
+        # Use the shared admission count, so replicas rotate without a separate
+        # cursor and a rejected or replayed message cannot advance the pool.
+        start = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        day = db.get(ProviderQuotaWindow, (FREE_CHAT_LANE, "organization", 86400, start))
+        return healthy[(day.requests if day else 0) % len(healthy)]
+    return healthy[0]
 
 
 def _pending_work(db, now) -> bool:
@@ -250,8 +256,8 @@ def acquire_free_chat_lease(db, settings, *, owner_id: str, resource_id: str,
                             sequence: int, reserved_tokens: int, health_lane: str = FREE_CHAT_LANE) -> str:
     """Serialize one free claim with the existing global admission lock.
 
-    Two adjacent fixed windows are counted, conservatively covering every rolling
-    minute/day without storing request payloads or a second execution ledger.
+    Use one UTC calendar day for daily allowances. Two adjacent minute buckets
+    still guard against bursts straddling a boundary, including midnight.
     Unknown outcomes keep reservations. Paid allocation is never touched.
     """
     if not settings.free_chat_configured():
@@ -296,17 +302,17 @@ def acquire_free_chat_lease(db, settings, *, owner_id: str, resource_id: str,
     rows = []
     for scope, seconds, max_requests, max_tokens in windows:
         start = datetime.fromtimestamp(int(now.timestamp()) // seconds * seconds, tz=timezone.utc)
-        requests, tokens = db.execute(select(
-            func.coalesce(func.sum(ProviderQuotaWindow.requests), 0),
-            func.coalesce(func.sum(ProviderQuotaWindow.allocated_tokens), 0),
-        ).where(ProviderQuotaWindow.route_lane == FREE_CHAT_LANE,
-                ProviderQuotaWindow.scope == scope,
-                ProviderQuotaWindow.window_seconds == seconds,
-                ProviderQuotaWindow.window_start >= start - timedelta(seconds=seconds),
-                ProviderQuotaWindow.window_start <= start)).one()
-        if requests + 1 > max_requests or tokens + reserved_tokens > max_tokens:
-            raise CoworkerError("free_chat_quota", "The Free Chat allowance has been reached. Try again later.", 429)
         row = db.get(ProviderQuotaWindow, (FREE_CHAT_LANE, scope, seconds, start))
+        requests, tokens = (row.requests, row.allocated_tokens) if row else (0, 0)
+        if seconds == 60:
+            previous = db.get(ProviderQuotaWindow, (FREE_CHAT_LANE, scope, seconds, start - timedelta(minutes=1)))
+            if previous:
+                requests += previous.requests
+                tokens += previous.allocated_tokens
+        if requests + 1 > max_requests or tokens + reserved_tokens > max_tokens:
+            message = ("Free Chat is rate limited. Try again in up to two minutes." if seconds == 60 else
+                       "The Free Chat daily allowance has been reached. It resets at 00:00 UTC.")
+            raise CoworkerError("free_chat_quota", message, 429)
         if row is None:
             row = ProviderQuotaWindow(route_lane=FREE_CHAT_LANE, scope=scope, window_seconds=seconds,
                                       window_start=start, requests=0, allocated_tokens=0)

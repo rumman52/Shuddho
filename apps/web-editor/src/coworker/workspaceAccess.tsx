@@ -13,6 +13,7 @@ export type WorkspaceAccess = {
 export type WorkspaceAccessState = {
   enabled: boolean;
   ready: boolean;
+  loading: boolean;
   tier: WorkspaceAccess["tier"];
   canStartChat: boolean;
   canStartWork: boolean;
@@ -23,7 +24,7 @@ export type WorkspaceAccessState = {
 };
 
 const unknown: WorkspaceAccessState = {
-  enabled: true, ready: false, tier: "unknown", canStartChat: false, canStartWork: false,
+  enabled: true, ready: false, loading: false, tier: "unknown", canStartChat: false, canStartWork: false,
   replyModes: [], defaultReplyMode: undefined, accountId: null, refreshAccess() {},
 };
 const legacy: WorkspaceAccessState = {
