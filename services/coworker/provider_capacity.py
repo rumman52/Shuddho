@@ -224,12 +224,20 @@ def provider_capacity_snapshot(db) -> dict:
 FREE_CHAT_LANE = "groq_free"
 
 
-def _healthy_chat_providers(db, providers: tuple[str, ...], mode: str, now: datetime) -> list[str]:
-    cooling = set(db.scalars(select(ProviderRouteHealth.route_lane).where(
-        ProviderRouteHealth.route_lane.in_([f"{name}_{mode}" for name in providers]),
-        ProviderRouteHealth.cooldown_until > now,
-    )))
-    return [name for name in providers if f"{name}_{mode}" not in cooling]
+def _healthy_chat_providers(db, providers: tuple[str, ...], mode: str, now: datetime,
+                            *, prefer_stable: bool = False) -> list[str]:
+    # Auto can avoid newly recovered routes while an unaffected peer is available.
+    # Use the shared cooldown clock so API restarts and replicas agree.
+    since = now - timedelta(hours=1) if prefer_stable else now
+    lanes = {name: f"{name}_{mode}" for name in providers}
+    recent = dict(db.execute(select(
+        ProviderRouteHealth.route_lane, ProviderRouteHealth.cooldown_until > now,
+    ).where(
+        ProviderRouteHealth.route_lane.in_(list(lanes.values())),
+        ProviderRouteHealth.cooldown_until > since,
+    )).all())
+    stable = [name for name, lane in lanes.items() if lane not in recent]
+    return stable or [name for name, lane in lanes.items() if not recent.get(lane)]
 
 
 def free_chat_status(db, settings, owner: str, providers: tuple[str, ...]) -> dict:
@@ -256,7 +264,8 @@ def select_chat_provider(db, providers: tuple[str, ...], mode: str, *, rotate_fr
     """Choose before dispatch, under the same lock as the subsequent lease."""
     _serialize(db)
     now = utcnow()
-    healthy = _healthy_chat_providers(db, providers, mode, now)
+    healthy = _healthy_chat_providers(db, providers, mode, now,
+                                      prefer_stable=rotate_free and mode == "free" and len(providers) > 1)
     if not healthy:
         raise CoworkerError(f"{mode}_chat_cooldown", "Chat is recovering. Try again shortly.", 503)
     if rotate_free and mode == "free" and len(healthy) > 1:

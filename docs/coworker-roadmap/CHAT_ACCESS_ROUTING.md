@@ -77,6 +77,13 @@ ceiling. The request cannot set a key, endpoint, vendor model ID or price.
 A replay returns the stored answer even if the current selection changed.
 Clients using an older profile retain automatic selection.
 
+When the free pilot rotates providers automatically, it prefers routes that
+have been clear of cooldown for at least one hour. If every available route
+recently recovered, rotation uses all routes currently out of cooldown.
+Explicit selection and the model list use the normal cooldown. An upstream
+HTTP 429 counts as one request. The failure explains this to the user. No
+message is sent twice and the server keeps uncertain token reservations.
+
 On touch devices, Chat and Work select the draft mode even when the startup
 reads fail. Switching modes makes no request. Sending still requires current
 access, a loaded conversation list and the applicable server checks.

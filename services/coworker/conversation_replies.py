@@ -115,6 +115,14 @@ class PreparedReply:
             and isinstance(error, ChatTransportError) and error.status_code == 401
         )
 
+    def failure_message(self, error, default):
+        if self.authentication_rejected(error):
+            return _ProviderAuthenticationError.message
+        if self.lane == FREE_CHAT_LANE and isinstance(error, ChatTransportError) and error.status_code == 429:
+            return ("This free model is rate limited. The request counted toward your allowance. "
+                    "Choose another free model or try again later.")
+        return default
+
 
 class ReplyEventQueue(asyncio.Queue):
     """Bound detached viewers without blocking the durable reply producer."""
@@ -709,10 +717,10 @@ class ConversationReplyService:
                 # Provider diagnostics may contain private input or credentials.
                 result = {
                     **claim_result, "state": "failed", "text": "", "sources": [],
-                    "error": "The AI reply could not be completed. Send a new message to try again.",
+                    "error": prepared.failure_message(
+                        error, "The AI reply could not be completed. Send a new message to try again."),
                 }
                 if prepared.authentication_rejected(error):
-                    result["error"] = _ProviderAuthenticationError.message
                     actual_tokens = 0
                 await self._route_failed(prepared, error)
             finally:
@@ -790,9 +798,9 @@ class ConversationReplyService:
         except Exception as error:
             # Provider diagnostics may contain private input or credentials.
             result = {**result, "state": "failed", "text": "", "sources": [],
-                "error": "The AI reply could not be completed. Check the selected source context and send a new message to try again."}
+                "error": prepared.failure_message(error, "The AI reply could not be completed. "
+                    "Check the selected source context and send a new message to try again.")}
             if prepared.authentication_rejected(error):
-                result["error"] = _ProviderAuthenticationError.message
                 actual_tokens = 0
             await self._route_failed(prepared, error)
         finally:

@@ -717,6 +717,56 @@ def test_free_picker_cannot_authorize_a_paid_call(container):
         assert db.scalar(select(ProviderQuotaWindow)) is None
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_free_rate_limit_explains_quota_without_retry_or_disclosure(container, streaming):
+    _, owner, chat, _ = configured(container, "FREE", settings_changes=EXTRA)
+    settings = replace(container.settings, groq_free_account_verified=False, gemini_free_account_verified=False)
+    hits = []
+    service = routed_service(container, settings, lambda req: hits.append(req.url.host) or
+                             httpx.Response(429, text="private upstream diagnostic"))
+    item = append(container, owner, chat)
+    result = asyncio.run(invoke(service, owner, chat, item, "free", streaming))
+    assert result["state"] == "failed" and "rate limited" in result["error"]
+    assert "counted" in result["error"] and "private" not in str(result)
+    assert asyncio.run(invoke(service, owner, chat, item, "free", not streaming)) == result
+    assert hits == ["openrouter.ai"]
+    with service.sessions() as db:
+        assert db.scalar(select(ProviderQuotaWindow.requests).where(
+            ProviderQuotaWindow.scope == owner, ProviderQuotaWindow.window_seconds == 86400)) == 1
+        assert db.scalar(select(ProviderLease)) is None
+
+
+def test_free_auto_prefers_stable_route_but_explicit_choice_recovers_first(container, monkeypatch):
+    from services.coworker import provider_capacity as capacity
+
+    now = utcnow().replace(hour=10, minute=0, second=0, microsecond=0)
+    monkeypatch.setattr(capacity, "utcnow", lambda: now)
+    providers = ("openrouter", "gemini")
+    with container.repository.sessions.begin() as db:
+        def auto():
+            return capacity.select_chat_provider(db, providers, "free", rotate_free=True)
+
+        assert auto() == "openrouter"
+        capacity.record_free_route_failure(db, container.settings, health_lane="openrouter_free")
+        assert auto() == "gemini"
+        with pytest.raises(CoworkerError, match="recovering"):
+            capacity.select_chat_provider(db, ("openrouter",), "free", rotate_free=True)
+        now += timedelta(minutes=6)
+        assert auto() == "gemini"
+        assert capacity.select_chat_provider(db, ("openrouter",), "free", rotate_free=True) == "openrouter"
+        assert capacity.free_chat_status(db, container.settings, "fixture", providers)["models"] == list(providers)
+        now += timedelta(hours=1)
+        assert auto() == "openrouter"
+        # If all routes have recent failures, honor the hard cooldown, then resume rotation.
+        capacity.record_free_route_failure(db, container.settings, health_lane="openrouter_free")
+        now += timedelta(minutes=6)
+        capacity.record_free_route_failure(db, container.settings, health_lane="gemini_free")
+        assert auto() == "openrouter"
+        now += timedelta(minutes=6)
+        assert auto() == "openrouter"
+        assert db.scalar(select(ProviderQuotaWindow)) is None
+
+
 def test_free_picker_shares_service_limit_and_recovers_at_midnight(container, signed_client, monkeypatch):
     from services.coworker import provider_capacity
 
