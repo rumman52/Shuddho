@@ -24,7 +24,7 @@ import { hasPendingMicrosoftCallback } from "./microsoftCallback";
 import { hasPendingLinkedInCallback } from "./linkedinCallback";
 import { requestedNotificationView } from "./pushNavigation";
 import { getInitialCoworkerViewFromLocation } from "../../../coworker/src/navigation.mjs";
-import { resolveWorkspaceAccess, useWorkspaceAccess, WorkspaceAccessContext, WorkspaceAccessNotice } from "./workspaceAccess";
+import { freeChatStatus, resolveWorkspaceAccess, useWorkspaceAccess, WorkspaceAccessContext, WorkspaceAccessNotice } from "./workspaceAccess";
 
 
 const originalService: WorkSkill = {
@@ -127,12 +127,37 @@ function FullWorkspace({ client, email, signOut, initialDraft = "", onInitialDra
   const [accessStatus, setAccessStatus] = useState<"loading" | "ready" | "failed">("loading");
   const [accessRevision, setAccessRevision] = useState(0);
   const refreshAccess = useCallback(() => { setAccessStatus("loading"); setAccessRevision(value => value + 1); }, []);
+  const currentProfile = accessStatus === "ready" && workspace && profileOwner?.client === client && profileOwner.email === email;
+  const quotaRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => quotaRequest.current?.abort(), [client, email, accessRevision]);
+  function refreshFreeChat() {
+    if (!currentProfile || !workspace.free_chat) return;
+    quotaRequest.current?.abort();
+    const controller = new AbortController();
+    quotaRequest.current = controller;
+    // Refresh just the allowance without resetting the composer or reloading paid catalogs.
+    void client.me(controller.signal).then(profile => {
+      if (!controller.signal.aborted && profile.account_id === workspace.account_id) {
+        setWorkspace(current => current === workspace ? { ...current, free_chat: profile.free_chat } : current);
+      }
+    }).catch(() => { /* The next focus or manual refresh retries the advisory count. */ });
+  }
   const access = {
-    ...resolveWorkspaceAccess(workspace?.access, Boolean(accessStatus === "ready" && workspace && profileOwner?.client === client && profileOwner.email === email)),
+    ...resolveWorkspaceAccess(workspace?.access, Boolean(currentProfile)),
+    freeChat: currentProfile ? freeChatStatus(workspace.free_chat) : undefined,
+    refreshFreeChat,
     accountId: profileOwner?.client === client && profileOwner.email === email ? workspace?.account_id ?? null : null,
     loading: accessStatus === "loading",
     refreshAccess,
   };
+  const resetAt = access.freeChat?.reset_at;
+  useEffect(() => {
+    if (!resetAt) return;
+    const delay = Date.parse(resetAt) - Date.now();
+    if (delay <= 0 || delay > 86_400_000) return;
+    const timer = setTimeout(refreshAccess, delay + 1000);
+    return () => clearTimeout(timer);
+  }, [resetAt, refreshAccess]);
   const [recentConversations, setRecentConversations] = useState<ConversationRecord[]>([]);
   const [recentSearch, setRecentSearch] = useState("");
   const [recentSearchOpen, setRecentSearchOpen] = useState(false);

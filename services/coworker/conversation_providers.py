@@ -46,11 +46,14 @@ class GeminiFreeChat(FreeChatModel):
         self._validate(messages)
         if not self.settings.gemini_free_account_verified:
             raise ChatTransportError()
-        return {
+        payload = {
             "model": self.model_id, "messages": messages, "stream": stream,
             "max_tokens": self.settings.free_chat_max_output_tokens,
             "reasoning_effort": "minimal",
         }
+        if stream:
+            payload["stream_options"] = {"include_usage": True}
+        return payload
 
 
 class OpenRouterFreeChat(FreeChatModel):

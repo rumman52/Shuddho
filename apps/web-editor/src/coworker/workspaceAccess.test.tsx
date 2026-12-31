@@ -89,6 +89,7 @@ test("submitted mode and intent stay fixed while a message append is pending", a
   let history: ConversationMessageRecord[] = [];
   let appendIntent: unknown;
   let replyMode: unknown;
+  let replyModel: unknown;
   const client = {
     conversations: async () => ({ items: [conversation] }), conversationHistory: async () => ({ items: history }),
     conversationActivityHistory: async () => ({ items: [] }), workspaceManifest: async () => manifest, memory: async () => ({ enabled: false, facts: [] }),
@@ -97,12 +98,16 @@ test("submitted mode and intent stay fixed while a message append is pending", a
       appendIntent = args[4];
       return new Promise<ConversationMessageRecord>(resolve => { finishAppend = message => { history = [message]; resolve(message); }; });
     },
-    replyToConversationMessageStream: async (...args: unknown[]) => { replyMode = args[6]; return { state: "completed", text: "Answer", reply_mode: args[6] }; },
+    replyToConversationMessageStream: async (...args: unknown[]) => { replyMode = args[6]; replyModel = args[7]; return { state: "completed", text: "Answer", reply_mode: args[6] }; },
   } as unknown as CoworkerClient;
   try {
-    await act(async () => { tree = create(<WorkspaceAccessContext.Provider value={access(paid)}><ConversationWorkspace client={client} openAgent={() => undefined} /></WorkspaceAccessContext.Provider>); });
+    const context: WorkspaceAccessState = { ...access(paid), freeChat: {
+      models: ["gemini", "openrouter"], daily_limit: 20, daily_remaining: 2, reset_at: "2099-01-01T00:00:00+00:00",
+    } };
+    await act(async () => { tree = create(<WorkspaceAccessContext.Provider value={context}><ConversationWorkspace client={client} openAgent={() => undefined} /></WorkspaceAccessContext.Provider>); });
     assert.match(JSON.stringify(tree!.toJSON()), /DeepSeek or Grok can use chat history/);
     await act(async () => tree!.root.findByProps({ "aria-label": "Chat reply mode" }).props.onChange({ target: { value: "free" } }));
+    await act(async () => tree!.root.findByProps({ "aria-label": "Free Chat model" }).props.onChange({ target: { value: "gemini" } }));
     await act(async () => tree!.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: savedMessage.text } }));
     let submission!: Promise<void>;
     await act(async () => { submission = tree!.root.findByProps({ "aria-label": "Message composer" }).props.onSubmit({ preventDefault() {} }); });
@@ -110,6 +115,7 @@ test("submitted mode and intent stay fixed while a message append is pending", a
     await act(async () => { finishAppend(savedMessage); await submission; });
     assert.equal(appendIntent, "chat");
     assert.equal(replyMode, "free");
+    assert.equal(replyModel, "gemini");
     assert.equal(tree!.root.findByProps({ "aria-label": "Answer mode" }).children.join(""), "Free Chat");
   } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
 });
@@ -133,6 +139,33 @@ test("unknown access preserves saved Premium answer readback and sends no new re
   } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
 });
 
+test("one exhausted allowance blocks each free model but preserves drafts and refreshes", async () => {
+  const restore = browser();
+  let tree: ReactTestRenderer | undefined;
+  let refreshes = 0;
+  let writes = 0;
+  const client = {
+    conversations: async () => ({ items: [] }),
+    runtimeManifest: async () => ({ capabilities: { conversation_replies: true } }),
+    createConversation: async () => { writes++; },
+  } as unknown as CoworkerClient;
+  const context: WorkspaceAccessState = { ...access(free), refreshAccess: () => { refreshes++; },
+    freeChat: { models: ["gemini", "openrouter"], daily_limit: 2, daily_remaining: 0, reset_at: "2099-01-01T00:00:00+00:00" } };
+  try {
+    await act(async () => { tree = create(<WorkspaceAccessContext.Provider value={context}><ConversationWorkspace client={client} openAgent={() => undefined} /></WorkspaceAccessContext.Provider>); });
+    await act(async () => tree!.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: "Private draft" } }));
+    for (const value of ["", "gemini", "openrouter"]) {
+      await act(async () => tree!.root.findByProps({ "aria-label": "Free Chat model" }).props.onChange({ target: { value } }));
+      assert.equal(tree!.root.findByProps({ "aria-label": "Send message" }).props.disabled, true);
+      await act(async () => tree!.root.findByProps({ "aria-label": "Message composer" }).props.onSubmit({ preventDefault() {} }));
+      assert.equal(tree!.root.findByProps({ id: "cw-conversation-message" }).props.value, "Private draft");
+    }
+    await act(async () => tree!.root.findAllByType("button").find(button => button.children.includes("Refresh models"))!.props.onClick());
+    assert.equal(refreshes, 1);
+    assert.equal(writes, 0);
+  } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
+});
+
 test("client serializes only intent and mode preferences and validates streamed modes", async () => {
   const previous = globalThis.fetch;
   const bodies: unknown[] = [];
@@ -145,6 +178,14 @@ test("client serializes only intent and mode preferences and validates streamed 
     await client.appendConversationMessage(conversation.id, savedMessage.text, "request-key", [], "chat");
     await client.replyToConversationMessage(conversation.id, savedMessage.id, 1, undefined, undefined, "free");
     assert.deepEqual(bodies, [{ text: savedMessage.text, client_request_key: "request-key", selected_resource_ids: [], intent: "chat" }, { expected_sequence: 1, reply_mode: "free" }]);
+    await client.replyToConversationMessage(conversation.id, savedMessage.id, 1, undefined, undefined, "free", "openrouter");
+    await assert.rejects(client.replyToConversationMessageStream(conversation.id, savedMessage.id, 1, () => undefined, undefined, undefined, "free", "gemini"));
+    await client.replyToConversationMessage(conversation.id, savedMessage.id, 1, undefined, undefined, "premium", "gemini");
+    assert.deepEqual(bodies.slice(2), [
+      { expected_sequence: 1, reply_mode: "free", free_model: "openrouter" },
+      { expected_sequence: 1, reply_mode: "free", free_model: "gemini" },
+      { expected_sequence: 1, reply_mode: "premium" },
+    ]);
     globalThis.fetch = (async () => new Response('event: final\ndata: {"state":"completed","text":"answer","reply_mode":"other"}\n\n', { headers: { "Content-Type": "text/event-stream" } })) as typeof fetch;
     await assert.rejects(client.replyToConversationMessageStream(conversation.id, savedMessage.id, 1, () => undefined, undefined, undefined, "free"), /invalid reply/);
   } finally { globalThis.fetch = previous; }

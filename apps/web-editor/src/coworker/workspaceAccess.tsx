@@ -1,6 +1,22 @@
 import { createContext, useContext } from "react";
 
 export type ReplyMode = "free" | "premium";
+export type FreeModel = "gemini" | "openrouter" | "groq";
+export type FreeChatStatus = {
+  models: FreeModel[];
+  daily_limit: number;
+  daily_remaining: number;
+  reset_at: string;
+};
+
+export function freeChatStatus(value?: FreeChatStatus): FreeChatStatus | undefined {
+  if (!value || !Array.isArray(value.models) || !Number.isSafeInteger(value.daily_limit) ||
+      !Number.isSafeInteger(value.daily_remaining) || value.daily_limit < 1 ||
+      value.daily_remaining < 0 || value.daily_remaining > value.daily_limit ||
+      !Number.isFinite(Date.parse(value.reset_at))) return undefined;
+  return { ...value, models: value.models.filter(name => ["gemini", "openrouter", "groq"].includes(name)) };
+}
+
 export type SubmissionIntent = "chat" | "work" | "save";
 export type WorkspaceAccess = {
   enabled: boolean;
@@ -20,6 +36,8 @@ export type WorkspaceAccessState = {
   replyModes: ReplyMode[];
   defaultReplyMode: ReplyMode | undefined;
   accountId: string | null;
+  freeChat?: FreeChatStatus;
+  refreshFreeChat?: () => void;
   refreshAccess: () => void;
 };
 

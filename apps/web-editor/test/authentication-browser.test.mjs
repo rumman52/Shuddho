@@ -53,8 +53,8 @@ after(async () => {
   if (cacheRoot) await rm(cacheRoot, { recursive: true, force: true });
 });
 
-async function fixture(viewport = { width: 1440, height: 900 }, pilot) {
-  const context = await browser.newContext({ viewport });
+async function fixture(viewport = { width: 1440, height: 900 }, pilot, touch = false) {
+  const context = await browser.newContext({ viewport, hasTouch: touch, isMobile: touch });
   if (pilot) {
     // Route this origin exclusively to local Vite. Block every other request
     // except the synthetic endpoints registered below.
@@ -628,8 +628,9 @@ test("double registration submits once and the signup code returns to Writing in
 });
 
 test("Chat and Work keep a draft on phone and desktop, including a free account without Work execution", async () => {
-  for (const [width, tier] of [[360, "free"], [768, "paid"], [1280, "paid"]]) {
-    const f = await fixture({ width, height: 830 });
+  for (const [width, tier] of [[320, "free"], [360, "free"], [390, "paid"], [768, "paid"], [1280, "paid"]]) {
+    const touch = width < 500;
+    const f = await fixture({ width, height: width === 320 ? 568 : 830 }, undefined, touch);
     try {
       const { page } = f;
       const writes = [];
@@ -641,6 +642,7 @@ test("Chat and Work keep a draft on phone and desktop, including a free account 
         const json = path.endsWith("/me") ? {
           account_id: "workspace-test", workspace_name: "Test", preferences: {},
           usage: { tasks_today: 0 }, limits: { daily_tasks: 12, upload_bytes: 1024 },
+          free_chat: { models: ["gemini", "openrouter"], daily_limit: 20, daily_remaining: 12, reset_at: "2099-01-01T00:00:00+00:00" },
           access: { enabled: true, status: "known", tier, allowed_reply_modes: canWork ? ["free", "premium"] : ["free"],
             default_reply_mode: "free", can_start_work: canWork },
         } : path.endsWith("/runtime-manifest") ? {
@@ -659,8 +661,18 @@ test("Chat and Work keep a draft on phone and desktop, including a free account 
       await draft.fill("ঢাকায় একটি মিটিং");
       const work = page.getByRole("button", { name: "Work", exact: true });
       const chat = page.getByRole("button", { name: "Chat with Rukh", exact: true });
+      const picker = page.getByLabel("Free Chat model", { exact: true });
+      await picker.waitFor({ state: "visible", timeout: 10000 });
+      assert.deepEqual(await picker.locator("option").evaluateAll(options =>
+        options.filter(option => option.disabled).map(option => option.value)), ["groq", "grok"]);
+      await picker.selectOption("gemini");
+      await page.getByText(/12 of 20/).waitFor();
       for (const control of [work, chat, work, chat]) {
-        await control.click();
+        if (touch) {
+          const bounds = await control.boundingBox();
+          assert.ok(bounds.width >= 44 && bounds.height >= 44, "mode provides a usable touch target");
+          await control.tap();
+        } else await control.click();
         assert.equal(await control.getAttribute("aria-pressed"), "true");
         assert.equal(await draft.inputValue(), "ঢাকায় একটি মিটিং");
         const submit = page.getByRole("button", { name: control === work ? "Prepare work" : "Send message", exact: true });
@@ -672,8 +684,37 @@ test("Chat and Work keep a draft on phone and desktop, including a free account 
           "mode and submission controls fit their container at " + width);
       }
       assert.equal(await page.getByLabel("Chat reply mode").inputValue(), "free");
+      assert.equal(await picker.inputValue(), "gemini");
+      await picker.selectOption("openrouter");
+      assert.equal(await picker.inputValue(), "openrouter");
+      await page.getByText(/12 of 20/).waitFor();
       assert.deepEqual(writes, []);
       assert.deepEqual(f.errors, []);
     } finally { await f.close(); }
   }
+});
+
+test("touch switch still responds when the conversation API fails, and sends nothing", async () => {
+  const f = await fixture({ width: 375, height: 640 }, undefined, true);
+  try {
+    const { page } = f;
+    const writes = [];
+    await page.route("**/backend/api/v1/**", async route => {
+      if (route.request().method() !== "GET") writes.push(route.request().method());
+      await route.fulfill({ status: 503, json: { error: { code: "unavailable" } } });
+    });
+    await page.goto(authUrl("/login", "/coworker"));
+    await fillAccount(page);
+    await page.getByRole("button", { name: "Sign in", exact: true }).tap();
+    await page.getByRole("button", { name: "Retry conversations" }).waitFor();
+    for (const name of ["Work", "Chat with Rukh"]) {
+      const mode = page.getByRole("button", { name, exact: true });
+      assert.ok(await mode.isEnabled(), "switching a local mode does not require the API");
+      await mode.tap();
+      assert.equal(await mode.getAttribute("aria-pressed"), "true");
+      assert.ok(await page.getByRole("button", { name: name === "Work" ? "Prepare work" : "Send message", exact: true }).isDisabled());
+    }
+    assert.deepEqual(writes, []);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); }
 });
