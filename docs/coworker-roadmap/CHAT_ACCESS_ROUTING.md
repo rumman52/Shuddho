@@ -55,6 +55,8 @@ identity or paid provider credentials are required for this mode. To check the
 pool, send one small synthetic message per healthy route within the shared
 limits. Check each saved routing receipt and confirm paid usage stays unchanged.
 Do not force cooldowns or replay a dispatched request to test another route.
+For Groq in this mode and for OpenRouter, the server validates one complete
+JSON reply before forwarding visible text over the browser's event stream.
 
 ### Two test accounts and one shared slot
 
