@@ -504,3 +504,18 @@ def test_staging_free_never_overrides_stored_decisions_or_production(container):
     with container.repository.sessions() as db:
         assert resolve_entitlement(db, settings, owner).tier == "UNKNOWN"
         assert resolve_entitlement(db, container.settings, owner).tier == "PAID"
+
+
+def test_dedicated_staging_retains_one_slot_and_does_not_grant_work(container):
+    base, owner, _ = staging(container)
+    settings = replace(free_only(base, owner), competition_colocated_worker=False,
+                       staging_dedicated_worker=True)
+    assert settings.shared_staging_slot() and settings.free_chat_configured()
+    with container.repository.sessions() as db:
+        assert access_projection(db, settings, owner)["allowed_reply_modes"] == ["free"]
+        assert not access_projection(db, settings, owner)["can_start_work"]
+        for overlay in (dict(environment="production"), dict(staging_dedicated_worker=False),
+                        dict(competition_colocated_worker=True), dict(cohort_enforced=False)):
+            invalid = replace(settings, **overlay)
+            assert not invalid.free_chat_configured()
+            assert resolve_entitlement(db, invalid, owner).tier == "UNKNOWN"

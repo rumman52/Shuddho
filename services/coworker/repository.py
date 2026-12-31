@@ -832,6 +832,13 @@ class Repository(DocumentLifecycleRepository):
         if not settings.source_revision or settings.chat_provider not in {"deepseek", "gemma"}:
             return False
         model = settings.deepseek_model if settings.chat_provider == "deepseek" else settings.gemma_model
+        identity_checks = []
+        if settings.access_policy_enabled:
+            from .access_qualification import ACCESS_SCHEMA_REVISION, work_access_sha256
+            identity_checks = [
+                WorkerInstance.access_policy_sha256 == work_access_sha256(settings),
+                WorkerInstance.schema_revision == ACCESS_SCHEMA_REVISION,
+            ]
         with self.sessions() as db:
             # Use database time in PostgreSQL so a concurrent heartbeat from
             # another process is not compared with an older client timestamp.
@@ -844,6 +851,7 @@ class Repository(DocumentLifecycleRepository):
                 WorkerInstance.drained_at.is_(None),
                 WorkerInstance.model_provider == settings.chat_provider,
                 WorkerInstance.model_id == model,
+                *identity_checks,
                 WorkerInstance.heartbeat_at.between(
                     now - timedelta(seconds=WORKER_HEARTBEAT_TTL_SECONDS), now,
                 ),

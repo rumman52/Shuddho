@@ -11,9 +11,12 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlunparse
 def _chat_key(name: str) -> str:
     """Reject malformed credentials before reserving a provider slot."""
     key = os.getenv(name, "").strip()
+    if len(key) >= 2 and key[0] in {"'", '"'} and key[-1] == key[0]:
+        key = key[1:-1].strip()
     if key[:7].lower() == "bearer ":
         key = key[7:].strip()
-    if key.lower() == "bearer" or not key.isascii() or not key.isprintable() or any(c.isspace() for c in key):
+    if (key.lower() == "bearer" or not key.isascii() or not key.isprintable()
+            or any(c.isspace() or c in {"'", '"'} for c in key)):
         return ""
     return key
 
@@ -254,6 +257,7 @@ class Settings:
     grok_premium_enabled: bool = False
     premium_chat_primary: str = "deepseek"
     competition_colocated_worker: bool = False
+    staging_dedicated_worker: bool = False
     staging_free_account_id: str = field(default="", repr=False)
     staging_paid_account_id: str = field(default="", repr=False)
     staging_plans_expire_at: str = ""
@@ -498,6 +502,7 @@ class Settings:
             grok_premium_enabled=os.getenv("SHUDDHO_GROK_PREMIUM_ENABLED", "false").lower() == "true",
             premium_chat_primary=os.getenv("SHUDDHO_PREMIUM_CHAT_PRIMARY", "deepseek").strip().lower(),
             competition_colocated_worker=os.getenv("SHUDDHO_COMPETITION_COLOCATED_WORKER", "false").lower() == "true",
+            staging_dedicated_worker=os.getenv("SHUDDHO_STAGING_DEDICATED_WORKER") == "true",
             staging_free_account_id=os.getenv("SHUDDHO_STAGING_FREE_ACCOUNT_ID", "").strip(),
             staging_paid_account_id=os.getenv("SHUDDHO_STAGING_PAID_ACCOUNT_ID", "").strip(),
             staging_plans_expire_at=os.getenv("SHUDDHO_STAGING_PLANS_EXPIRE_AT", "").strip(),
@@ -530,7 +535,9 @@ class Settings:
 
     def limited_staging(self) -> bool:
         return bool(
-            self.environment == "staging" and self.competition_colocated_worker
+            self.environment == "staging"
+            and (self.competition_colocated_worker != self.staging_dedicated_worker)
+            and (not self.staging_dedicated_worker or self.entitlement_source in {"staging-free", "staging-cohort"})
             and self.cohort_enforced and 1 <= len(self.cohort_account_ids) <= 2
             and all(re.fullmatch("[a-f0-9]{64}", item) for item in self.cohort_account_ids)
         )
@@ -625,6 +632,11 @@ class Settings:
         }).configured
 
     def validate(self) -> None:
+        if self.staging_dedicated_worker and not (
+            self.limited_staging() and self.access_policy_enabled and self.chat_tier_routing_enabled
+            and self.entitlement_configured()
+        ):
+            raise ValueError("Dedicated staging requires a valid isolated staging entitlement configuration")
         if self.chat_tier_routing_enabled and not self.access_policy_enabled:
             raise ValueError("Tiered chat requires the server access policy for both Chat and Work")
         if self.chat_tier_routing_enabled and self.chat_provider not in {"deepseek", "disabled"}:
