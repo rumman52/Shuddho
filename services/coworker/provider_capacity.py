@@ -224,15 +224,39 @@ def provider_capacity_snapshot(db) -> dict:
 FREE_CHAT_LANE = "groq_free"
 
 
-def select_chat_provider(db, providers: tuple[str, ...], mode: str, *, rotate_free: bool = False) -> str:
-    """Choose before dispatch, under the same lock as the subsequent lease."""
-    _serialize(db)
-    now = utcnow()
+def _healthy_chat_providers(db, providers: tuple[str, ...], mode: str, now: datetime) -> list[str]:
     cooling = set(db.scalars(select(ProviderRouteHealth.route_lane).where(
         ProviderRouteHealth.route_lane.in_([f"{name}_{mode}" for name in providers]),
         ProviderRouteHealth.cooldown_until > now,
     )))
-    healthy = [name for name in providers if f"{name}_{mode}" not in cooling]
+    return [name for name in providers if f"{name}_{mode}" not in cooling]
+
+
+def free_chat_status(db, settings, owner: str, providers: tuple[str, ...]) -> dict:
+    """Read-only hint. Admission still enforces all shared request and token windows."""
+    now = utcnow()
+    day = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    limit = min(settings.free_chat_account_rpd, settings.free_chat_rpd)
+    remaining = limit
+    for scope, cap in ((owner, settings.free_chat_account_rpd), ("organization", settings.free_chat_rpd)):
+        window = db.get(ProviderQuotaWindow, (FREE_CHAT_LANE, scope, 86400, day))
+        if window:
+            remaining = min(remaining, cap - window.requests)
+            if window.allocated_tokens >= settings.free_chat_tpd:
+                remaining = 0
+    return {
+        "models": _healthy_chat_providers(db, providers, "free", now),
+        "daily_limit": limit,
+        "daily_remaining": max(0, remaining),
+        "reset_at": (day + timedelta(days=1)).isoformat(),
+    }
+
+
+def select_chat_provider(db, providers: tuple[str, ...], mode: str, *, rotate_free: bool = False) -> str:
+    """Choose before dispatch, under the same lock as the subsequent lease."""
+    _serialize(db)
+    now = utcnow()
+    healthy = _healthy_chat_providers(db, providers, mode, now)
     if not healthy:
         raise CoworkerError(f"{mode}_chat_cooldown", "Chat is recovering. Try again shortly.", 503)
     if rotate_free and mode == "free" and len(healthy) > 1:

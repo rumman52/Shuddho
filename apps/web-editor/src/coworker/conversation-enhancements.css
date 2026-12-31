@@ -408,7 +408,7 @@
   font: inherit; font-weight: 550; font-size: 13px; min-height: 32px; cursor: pointer; border-radius: 9px;
 }
 .rukh-message-composer .rw-modes button[aria-pressed="true"] {
-  background: var(--rukh-surface); color: var(--rukh-text); box-shadow: var(--rukh-shadow-sm);
+  background: var(--rukh-accent); color: var(--rukh-surface); box-shadow: var(--rukh-shadow-sm);
 }
 .rukh-message-composer .rw-modes button:focus-visible, .rw-attachments button:focus-visible {
   outline: 2px solid var(--rukh-accent); outline-offset: 1px;
@@ -425,6 +425,11 @@
 .rukh-message-composer .rukh-composer-tools > div { right: -44px; max-width: 72vw; }
 .rukh-message-composer .rukh-composer-tools summary { list-style: none; }
 .rukh-message-composer .rukh-composer-tools summary::-webkit-details-marker { display: none; }
+.rukh-message-composer .rukh-chat-options {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 4px 0 8px;
+}
+.rukh-coworker-app .rukh-message-composer .rukh-design-send:disabled { opacity: .48; cursor: not-allowed; }
+.rukh-free-quota { display: block; margin-top: 3px; font-variant-numeric: tabular-nums; }
 .rukh-message-composer .rukh-reply-mode {
   display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0;
   color: var(--rukh-muted); font-size: 12px; white-space: nowrap;
@@ -438,9 +443,21 @@
   outline: 2px solid var(--rukh-accent); outline-offset: 2px;
 }
 .rukh-answer-heading > small { color: var(--rukh-muted); font-size: 12px; }
+@media (max-width: 900px), (pointer: coarse) {
+  .rukh-message-composer .rw-modes button { min-width: 48px; min-height: 44px; touch-action: manipulation; }
+  .rukh-message-composer .rukh-reply-mode select { min-height: 44px; font-size: 16px; }
+}
 @media (max-width: 540px) {
   .rukh-coworker-app .rukh-message-composer .rukh-composer-controls { gap: 3px; flex-wrap: wrap; }
-  .rukh-message-composer .rw-modes button { padding: 5px 8px; min-height: 34px; }
+  .rukh-coworker-app .rukh-message-composer .rukh-design-attach { width: 40px; padding: 8px; }
+  .rukh-coworker-app .rukh-message-composer .rukh-design-attach[data-unavailable="true"] { display: none; }
+  .rukh-coworker-app .rukh-message-composer .rukh-design-send { margin-inline-start: auto; }
+  .rukh-message-composer .rw-modes button { padding: 5px 8px; }
+  .rukh-message-composer .rukh-chat-options { gap: 8px; }
+  .rukh-message-composer .rukh-reply-mode { flex: 1 1 0; flex-direction: column; align-items: start; gap: 3px; }
+  .rukh-message-composer .rukh-reply-mode select { width: 100%; min-width: 0; max-width: 100%; text-overflow: ellipsis; }
+  .rukh-message-composer .rukh-reply-mode.rukh-free-model { flex-direction: row; align-items: center; gap: 12px; }
+  .rukh-message-composer .rukh-free-model select { flex: 1; }
   .rukh-message-composer .rukh-composer-tools summary { padding: 10px 5px; }
   .rukh-message-composer .rukh-composer-tools > div { right: -86px; }
 }
