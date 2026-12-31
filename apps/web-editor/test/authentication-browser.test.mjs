@@ -680,10 +680,16 @@ test("Chat and Work keep a draft on phone and desktop, including a free account 
         if (control === work && !canWork) await page.getByText(/Work requires a paid account/).waitFor();
         const box = await submit.boundingBox();
         assert.ok(box && box.x >= 0 && box.x + box.width <= width, "submit stays in the viewport");
+        assert.ok(box.x + box.width >= width * 0.75, "submit stays on the right at " + width);
+        if (touch && !canWork && control === chat) {
+          const target = await chat.boundingBox();
+          assert.ok(Math.abs(box.y - target.y) < 12, "free mode switch and submit fit on one row at " + width);
+        }
         assert.ok(await page.locator(".rukh-composer-controls").evaluate(el => el.scrollWidth <= el.clientWidth + 1),
           "mode and submission controls fit their container at " + width);
       }
-      assert.equal(await page.getByLabel("Chat reply mode").inputValue(), "free");
+      if (canWork) assert.equal(await page.getByLabel("Chat reply mode").inputValue(), "free");
+      else assert.equal(await page.getByLabel("Chat reply mode").count(), 0, "no redundant one-item menu");
       assert.equal(await picker.inputValue(), "gemini");
       await picker.selectOption("openrouter");
       assert.equal(await picker.inputValue(), "openrouter");

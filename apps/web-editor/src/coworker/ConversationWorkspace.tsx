@@ -60,6 +60,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   const [modelChoice, setModelChoice] = useState<{ accountId: string | null; model: FreeModel } | null>(null);
   const freeModel = replyMode === "free" && modelChoice?.accountId === access.accountId ? modelChoice.model : undefined;
   const freeChat = replyMode === "free" ? access.freeChat : undefined;
+  const freeOnly = Boolean(freeChat && !freeModeUnavailable && access.replyModes.length === 1);
   const requestedReplyModes = useRef(new Map<string, { mode?: ReplyMode; model?: FreeModel }>());
   useEffect(() => {
     setModeChoice(null);
@@ -1326,17 +1327,18 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
             }}
             placeholder={intent === "chat" ? "Ask Rukh anything…" : intent === "work" ? "Describe what you want Rukh to make…" : "Save a private note…"} />
           {(access.enabled || explicitFree) && intent === "chat" && <div className="rukh-chat-options">
-            <label className="rukh-reply-mode">Chat mode
+            {!freeOnly && <label className="rukh-reply-mode">Chat mode
               <select aria-label="Chat reply mode" value={replyMode ?? ""} disabled={composerDisabled || !access.canStartChat || !access.enabled}
                 onChange={event => { if (event.target.value === "free" || event.target.value === "premium") chooseReplyMode(event.target.value); }}>
                 {!replyMode && <option value="">{access.loading ? "Connecting…" : "Access unavailable"}</option>}
                 {freeModeUnavailable && <option value="free" disabled>Free Chat unavailable</option>}
                 {access.replyModes.map(mode => <option key={mode} value={mode}>{mode === "free" ? "Free Chat" : "Premium Chat"}</option>)}
               </select>
-            </label>
+            </label>}
             {freeModel && !freeChat && access.ready && <button type="button" className="cw-text-button"
               disabled={modeLocked} onClick={() => setModelChoice(null)}>Use automatic model selection</button>}
-            {freeChat && <label className="rukh-reply-mode">Model
+            {freeChat && <label className={freeOnly ? "rukh-reply-mode rukh-free-model" : "rukh-reply-mode"}>
+              {freeOnly ? "Free Chat" : "Model"}
               <select aria-label="Free Chat model" value={freeModel ?? ""} disabled={modeLocked || !access.canStartChat}
                 onChange={event => {
                   const model = freeChat.models.find(name => name === event.target.value);
@@ -1351,7 +1353,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
             </label>}
           </div>}
           <div className="rukh-composer-controls">
-            <button type="button" className="rukh-design-attach" aria-label="Attach files" disabled={composerDisabled || !canUseSources} onClick={toggleContext}><NavigationIcon name="plus" /><span>Attach files</span></button>
+            <button type="button" className="rukh-design-attach" data-unavailable={!canUseSources} aria-label="Attach files" disabled={composerDisabled || !canUseSources} onClick={toggleContext}><NavigationIcon name="plus" /><span>Attach files</span></button>
             <div className="rw-modes" role="group" aria-label="Message mode" aria-describedby="rukh-mode-status">
               <button type="button" aria-label="Chat with Rukh" aria-pressed={intent === "chat"}
                 disabled={modeLocked} onClick={() => chooseIntent("chat")}>Chat</button>
@@ -1384,7 +1386,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
           intent === "chat" && replyMode === "premium" ? "DeepSeek or Grok can use chat history and selected files." :
           intent === "chat" ? "Enter to send · Shift + Enter for a new line" : "Save only · No AI reply or task")}
           {intent === "chat" && freeChat && <span className="rukh-free-quota" aria-label="Shared Free Chat allowance">
-            {freeChat.daily_remaining} of {freeChat.daily_limit} requests left across free models · Resets at 00:00 UTC
+            {freeChat.daily_remaining} of {freeChat.daily_limit} requests left · All free models · 00:00 UTC reset
             {(!freeChat.models.length || freeChat.daily_remaining === 0 || (freeModel && !freeChat.models.includes(freeModel))) &&
               <button type="button" className="cw-text-button" onClick={access.refreshAccess}>Refresh models</button>}
           </span>}
