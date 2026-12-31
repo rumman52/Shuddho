@@ -483,6 +483,131 @@ def test_staging_free_rotates_healthy_routes_with_one_allowance(container):
         assert db.scalar(select(ProviderLease)) is None
 
 
+@pytest.mark.parametrize("provider", ["gemini", "openrouter", "groq"])
+@pytest.mark.parametrize("streaming", [False, True])
+def test_free_chat_charges_validated_usage_once(container, provider, streaming):
+    base, owner, _ = staging(container)
+    settings = replace(free_only(base, owner), groq_free_account_verified=provider == "groq",
+                       gemini_free_account_verified=provider == "gemini")
+    calls = []
+    usage = {"prompt_tokens": 218, "completion_tokens": 12, "total_tokens": 230}
+
+    def respond(request):
+        body = json.loads(request.content)
+        calls.append((request.url.host, body))
+        if body["stream"]:
+            response = answer(request)
+            if body.get("stream_options") == {"include_usage": True}:
+                trailer = json.dumps({"choices": [], "usage": usage})
+                return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                    text=response.text.replace("data: [DONE]", f"data: {trailer}\n\ndata: [DONE]"))
+            return response
+        return httpx.Response(200, json={**answer(request).json(), "usage": usage})
+
+    service = routed_service(container, settings, respond)
+    chat, _ = container.conversations.create(owner, ConversationCreate(title="Usage"), str(uuid4()))
+    message = append(container, owner, chat)
+    result = asyncio.run(invoke(service, owner, chat, message, "free", streaming))
+    assert result["state"] == "completed" and result["text"] == "বাংলা উত্তর"
+    assert asyncio.run(invoke(service, owner, chat, message, "free", not streaming)) == result
+    assert len(calls) == 1 and calls[0][0] == KEYS[provider][0]
+    assert calls[0][1]["stream"] is (streaming and provider == "gemini")
+    if not calls[0][1]["stream"]:
+        assert "stream_options" not in calls[0][1]
+    with service.sessions() as db:
+        windows = db.scalars(select(ProviderQuotaWindow)).all()
+        assert [(w.requests, w.allocated_tokens) for w in windows] == [(1, 230)] * 3
+        assert db.scalar(select(ProviderLease)) is None
+        assert db.scalar(select(ProviderDailyUsage)) is None
+        assert db.scalar(select(DailyUsage)) is None
+
+
+@pytest.mark.parametrize("provider", ["groq", "gemini", "openrouter"])
+@pytest.mark.parametrize("streaming", [False, True])
+def test_free_auth_rejection_stops_bad_key_after_cooldown_without_paid_fallback(
+        container, provider, streaming, caplog):
+    _, owner, chat, _ = configured(container, "PAID", settings_changes=EXTRA)
+    settings = replace(container.settings, groq_free_account_verified=provider == "groq",
+                       gemini_free_account_verified=provider == "gemini")
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.host)
+        if request.url.host == KEYS[provider][0]:
+            return httpx.Response(401, text="private upstream body")
+        return answer(request)
+
+    service = routed_service(container, settings, respond)
+    first = append(container, owner, chat, "private input")
+    result = asyncio.run(invoke(service, owner, chat, first, "free", streaming))
+    assert result["state"] == "failed" and "credential" in result["error"]
+    assert asyncio.run(invoke(service, owner, chat, first, "premium", not streaming)) == result
+    assert calls == [KEYS[provider][0]]
+    assert not any(value in caplog.text + str(result) for value in
+                   ("private upstream body", "private input", KEYS[provider][1]))
+    with service.sessions.begin() as db:
+        db.get(ProviderRouteHealth, f"{provider}_free").cooldown_until = utcnow() - timedelta(minutes=1)
+        windows = db.scalars(select(ProviderQuotaWindow)).all()
+        assert [(w.requests, w.allocated_tokens) for w in windows] == [(1, 0)] * 3
+        assert db.scalar(select(ProviderLease)) is None
+
+    second = append(container, owner, chat)
+    if provider == "openrouter":
+        with pytest.raises(CoworkerError) as error:
+            asyncio.run(invoke(service, owner, chat, second, "free", streaming))
+        assert error.value.code == "free_chat_unavailable"
+        assert calls == [KEYS[provider][0]]
+        with service.sessions() as db:
+            assert db.get(ConversationMessage, second["id"]).assistant_reply is None
+            assert all(w.requests == 1 for w in db.scalars(select(ProviderQuotaWindow)))
+        # Reloading a corrected key restores admission, never the original dispatch.
+        def corrected(request):
+            calls.append(request.url.host)
+            assert request.headers["authorization"] == "Bearer fixture-corrected"
+            return answer(request)
+
+        service = routed_service(container, replace(settings, openrouter_api_key="fixture-corrected"), corrected)
+        assert asyncio.run(invoke(service, owner, chat, first, "free")) == result
+        assert asyncio.run(invoke(service, owner, chat, second, "free", streaming))["state"] == "completed"
+        assert calls == [KEYS["openrouter"][0]] * 2
+    else:
+        assert asyncio.run(invoke(service, owner, chat, second, "free", streaming))["state"] == "completed"
+        assert calls == [KEYS[provider][0], KEYS["openrouter"][0]]
+    with service.sessions() as db:
+        assert db.scalar(select(ProviderDailyUsage)) is None
+        assert db.scalar(select(DailyUsage)) is None
+        assert db.scalar(select(ProviderLease)) is None
+
+
+@pytest.mark.parametrize("status", [200, 403, 429, 503])
+def test_free_non_auth_failures_keep_reservation_and_can_recover(container, status):
+    _, owner, chat, _ = configured(container, "PAID", settings_changes=EXTRA)
+    settings = replace(container.settings, groq_free_account_verified=False,
+                       gemini_free_account_verified=False, premium_chat_primary="grok")
+    calls = []
+    reserved = []
+
+    def respond(request):
+        calls.append(request.url.host)
+        if len(calls) == 1:
+            with service.sessions() as db:
+                reserved.extend(db.scalars(select(ProviderQuotaWindow.allocated_tokens)))
+            # An error code embedded in a response body is not an HTTP 401.
+            return httpx.Response(status, json={"error": {"code": 401}})
+        return answer(request)
+
+    service = routed_service(container, settings, respond)
+    first = append(container, owner, chat)
+    result = asyncio.run(invoke(service, owner, chat, first, "free", True))
+    assert result["state"] == "failed" and "credential" not in result["error"]
+    with service.sessions.begin() as db:
+        assert reserved and sorted(db.scalars(select(ProviderQuotaWindow.allocated_tokens))) == sorted(reserved)
+        db.get(ProviderRouteHealth, "openrouter_free").cooldown_until = utcnow() - timedelta(minutes=1)
+    second = append(container, owner, chat)
+    assert asyncio.run(invoke(service, owner, chat, second, "free"))["state"] == "completed"
+    assert calls == [KEYS["openrouter"][0]] * 2
+
+
 def test_staging_free_never_overrides_stored_decisions_or_production(container):
     from test_chat_tier_routing import publish
 
@@ -519,3 +644,108 @@ def test_dedicated_staging_retains_one_slot_and_does_not_grant_work(container):
             invalid = replace(settings, **overlay)
             assert not invalid.free_chat_configured()
             assert resolve_entitlement(db, invalid, owner).tier == "UNKNOWN"
+
+
+def test_free_picker_both_transports_share_one_limit_and_pin_replay(container, signed_client):
+    settings, owner, _ = staging(container)
+    settings = replace(free_only(settings, owner), groq_free_account_verified=False, free_chat_account_rpd=2)
+    hits = []
+    routed_service(container, settings, lambda req: hits.append(req.url.host) or answer(req))
+    client, headers = signed_client
+    auth = headers("free-trial")
+
+    def status():
+        response = client.get("/api/v1/me", headers=auth)
+        assert response.headers["cache-control"] == "no-store"
+        return response.json()["free_chat"]
+
+    initial = status()
+    assert initial["models"] == ["gemini", "openrouter"]
+    assert initial["daily_limit"] == initial["daily_remaining"] == 2
+    assert initial["reset_at"].endswith("T00:00:00+00:00")
+    chat, _ = container.conversations.create(owner, ConversationCreate(title="Choice"), str(uuid4()))
+    for index, model in enumerate(("openrouter", "gemini", "openrouter")):
+        item = append(container, owner, chat)
+        path = f'/api/v1/conversations/{chat["id"]}/messages/{item["id"]}/reply'
+        payload = dict(expected_sequence=item["sequence"], reply_mode="free", free_model=model)
+        if index == 0:
+            for invalid in ("grok", "deepseek", "arbitrary", "openai/gpt-oss-20b"):
+                assert client.post(path, headers=auth, json=dict(payload, free_model=invalid)).status_code == 422
+            assert client.post(path, headers=auth, json=dict(payload, free_model="groq")).status_code == 503
+            assert status() == initial and not hits
+        result = client.post(path + ("/stream" if index == 1 else ""), headers=auth, json=payload)
+        if index == 2:
+            assert result.status_code == 429 and "00:00 UTC" in result.text
+            break
+        assert result.status_code == 200
+        replay = client.post(path, headers=auth, json=dict(payload, free_model="gemini"))
+        assert replay.json()["text"] == "বাংলা উত্তর"
+        assert status()["daily_remaining"] == 1 - index
+    assert hits == ["openrouter.ai", "generativelanguage.googleapis.com"]
+
+
+def test_free_picker_excludes_rejected_keys_and_never_falls_back(container, signed_client):
+    settings, owner, _ = staging(container)
+    hits = []
+    routed_service(container, free_only(settings, owner),
+                   lambda req: hits.append(req.url.host) or httpx.Response(401))
+    client, headers = signed_client
+    auth = headers("free-trial")
+    chat, _ = container.conversations.create(owner, ConversationCreate(title="Choice"), str(uuid4()))
+    for index in range(2):
+        item = append(container, owner, chat)
+        path = f'/api/v1/conversations/{chat["id"]}/messages/{item["id"]}/reply'
+        payload = dict(expected_sequence=item["sequence"], reply_mode="free", free_model="groq")
+        result = client.post(path, headers=auth, json=payload)
+        assert result.status_code == (503 if index else 200)
+        status = client.get("/api/v1/me", headers=auth).json()["free_chat"]
+        assert status["models"] == ["gemini", "openrouter"]
+        assert status["daily_remaining"] == status["daily_limit"] - 1
+    assert hits == ["api.groq.com"]
+
+
+def test_free_picker_cannot_authorize_a_paid_call(container):
+    _, owner, chat, _ = configured(container, "PAID", settings_changes=EXTRA)
+    service = routed_service(container, container.settings, lambda req: pytest.fail("unexpected dispatch"))
+    item = append(container, owner, chat)
+    for mode in (None, "premium"):
+        with pytest.raises(CoworkerError, match="choose Free Chat"):
+            asyncio.run(service.reply(owner, chat["id"], item["id"], item["sequence"],
+                                      reply_mode=mode, free_model="gemini"))
+    with service.sessions() as db:
+        assert db.scalar(select(ProviderLease)) is None
+        assert db.scalar(select(ProviderQuotaWindow)) is None
+
+
+def test_free_picker_shares_service_limit_and_recovers_at_midnight(container, signed_client, monkeypatch):
+    from services.coworker import provider_capacity
+
+    settings, owner, other = staging(container)
+    hits = []
+    settings = replace(settings, free_chat_rpd=1, free_chat_account_rpd=5)
+    routed_service(container, settings, lambda req: hits.append(req.url.host) or answer(req))
+    client, headers = signed_client
+    auth = headers("paid-trial")
+    with container.repository.sessions.begin() as db:
+        db.add(ProviderRouteHealth(route_lane="gemini_free", cooldown_until=utcnow() + timedelta(minutes=1)))
+    assert client.get("/api/v1/me", headers=auth).json()["free_chat"]["models"] == ["groq", "openrouter"]
+
+    def request(account_id, subject, model):
+        chat, _ = container.conversations.create(account_id, ConversationCreate(title="Choice"), str(uuid4()))
+        item = append(container, account_id, chat)
+        path = f'/api/v1/conversations/{chat["id"]}/messages/{item["id"]}/reply'
+        return client.post(path, headers=headers(subject), json={
+            "expected_sequence": item["sequence"], "reply_mode": "free", "free_model": model,
+        })
+
+    assert request(owner, "free-trial", "gemini").status_code == 503
+    assert not hits
+    assert request(owner, "free-trial", "openrouter").status_code == 200
+    assert request(other, "paid-trial", "groq").status_code == 429
+    assert client.get("/api/v1/me", headers=auth).json()["free_chat"]["daily_remaining"] == 0
+    tomorrow = (utcnow() + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    monkeypatch.setattr(provider_capacity, "utcnow", lambda: tomorrow)
+    renewed = client.get("/api/v1/me", headers=auth).json()["free_chat"]
+    assert renewed["daily_remaining"] == renewed["daily_limit"] == 1
+    assert "gemini" in renewed["models"]
+    assert hits == ["openrouter.ai"]

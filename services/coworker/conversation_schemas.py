@@ -102,3 +102,5 @@ class ConversationReplyCreate(BaseModel):
     project_id: UUID | None = None
     # The server resolves entitlement; this is only the requested Chat mode.
     reply_mode: Literal["free", "premium"] | None = None
+    # Omit for automatic selection. Adapter model IDs and keys stay server-side.
+    free_model: Literal["gemini", "openrouter", "groq"] | None = None

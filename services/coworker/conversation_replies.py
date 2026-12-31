@@ -4,6 +4,7 @@ import asyncio
 import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from threading import Lock
 
 import httpx
 from sqlalchemy import select
@@ -18,7 +19,7 @@ from .conversation_groq import ChatTransportError
 from .conversation_reply_contract import FREE_CONTEXT_POLICY, ROUTING_METADATA_KEY, public_reply
 from .models import ConversationMessage, DailyUsage, Project, ProjectResource, utcnow
 from .provider_capacity import (
-    acquire_free_chat_lease, acquire_provider_lease, record_free_route_failure,
+    FREE_CHAT_LANE, acquire_free_chat_lease, acquire_provider_lease, record_free_route_failure,
     select_chat_provider, settle_provider_lease,
 )
 from .repository import iso, not_found
@@ -104,13 +105,14 @@ class PreparedReply:
 
     def usage(self):
         # Only attempt-local adapters can supply a trusted measurement.
-        if self.lane == "groq_free" or self.provider == "grok":
+        if self.lane == FREE_CHAT_LANE or self.provider == "grok":
             return getattr(self.model, "usage_tokens", None)
         return None
 
     def authentication_rejected(self, error):
         return isinstance(error, _ProviderAuthenticationError) or (
-            self.provider == "grok" and isinstance(error, ChatTransportError) and error.status_code == 401
+            (self.lane == FREE_CHAT_LANE or self.provider == "grok")
+            and isinstance(error, ChatTransportError) and error.status_code == 401
         )
 
 
@@ -303,6 +305,10 @@ class ConversationReplyService:
         # resolvers run outside admission locks, never in the streaming producer.
         self.entitlement_resolver = entitlement_resolver
         self._stream_tasks = set()
+        # Server credentials are fixed for this service's lifetime. Remember only
+        # provider names, never keys. Admission also observes the shared cooldown.
+        self._free_auth_lock = Lock()
+        self._rejected_free_providers: set[str] = set()
 
     def _scope(self, db, owner, conversation_id, message_id, expected_sequence, project_id):
         self.conversations._lock_account(db, owner)
@@ -375,11 +381,16 @@ class ConversationReplyService:
         if project_id is not None and not self.settings.projects_enabled:
             raise CoworkerError("projects_unavailable", "Projects are not enabled for this workspace.", 409)
 
+    def available_free_providers(self) -> tuple[str, ...]:
+        with self._free_auth_lock:
+            return tuple(name for name in self.settings.free_chat_providers()
+                         if name not in self._rejected_free_providers)
+
     def _requested_route_available(self, reply_mode):
         if not self.settings.chat_tier_routing_enabled and reply_mode == "free":
             raise CoworkerError("free_chat_unavailable", "Free Chat is temporarily unavailable.", 503)
 
-    def _prepare_reply(self, owner, conversation_id, message_id, expected_sequence, project_id=None, *, reply_mode=None):
+    def _prepare_reply(self, owner, conversation_id, message_id, expected_sequence, project_id=None, *, reply_mode=None, free_model=None):
         self.conversations.enabled()
         if reply_mode not in {None, "free", "premium"}:
             raise CoworkerError("reply_mode_invalid", "Choose Free Chat or Premium Chat.", 422)
@@ -423,13 +434,23 @@ class ConversationReplyService:
             if routing or access:
                 decision = self._fresh_decision(db, owner, decision)
                 mode = require_chat_access(decision, reply_mode if routing else "premium")
-            lane = "groq_free" if mode == "free" else "legacy"
+            if free_model is not None and mode != "free":
+                raise CoworkerError("free_model_invalid", "To select a free model, choose Free Chat.", 422)
+            lane = FREE_CHAT_LANE if mode == "free" else "legacy"
             grounding = None
             provider = self.settings.chat_provider
             model_id = self.settings.deepseek_model if provider == "deepseek" else self.settings.gemma_model
             if mode == "free":
                 if not self.settings.free_chat_configured():
                     raise CoworkerError("free_chat_unavailable", "Free Chat is temporarily unavailable.", 503)
+                providers = self.available_free_providers()
+                if free_model is not None:
+                    if free_model not in providers:
+                        raise CoworkerError("free_model_unavailable",
+                                            "This free model is unavailable. Choose another model.", 503)
+                    providers = (free_model,)
+                if not providers:
+                    raise CoworkerError("free_chat_unavailable", _ProviderAuthenticationError.message, 503)
                 project_linked = db.scalar(select(Project.id).join(ProjectResource, ProjectResource.project_id == Project.id).where(
                     Project.owner_id == owner, Project.deleted.is_(False), ProjectResource.owner_id == owner,
                     ProjectResource.resource_type == "conversation", ProjectResource.resource_id == conversation_id,
@@ -440,7 +461,7 @@ class ConversationReplyService:
                 truncated = row.sequence > 1
                 from .conversation_providers import FREE_ADAPTERS
                 provider = select_chat_provider(
-                    db, self.settings.free_chat_providers(), mode,
+                    db, providers, mode,
                     rotate_free=self.settings.entitlement_source == "staging-free",
                 )
                 adapter = FREE_ADAPTERS[provider]
@@ -524,14 +545,14 @@ class ConversationReplyService:
             owner_day = None if mode == "free" else (owner, day)
             return PreparedReply(dict(row.assistant_reply), messages, model, lane, owner_day)
 
-    def claim(self, owner, conversation_id, message_id, expected_sequence, project_id=None, *, reply_mode=None):
+    def claim(self, owner, conversation_id, message_id, expected_sequence, project_id=None, *, reply_mode=None, free_model=None):
         """Compatibility read/claim seam; inference uses the captured prepared model."""
-        prepared = self._prepare_reply(owner, conversation_id, message_id, expected_sequence, project_id, reply_mode=reply_mode)
+        prepared = self._prepare_reply(owner, conversation_id, message_id, expected_sequence, project_id, reply_mode=reply_mode, free_model=free_model)
         return public_reply(prepared.result), prepared.messages
 
-    async def prepare_reply(self, owner, conversation_id, message_id, expected_sequence, project_id=None, *, reply_mode=None):
+    async def prepare_reply(self, owner, conversation_id, message_id, expected_sequence, project_id=None, *, reply_mode=None, free_model=None):
         return await run_in_threadpool(self._prepare_reply, owner, conversation_id, message_id,
-                                      expected_sequence, project_id, reply_mode=reply_mode)
+                                      expected_sequence, project_id, reply_mode=reply_mode, free_model=free_model)
 
     def release(self, message_id, actual_tokens=None, owner_day=None):
         with self.sessions.begin() as db:
@@ -551,6 +572,11 @@ class ConversationReplyService:
         receipt = prepared.result.get(ROUTING_METADATA_KEY)
         if not receipt or (receipt["mode"] != "free" and "grok" not in self.settings.premium_chat_providers()):
             return
+        if receipt["mode"] == "free" and prepared.authentication_rejected(error):
+            # A 401 precedes generation. Keep the request count and the original
+            # failed claim, but skip this key for subsequent, distinct messages.
+            with self._free_auth_lock:
+                self._rejected_free_providers.add(receipt["provider"])
 
         def record():
             with self.sessions.begin() as db:
@@ -619,10 +645,10 @@ class ConversationReplyService:
         return {**claim, "state": "interrupted", "text": "", "sources": [],
                 "error": "The reply was interrupted. Send a new message to try again."}
 
-    async def prepare_stream(self, owner, conversation_id, message_id, expected_sequence, project_id=None, *, reply_mode=None):
+    async def prepare_stream(self, owner, conversation_id, message_id, expected_sequence, project_id=None, *, reply_mode=None, free_model=None):
         """Claim and start the producer before HTTP headers or client reads can race it."""
         prepared = await self.prepare_reply(owner, conversation_id, message_id, expected_sequence,
-                                            project_id, reply_mode=reply_mode)
+                                            project_id, reply_mode=reply_mode, free_model=free_model)
         claim_result, messages, model = prepared.result, prepared.messages, prepared.model
         if messages is None:
             return public_reply(claim_result), None
@@ -740,9 +766,9 @@ class ConversationReplyService:
             if event[0] in {"final", "error"}:
                 break
 
-    async def reply(self, owner, conversation_id, message_id, expected_sequence, project_id=None, *, reply_mode=None):
+    async def reply(self, owner, conversation_id, message_id, expected_sequence, project_id=None, *, reply_mode=None, free_model=None):
         prepared = await self.prepare_reply(owner, conversation_id, message_id, expected_sequence,
-                                            project_id, reply_mode=reply_mode)
+                                            project_id, reply_mode=reply_mode, free_model=free_model)
         result, messages, model = prepared.result, prepared.messages, prepared.model
         if messages is None:
             return public_reply(result)

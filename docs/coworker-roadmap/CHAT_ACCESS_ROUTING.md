@@ -57,6 +57,46 @@ limits. Check each saved routing receipt and confirm paid usage stays unchanged.
 Do not force cooldowns or replay a dispatched request to test another route.
 For Groq in this mode and for OpenRouter, the server validates one complete
 JSON reply before forwarding visible text over the browser's event stream.
+Gemini streams request a final token count with `stream_options.include_usage`.
+An absent or inconsistent count leaves the original reservation in place.
+
+### Choosing a free model
+
+For accounts allowed to use Free Chat, `GET /api/v1/me` also returns a
+`free_chat` object with `models`, `daily_limit`, `daily_remaining` and
+`reset_at`. The list contains only configured, healthy free routes. The
+remaining count is bounded by the account and service allowances. The minute,
+token, concurrency and provider limits can still reject a request before the
+displayed count reaches zero. Changing the model never resets a counter.
+
+In a normal or streaming reply, omit `free_model` for automatic selection or
+send `reply_mode` set to `free` with a single listed alias (`gemini`,
+`openrouter` or `groq`). An unavailable selection fails before inference.
+OpenRouter Free chooses its underlying model within the existing zero-price
+ceiling. The request cannot set a key, endpoint, vendor model ID or price.
+A replay returns the stored answer even if the current selection changed.
+Clients using an older profile retain automatic selection.
+
+On touch devices, Chat and Work select the draft mode even when the startup
+reads fail. Switching modes makes no request. Sending still requires current
+access, a loaded conversation list and the applicable server checks.
+
+### Rejected Free Chat credentials
+
+The staging API checks a verified Groq key at startup without generating a reply.
+An HTTP 401 or 403 on that catalog check excludes Groq for this boot. Keep
+`SHUDDHO_GROQ_FREE_ACCOUNT_VERIFIED=false` for a deliberate opt-out across boots.
+Gemini and OpenRouter can operate independently. Grok uses the separate xAI
+credential and remains premium-only.
+
+If a Free Chat endpoint returns HTTP 401 before generation, the server saves the
+failure and excludes that provider for the lifetime of the reply service. A new
+message can use a different verified free route. If none remain, admission stops
+before claiming the message or reserving tokens. An existing failed message is
+never automatically sent again. Other replicas still observe the shared cooldown.
+After correcting a key privately, reload the API with the new settings. Check
+one fresh synthetic reply after the cooldown and confirm that a free route was
+used. Do not clear quota rows, retry prior messages or enable paid fallback.
 
 ### Two test accounts and one shared slot
 
@@ -236,8 +276,10 @@ providers can have different reset times and may still rate limit requests.
 
 Known consistent total usage can settle a reservation. Conflicting or invalid
 terminal/trailer usage is untrusted even when the visible answer is valid, so it
-never earns a quota refund. Unknown/failed usage remains fully charged; request
-counts are never refunded. Admission captures its time after obtaining the shared
+never earns a quota refund. An explicit HTTP 401 releases only that attempt's
+token reservation. The request still counts. Timeouts, HTTP 403 or 429, malformed
+responses and other uncertain failures retain their full reservations. An error
+code in a response body cannot trigger a refund. Admission captures its time after obtaining the shared
 lock, so waiting across a window boundary cannot charge an old bucket or shorten
 a new lease. The lease key stays
 logical-message/attempt based, with no provider in its uniqueness. A durable

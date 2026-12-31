@@ -19,6 +19,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .auth import Principal, require_principal
 from .access_policy import access_projection, require_work_access
+from .provider_capacity import free_chat_status
 from .runtime_identity import build_runtime_identity, qualify_worker_inventory, runtime_manifest_payload
 from .container import Container
 from .project_schemas import ProjectCreate, ProjectEdit, ProjectRevision, ProjectLink
@@ -1998,7 +1999,7 @@ async def reply_to_conversation_message(conversation_id: UUID, message_id: UUID,
     return await services.conversation_replies.reply(
         identity.account_id, str(conversation_id), str(message_id), payload.expected_sequence,
         str(payload.project_id) if payload.project_id else None,
-        reply_mode=payload.reply_mode,
+        reply_mode=payload.reply_mode, free_model=payload.free_model,
     )
 
 
@@ -2010,7 +2011,7 @@ async def stream_reply_to_conversation_message(
     claim_result, queue = await services.conversation_replies.prepare_stream(
         identity.account_id, str(conversation_id), str(message_id), payload.expected_sequence,
         str(payload.project_id) if payload.project_id else None,
-        reply_mode=payload.reply_mode,
+        reply_mode=payload.reply_mode, free_model=payload.free_model,
     )
 
     async def generate():
@@ -2690,7 +2691,13 @@ def me(identity: Identity, services: Services, response: Response):
     response.headers["Cache-Control"] = "no-store"
     profile = services.repository.ensure_account(identity)
     with services.repository.sessions() as db:
-        return {**profile, "access": access_projection(db, services.settings, identity.account_id)}
+        access = access_projection(db, services.settings, identity.account_id)
+        result = {**profile, "access": access}
+        if "free" in access["allowed_reply_modes"]:
+            result["free_chat"] = free_chat_status(
+                db, services.settings, identity.account_id, services.conversation_replies.available_free_providers(),
+            )
+        return result
 
 
 @router.put("/preferences")

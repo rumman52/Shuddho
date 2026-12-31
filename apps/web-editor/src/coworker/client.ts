@@ -468,6 +468,7 @@ export type FlyTestAdmission = { session_id: string; session: SandboxSession; ex
 export type Workspace = {
   account_only?: boolean;
   access?: import("./workspaceAccess").WorkspaceAccess;
+  free_chat?: import("./workspaceAccess").FreeChatStatus;
   account_id: string; workspace_name: string; preferences: { language?: string; writing_goal?: string; tone_goal?: string; personal_dictionary?: string[] };
   usage: { tasks_today: number }; limits: { daily_tasks: number; upload_bytes: number };
 };
@@ -664,12 +665,14 @@ export class CoworkerClient {
     id: string, messageId: string, sequence: number,
     onUpdate: (reply: AssistantReply) => void, signal?: AbortSignal, projectId?: string,
     replyMode?: import("./workspaceAccess").ReplyMode,
+    freeModel?: import("./workspaceAccess").FreeModel,
   ): Promise<AssistantReply> {
     const path = `/api/v1/conversations/${identifier(id)}/messages/${identifier(messageId)}/reply/stream`;
     return consumeWithTimeout(this.base + path, {
       method: "POST", signal, credentials: apiCredentials(this.base + path), redirect: "error", cache: "no-store",
       headers: await this.headers({ "Content-Type": "application/json", Accept: "text/event-stream" }),
-      body: JSON.stringify({ expected_sequence: sequence, ...(projectId ? { project_id: identifier(projectId) } : {}), ...(replyMode ? { reply_mode: replyMode } : {}) }),
+      body: JSON.stringify({ expected_sequence: sequence, ...(projectId ? { project_id: identifier(projectId) } : {}), ...(replyMode ? { reply_mode: replyMode } : {}),
+        ...(replyMode === "free" && freeModel ? { free_model: freeModel } : {}) }),
     }, 75000, async (response, active) => {
       await this.checkedResponse(response);
       return this.readReplyStream(response, onUpdate, active);
@@ -778,10 +781,12 @@ export class CoworkerClient {
     }
   }
 
-  async replyToConversationMessage(id: string, messageId: string, sequence: number, signal?: AbortSignal, projectId?: string, replyMode?: import("./workspaceAccess").ReplyMode) {
+  async replyToConversationMessage(id: string, messageId: string, sequence: number, signal?: AbortSignal, projectId?: string,
+    replyMode?: import("./workspaceAccess").ReplyMode, freeModel?: import("./workspaceAccess").FreeModel) {
     return (await this.response(`/api/v1/conversations/${identifier(id)}/messages/${identifier(messageId)}/reply`, {
       method: "POST", headers: { "Content-Type": "application/json" }, signal,
-      body: JSON.stringify({ expected_sequence: sequence, ...(projectId ? { project_id: identifier(projectId) } : {}), ...(replyMode ? { reply_mode: replyMode } : {}) }),
+      body: JSON.stringify({ expected_sequence: sequence, ...(projectId ? { project_id: identifier(projectId) } : {}), ...(replyMode ? { reply_mode: replyMode } : {}),
+        ...(replyMode === "free" && freeModel ? { free_model: freeModel } : {}) }),
     }, 75000)).json() as Promise<AssistantReply>;
   }
   workspaceManifest(signal?: AbortSignal) {

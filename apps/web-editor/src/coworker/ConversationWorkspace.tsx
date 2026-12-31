@@ -18,7 +18,7 @@ import "./conversation-enhancements.css";
 import { RefreshOrder } from "./refreshOrder";
 import { memorySelectionLimit, memorySelectionCurrent, reviewedMemoryDigest } from "./taskMemoryReview";
 import { getInitialConversationId } from "../../../coworker/src/navigation.mjs";
-import { useWorkspaceAccess, type ReplyMode, type SubmissionIntent } from "./workspaceAccess";
+import { useWorkspaceAccess, type FreeModel, type ReplyMode, type SubmissionIntent } from "./workspaceAccess";
 
 function sourceLabel(source: Record<string, unknown>, manifest: WorkspaceManifest | null): string {
   const resourceId = typeof source.resource_id === "string" ? source.resource_id : "";
@@ -57,9 +57,14 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       ? modeChoice.mode : access.defaultReplyMode
     : undefined;
   const freeModeUnavailable = replyMode === "free" && (!access.enabled || !access.replyModes.includes("free"));
-  const requestedReplyModes = useRef(new Map<string, ReplyMode | undefined>());
+  const [modelChoice, setModelChoice] = useState<{ accountId: string | null; model: FreeModel } | null>(null);
+  const freeModel = replyMode === "free" && modelChoice?.accountId === access.accountId ? modelChoice.model : undefined;
+  const freeChat = replyMode === "free" ? access.freeChat : undefined;
+  const freeOnly = Boolean(freeChat && !freeModeUnavailable && access.replyModes.length === 1);
+  const requestedReplyModes = useRef(new Map<string, { mode?: ReplyMode; model?: FreeModel }>());
   useEffect(() => {
     setModeChoice(null);
+    setModelChoice(null);
     requestedReplyModes.current.clear();
     if (!access.accountId) return;
     try {
@@ -399,6 +404,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     const controller = new AbortController();
     replyController.current?.abort(); replyController.current = controller;
     setReplyingId(item.id); setReplyErrors(current => ({ ...current, [item.id]: "" }));
+    let refreshQuota = false;
     const applyReply = (reply: AssistantReply) => {
       if (item.selected_sources.length && reply.state === "generating") return;
       if (!controller.signal.aborted && selectedRef.current === id) {
@@ -418,16 +424,21 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       }
       const currentAccess = accessRef.current;
       const admittedMode = item.assistant_reply?.reply_mode;
-      const mode = admittedMode ?? (requestedReplyModes.current.has(item.id) ? requestedReplyModes.current.get(item.id) : chosenMode);
+      const request = requestedReplyModes.current.get(item.id) ?? { mode: chosenMode, model: freeModel };
+      const mode = admittedMode ?? request.mode;
+      const model = mode === "free" ? request.model : undefined;
       if (!currentAccess.canStartChat) throw new Error("Account access is unavailable. Refresh access before requesting a new answer.");
       if (currentAccess.enabled && (!mode || !currentAccess.replyModes.includes(mode)))
         throw new Error("This Chat mode is no longer available. Send a new message using an available mode.");
       if (mode === "free" && (projectId || item.selected_sources.length || item.resource_links.length || item.intent === "work"))
         throw new Error("Free Chat uses plain text only. Start an ordinary chat without files, project context or Work notes.");
-      requestedReplyModes.current.set(item.id, mode);
+      if (model && !currentAccess.freeChat?.models.includes(model))
+        throw new Error("This free model is unavailable. Choose another model for a new message.");
+      requestedReplyModes.current.set(item.id, { mode, model });
+      refreshQuota = mode === "free" && Boolean(currentAccess.freeChat);
       const reply = typeof client.replyToConversationMessageStream === "function"
-        ? await client.replyToConversationMessageStream(id, item.id, item.sequence, applyReply, controller.signal, projectId ?? undefined, mode)
-        : await client.replyToConversationMessage(id, item.id, item.sequence, controller.signal, projectId ?? undefined, mode);
+        ? await client.replyToConversationMessageStream(id, item.id, item.sequence, applyReply, controller.signal, projectId ?? undefined, mode, model)
+        : await client.replyToConversationMessage(id, item.id, item.sequence, controller.signal, projectId ?? undefined, mode, model);
       applyReply(reply);
       if (!controller.signal.aborted && reply.state === "generating") setReplyErrors(current => ({
         ...current, [item.id]: "Connection interrupted. Checking the saved answer…",
@@ -436,6 +447,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       if (!controller.signal.aborted && selectedRef.current === id)
         setReplyErrors(current => ({ ...current, [item.id]: cause instanceof Error ? cause.message : "Could not load the AI reply." }));
     } finally {
+      if (refreshQuota && !controller.signal.aborted) accessRef.current.refreshFreeChat?.();
       if (replyController.current === controller) {
         replyController.current = null;
         setReplyingId("");
@@ -634,6 +646,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     // Freeze user intent before any asynchronous conversation or message write.
     const submittedIntent = intent;
     const submittedMode = replyMode;
+    const submittedModel = freeModel;
     const submittedReference = referenceId;
     submitting.current = true;
     setWorking(true); setError(""); setNotice("");
@@ -659,7 +672,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       if (messageKey.current?.fingerprint !== fingerprint)
         messageKey.current = { fingerprint, key: crypto.randomUUID() };
       const savedMessage = await client.appendConversationMessage(conversationId, text, messageKey.current.key, sources, submittedIntent);
-      if (submittedIntent === "chat" && savedMessage.id) requestedReplyModes.current.set(savedMessage.id, submittedMode);
+      if (submittedIntent === "chat" && savedMessage.id) requestedReplyModes.current.set(savedMessage.id, { mode: submittedMode, model: submittedModel });
       if (operation.signal.aborted) return;
       // Admission succeeded. Keep this thread reachable even if a subsequent read fails.
       if (!selected) {
@@ -884,16 +897,26 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     : conversations;
   const filteredConversations = visibleConversations.filter(item => item.title.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
   const hasGeneratingReply = messages.some(item => item.assistant_reply?.state === "generating");
-  const composerDisabled = working || uploadingSource || Boolean(replyingId) || hasGeneratingReply || disabled || !listReady
+  // Changing a local draft's mode doesn't need a working network or an execution grant.
+  const modeLocked = working || uploadingSource || Boolean(replyingId);
+  const composerDisabled = modeLocked || hasGeneratingReply || disabled || !listReady
     || projectContextLoading || Boolean(projectContextError);
+  function chooseIntent(next: "chat" | "work") {
+    setChoice(next);
+    if (!window.matchMedia?.("(pointer: coarse)").matches) composerRef.current?.focus({ preventScroll: true });
+  }
   const unavailable = access.loading ? "Connecting to your workspace… This can take a minute."
     : !access.ready ? "Account access is unavailable. Refresh access before sending."
+    : !listReady ? (error ? "Couldn’t load conversations. Retry the connection before sending." : "Loading conversations…")
     : intent === "work" && !access.canStartWork ? (access.tier === "free"
       ? "Work requires a paid account. You can draft here or switch back to Chat."
       : "Work is temporarily unavailable. Your draft stays here.")
     : intent === "chat" && freeModeUnavailable ? (access.enabled
       ? "Free Chat is unavailable. Choose an available Chat mode explicitly to continue."
       : "Free Chat is unavailable. Choose standard Chat explicitly to continue.")
+    : intent === "chat" && freeModel && !freeChat?.models.includes(freeModel) ? "This model is unavailable. Choose a different model."
+    : intent === "chat" && freeChat?.daily_remaining === 0 ? "You’ve reached the daily Free Chat limit."
+    : intent === "chat" && freeChat?.models.length === 0 ? "Free models are temporarily unavailable."
     : intent !== "work" && !access.canStartChat ? "Chat is currently unavailable for this account. Try again later."
     : projectId && !access.canStartWork ? "Project work requires a paid account. Open an ordinary chat to use Free Chat."
     : intent === "chat" && replyMode === "free" && (projectId || selectedSources.length)
@@ -1303,17 +1326,8 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
               }
             }}
             placeholder={intent === "chat" ? "Ask Rukh anything…" : intent === "work" ? "Describe what you want Rukh to make…" : "Save a private note…"} />
-          <div className="rukh-composer-controls">
-            <button type="button" className="rukh-design-attach" aria-label="Attach files" disabled={composerDisabled || !canUseSources} onClick={toggleContext}><NavigationIcon name="plus" /><span>Attach files</span></button>
-            <div className="rw-modes" role="group" aria-label="Message mode" aria-describedby="rukh-mode-status">
-              <button type="button" aria-label="Chat with Rukh" aria-pressed={intent === "chat"}
-                disabled={composerDisabled} onClick={() => { setChoice("chat"); composerRef.current?.focus(); }}>Chat</button>
-              <button type="button" aria-label="Work" aria-pressed={intent === "work"}
-                disabled={composerDisabled}
-                title={access.tier === "free" ? "Draft only. Running Work requires a paid account." : undefined}
-                onClick={() => { setChoice("work"); composerRef.current?.focus(); }}>Work</button>
-            </div>
-            {(access.enabled || explicitFree) && intent === "chat" && <label className="rukh-reply-mode">Chat mode
+          {(access.enabled || explicitFree) && intent === "chat" && <div className="rukh-chat-options">
+            {!freeOnly && <label className="rukh-reply-mode">Chat mode
               <select aria-label="Chat reply mode" value={replyMode ?? ""} disabled={composerDisabled || !access.canStartChat || !access.enabled}
                 onChange={event => { if (event.target.value === "free" || event.target.value === "premium") chooseReplyMode(event.target.value); }}>
                 {!replyMode && <option value="">{access.loading ? "Connecting…" : "Access unavailable"}</option>}
@@ -1321,6 +1335,33 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                 {access.replyModes.map(mode => <option key={mode} value={mode}>{mode === "free" ? "Free Chat" : "Premium Chat"}</option>)}
               </select>
             </label>}
+            {freeModel && !freeChat && access.ready && <button type="button" className="cw-text-button"
+              disabled={modeLocked} onClick={() => setModelChoice(null)}>Use automatic model selection</button>}
+            {freeChat && <label className={freeOnly ? "rukh-reply-mode rukh-free-model" : "rukh-reply-mode"}>
+              {freeOnly ? "Free Chat" : "Model"}
+              <select aria-label="Free Chat model" value={freeModel ?? ""} disabled={modeLocked || !access.canStartChat}
+                onChange={event => {
+                  const model = freeChat.models.find(name => name === event.target.value);
+                  setModelChoice(model ? { accountId: access.accountId, model } : null);
+                }}>
+                <option value="">Auto</option>
+                <option value="gemini" disabled={!freeChat.models.includes("gemini")}>Gemini 3.1 Flash-Lite</option>
+                <option value="openrouter" disabled={!freeChat.models.includes("openrouter")}>OpenRouter Free</option>
+                <option value="groq" disabled={!freeChat.models.includes("groq")}>Groq · GPT-OSS 20B</option>
+                <option disabled value="grok">Grok · xAI (paid only)</option>
+              </select>
+            </label>}
+          </div>}
+          <div className="rukh-composer-controls">
+            <button type="button" className="rukh-design-attach" data-unavailable={!canUseSources} aria-label="Attach files" disabled={composerDisabled || !canUseSources} onClick={toggleContext}><NavigationIcon name="plus" /><span>Attach files</span></button>
+            <div className="rw-modes" role="group" aria-label="Message mode" aria-describedby="rukh-mode-status">
+              <button type="button" aria-label="Chat with Rukh" aria-pressed={intent === "chat"}
+                disabled={modeLocked} onClick={() => chooseIntent("chat")}>Chat</button>
+              <button type="button" aria-label="Work" aria-pressed={intent === "work"}
+                disabled={modeLocked}
+                title={access.tier === "free" ? "Draft only. Running Work requires a paid account." : undefined}
+                onClick={() => chooseIntent("work")}>Work</button>
+            </div>
             {!access.enabled && explicitFree && intent === "chat" && <button type="button" className="cw-text-button"
               disabled={composerDisabled} onClick={chooseStandardChat}>Use standard Chat</button>}
             <details className="rukh-composer-tools"><summary aria-label="More message options">•••</summary><div>
@@ -1340,9 +1381,15 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
           </div>
         </form>
         <p id="rukh-mode-status" className="rukh-composer-hint" role="status">{unavailable || (intent === "work" ? (access.enabled ? "Work uses DeepSeek · Review before starting · No automatic actions" : "Review before starting · No automatic actions") :
+          intent === "chat" && freeChat ? "Only this message is shared. Avoid sensitive text." :
           intent === "chat" && replyMode === "free" ? "Only this message goes to Groq, Gemini or OpenRouter. Avoid sensitive text." :
           intent === "chat" && replyMode === "premium" ? "DeepSeek or Grok can use chat history and selected files." :
           intent === "chat" ? "Enter to send · Shift + Enter for a new line" : "Save only · No AI reply or task")}
+          {intent === "chat" && freeChat && <span className="rukh-free-quota" aria-label="Shared Free Chat allowance">
+            {freeChat.daily_remaining} of {freeChat.daily_limit} requests left · All free models · 00:00 UTC reset
+            {(!freeChat.models.length || freeChat.daily_remaining === 0 || (freeModel && !freeChat.models.includes(freeModel))) &&
+              <button type="button" className="cw-text-button" onClick={access.refreshAccess}>Refresh models</button>}
+          </span>}
           {intent === "work" && access.canStartWork && capabilityReadFailed && <> <button type="button" className="cw-text-button"
             aria-label="Retry Work connection" onClick={() => setCapabilityRetry(previous => previous + 1)}>Retry connection</button></>}
           {(!access.ready || (intent === "work" && !access.canStartWork)) && !access.loading && <> <button type="button" className="cw-text-button" onClick={access.refreshAccess}>Refresh access</button></>}
