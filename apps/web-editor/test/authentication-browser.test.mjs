@@ -626,3 +626,54 @@ test("double registration submits once and the signup code returns to Writing in
     assert.deepEqual(f.errors, []);
   } finally { await f.close(); }
 });
+
+test("Chat and Work keep a draft on phone and desktop, including a free account without Work execution", async () => {
+  for (const [width, tier] of [[360, "free"], [768, "paid"], [1280, "paid"]]) {
+    const f = await fixture({ width, height: 830 });
+    try {
+      const { page } = f;
+      const writes = [];
+      const canWork = tier === "paid";
+      await page.route("**/backend/api/v1/**", async route => {
+        const request = route.request();
+        if (request.method() !== "GET") writes.push(request.method());
+        const path = new URL(request.url()).pathname;
+        const json = path.endsWith("/me") ? {
+          account_id: "workspace-test", workspace_name: "Test", preferences: {},
+          usage: { tasks_today: 0 }, limits: { daily_tasks: 12, upload_bytes: 1024 },
+          access: { enabled: true, status: "known", tier, allowed_reply_modes: canWork ? ["free", "premium"] : ["free"],
+            default_reply_mode: "free", can_start_work: canWork },
+        } : path.endsWith("/runtime-manifest") ? {
+          capabilities: { conversation_replies: true, agent_runtime: true, runtime_v3: true },
+          editor_route_support: { conversation_task_briefs: true },
+        } : path.endsWith("/workspace-manifest") ? { documents: [], artifacts: [], memory: [],
+          revision_sha256: "a".repeat(64), truncated: { documents: false, artifacts: false, memory: false } }
+          : path.endsWith("/memory") ? { enabled: false, facts: [] }
+          : { items: [], skills: [], documents: [], tasks: [] };
+        await route.fulfill({ status: 200, json });
+      });
+      await page.goto(authUrl("/login", "/coworker"));
+      await fillAccount(page);
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      const draft = page.getByRole("textbox", { name: "New message" });
+      await draft.fill("ঢাকায় একটি মিটিং");
+      const work = page.getByRole("button", { name: "Work", exact: true });
+      const chat = page.getByRole("button", { name: "Chat with Rukh", exact: true });
+      for (const control of [work, chat, work, chat]) {
+        await control.click();
+        assert.equal(await control.getAttribute("aria-pressed"), "true");
+        assert.equal(await draft.inputValue(), "ঢাকায় একটি মিটিং");
+        const submit = page.getByRole("button", { name: control === work ? "Prepare work" : "Send message", exact: true });
+        assert.equal(await submit.isEnabled(), control !== work || canWork);
+        if (control === work && !canWork) await page.getByText(/Work requires a paid account/).waitFor();
+        const box = await submit.boundingBox();
+        assert.ok(box && box.x >= 0 && box.x + box.width <= width, "submit stays in the viewport");
+        assert.ok(await page.locator(".rukh-composer-controls").evaluate(el => el.scrollWidth <= el.clientWidth + 1),
+          "mode and submission controls fit their container at " + width);
+      }
+      assert.equal(await page.getByLabel("Chat reply mode").inputValue(), "free");
+      assert.deepEqual(writes, []);
+      assert.deepEqual(f.errors, []);
+    } finally { await f.close(); }
+  }
+});

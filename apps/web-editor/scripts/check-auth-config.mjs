@@ -51,6 +51,7 @@ if (process.argv.includes("--staging")) {
   const identity = buildIdentity();
   if (identity.environment !== "preview" || !/^[a-f0-9]{40}$/.test(identity.sourceRevision) ||
       !configured || env.VITE_SUPABASE_URL !== stagingIdentity ||
+      (env.VITE_ACCOUNT_ONLY ?? "false") !== "false" ||
       (env.VITE_COWORKER_ENABLED ?? "true") !== "true" || (env.VITE_USE_GATEWAY ?? "true") !== "true" ||
       (env.VITE_API_BASE_URL ?? "/backend") !== "/backend" ||
       (env.VITE_COWORKER_API_BASE_URL ?? "/backend") !== "/backend" ||

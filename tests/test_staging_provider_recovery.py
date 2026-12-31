@@ -105,6 +105,19 @@ def test_shared_worker_health_fails_closed_on_stale_or_mismatched_heartbeat(conf
         db.add(row)
         worker_id = row.id
     assert repo.has_live_worker()
+    from services.coworker.access_qualification import ACCESS_SCHEMA_REVISION, work_access_sha256
+    gated = replace(settings, access_policy_enabled=True)
+    gated_repo = Repository(sessions, gated)
+    assert not gated_repo.has_live_worker()
+    with sessions.begin() as db:
+        row = db.get(WorkerInstance, worker_id)
+        row.schema_revision = ACCESS_SCHEMA_REVISION
+        row.access_policy_sha256 = work_access_sha256(gated)
+    assert gated_repo.has_live_worker()
+    assert not Repository(sessions, replace(gated, entitlement_source="different")).has_live_worker()
+    with sessions.begin() as db:
+        db.get(WorkerInstance, worker_id).schema_revision = "obsolete"
+    assert not gated_repo.has_live_worker()
     for attr, value in [
         ("task_queue", "other"),
         ("source_revision", "b" * 40),
@@ -189,6 +202,13 @@ def test_staging_worker_readiness_is_scoped_and_fails_closed(monkeypatch):
     response = client.get(path)
     assert response.status_code == 200 and response.json() == {"ready": True}
     assert response.headers["cache-control"] == "no-store"
+    monkeypatch.setenv("SHUDDHO_COMPETITION_COLOCATED_WORKER", "false")
+    monkeypatch.setenv("SHUDDHO_STAGING_DEDICATED_WORKER", "true")
+    monkeypatch.setenv("RENDER_SERVICE_NAME", "shuddho-api-staging")
+    monkeypatch.setenv("SHUDDHO_COWORKER_ENV", "production")
+    assert client.get(path).status_code == 404
+    monkeypatch.setenv("SHUDDHO_COWORKER_ENV", "staging")
+    assert client.get(path).json() == {"ready": True}
 
     def unavailable():
         raise RuntimeError("private detail")

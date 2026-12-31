@@ -54,12 +54,24 @@ test("Free-only Chat bootstrap uses /me readiness without Work catalogs, files o
     me: async () => ({ account_id: "account-one", workspace_name: "Workspace", access: free, preferences: {}, usage: { tasks_today: 0 }, limits: { daily_tasks: 10, upload_bytes: 1000 } }),
     conversations: async () => ({ items: [] }),
     runtimeManifest: async () => ({ capabilities: { conversation_replies: false, agent_runtime: true, runtime_v3: true }, editor_route_support: { conversation_task_briefs: true } }),
+    createConversation: workRead("create"), appendConversationMessage: workRead("append"), proposeConversationTaskBrief: workRead("brief"),
     list: workRead("tasks"), documents: workRead("documents"), skills: workRead("skills"), workspaceManifest: workRead("sources"), memory: workRead("memory"),
   } as unknown as CoworkerClient;
   try {
     await act(async () => { tree = create(<CoworkerWorkspace client={client} email="free@example.test" signOut={async () => undefined} />); });
     assert.deepEqual(unexpected, []);
-    assert.equal(tree!.root.findByProps({ "aria-label": "Work" }).props.disabled, true);
+    const work = tree!.root.findByProps({ "aria-label": "Work" });
+    assert.equal(work.props.disabled, false);
+    await act(async () => tree!.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: "খসড়া" } }));
+    await act(async () => work.props.onClick());
+    assert.equal(work.props["aria-pressed"], true);
+    assert.equal(tree!.root.findByProps({ "aria-label": "Prepare work" }).props.disabled, true);
+    assert.match(JSON.stringify(tree!.toJSON()), /Work requires a paid account/);
+    await act(async () => tree!.root.findByProps({ "aria-label": "Message composer" }).props.onSubmit({ preventDefault() {} }));
+    assert.deepEqual(unexpected, []);
+    await act(async () => tree!.root.findByProps({ "aria-label": "Chat with Rukh" }).props.onClick());
+    assert.equal(tree!.root.findByProps({ id: "cw-conversation-message" }).props.value, "খসড়া");
+    assert.equal(work.props["aria-pressed"], false);
     assert.equal(tree!.root.findByProps({ "aria-label": "Attach files" }).props.disabled, true);
     const mode = tree!.root.findByProps({ "aria-label": "Chat reply mode" });
     assert.equal(mode.props.value, "free");
@@ -354,5 +366,41 @@ test("chat distinguishes a pending profile from a failed refresh and never reuse
     await act(async () => tree!.root.findAllByType("button").find(button => button.children.includes("Refresh access"))!.props.onClick());
     await act(async () => succeed());
     assert.equal(send().props.disabled, false);
+  } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
+});
+
+test("Work can recover a failed capability read and switching back preserves the chosen free route", async () => {
+  const restore = browser();
+  let calls = 0;
+  let writes = 0;
+  let tree: ReactTestRenderer | undefined;
+  const client = {
+    conversations: async () => ({ items: [] }), workspaceManifest: async () => manifest, memory: async () => ({ enabled: false, facts: [] }),
+    runtimeManifest: async () => {
+      if (++calls === 1) throw new Error("Offline");
+      return { capabilities: { agent_runtime: true, runtime_v3: true }, editor_route_support: { conversation_task_briefs: true } };
+    },
+    createConversation: async () => { writes++; },
+  } as unknown as CoworkerClient;
+  const render = (state: WorkspaceAccessState) => <WorkspaceAccessContext.Provider value={state}>
+    <ConversationWorkspace client={client} openAgent={() => undefined} initialDraft="রিপোর্ট লিখুন" />
+  </WorkspaceAccessContext.Provider>;
+  try {
+    await act(async () => { tree = create(render(access(paid))); });
+    const button = (label: string) => tree!.root.findByProps({ "aria-label": label });
+    await act(async () => button("Chat reply mode").props.onChange({ target: { value: "free" } }));
+    await act(async () => button("Work").props.onClick());
+    assert.equal(button("Prepare work").props.disabled, true);
+    await act(async () => button("Retry Work connection").props.onClick());
+    assert.equal(calls, 2);
+    assert.equal(button("Prepare work").props.disabled, false);
+    await act(async () => tree!.update(render(access(free))));
+    assert.equal(button("Prepare work").props.disabled, true);
+    await act(async () => button("Message composer").props.onSubmit({ preventDefault() {} }));
+    assert.equal(writes, 0);
+    await act(async () => button("Chat with Rukh").props.onClick());
+    assert.equal(button("Chat reply mode").props.value, "free");
+    assert.equal(button("Send message").props.disabled, false);
+    assert.equal(tree!.root.findByProps({ id: "cw-conversation-message" }).props.value, "রিপোর্ট লিখুন");
   } finally { if (tree) await act(async () => tree!.unmount()); restore(); }
 });

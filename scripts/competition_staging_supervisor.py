@@ -1,7 +1,7 @@
-"""Opt-in, bounded Render staging demo; not an always-on worker qualification.
+"""Opt-in, bounded Render staging, with one embedded or dedicated worker.
 
-Both children use the same locked Python installation and runtime environment.
-No secret values, provider requests, migrations or capability flags are added here.
+Embedded children share the locked Python installation and runtime environment.
+The staging API can check Groq credentials without sending prompts or generating text.
 """
 from __future__ import annotations
 
@@ -26,11 +26,15 @@ class LauncherError(RuntimeError):
     pass
 
 
-def validate(env: dict[str, str]) -> int:
+def _validate_host(env: dict[str, str], *, worker: bool) -> None:
     """Fail closed using the existing exact hosted-staging credential contract."""
+    mode = env.get("SHUDDHO_STAGING_DEDICATED_WORKER", "false")
+    if mode not in {"true", "false"} or (worker and mode != "true"):
+        raise LauncherError("Invalid staging worker topology.")
+    dedicated = mode == "true"
     for name, expected in (
-        ("SHUDDHO_COMPETITION_COLOCATED_WORKER", "true"),
-        ("RENDER_SERVICE_NAME", "shuddho-api-staging"),
+        ("SHUDDHO_COMPETITION_COLOCATED_WORKER", "false" if dedicated else "true"),
+        ("RENDER_SERVICE_NAME", "shuddho-worker-staging" if worker else "shuddho-api-staging"),
         ("SHUDDHO_COWORKER_ENV", "staging"),
         ("SHUDDHO_COWORKER_ENABLED", "true"),
         ("SHUDDHO_COWORKER_COHORT_ENFORCED", "true"),
@@ -47,8 +51,7 @@ def validate(env: dict[str, str]) -> int:
     cohort = env.get("SHUDDHO_COWORKER_COHORT_ACCOUNT_IDS", "").split(",")
     if not cohort or len(cohort) > 2 or any(not re.fullmatch(r"[0-9a-f]{64}", item) for item in cohort):
         raise LauncherError("The demo requires one or two explicit synthetic owner account IDs.")
-    # Do not use the resource-constrained process for brokered execution or
-    # outbound consequential actions. The regular dedicated worker is unchanged.
+    # Keep both staging topologies within the same execution boundary.
     for name in (
         "SHUDDHO_ACTIONS_ENABLED",
         "SHUDDHO_PERSONAL_TRANSACTIONS_ENABLED",
@@ -59,12 +62,16 @@ def validate(env: dict[str, str]) -> int:
     ):
         if env.get(name, "false").lower() != "false":
             raise LauncherError(f"{name} must remain false in the staging demo.")
-    free_only = (
+    free_policy = (
         env.get("SHUDDHO_ENTITLEMENT_SOURCE") == "staging-free"
         and env.get("SHUDDHO_ENTITLEMENT_SOURCE_VERSION") == "v1"
         and env.get("SHUDDHO_ACCESS_POLICY_ENABLED") == "true"
         and env.get("SHUDDHO_CHAT_TIER_ROUTING_ENABLED") == "true"
-        and env.get("SHUDDHO_FREE_CHAT_ADMISSION_ENABLED") == "true"
+    )
+    # Only the API owns Free Chat credentials. A worker on this pilot must
+    # enforce the identical entitlement policy without being able to grant Work.
+    free_only = free_policy and (worker or (
+        env.get("SHUDDHO_FREE_CHAT_ADMISSION_ENABLED") == "true"
         and any(
             env.get(f"SHUDDHO_{provider}_FREE_ACCOUNT_VERIFIED") == "true"
             and env.get(key, "").strip()
@@ -73,7 +80,15 @@ def validate(env: dict[str, str]) -> int:
                 ("GROQ", "GROQ_API_KEY"), ("GEMINI", "GEMINI_FREE_API_KEY"), ("OPENROUTER", "OPENROUTER_API_KEY"),
             )
         )
-    )
+    ))
+    if dedicated and not free_only:
+        # A two-account test must still pass Settings.staging_plan_deadline
+        # and the per-operation authority check. Never infer paid rights here.
+        if not (env.get("SHUDDHO_ENTITLEMENT_SOURCE") == "staging-cohort"
+                and env.get("SHUDDHO_ENTITLEMENT_SOURCE_VERSION") == "v1"
+                and env.get("SHUDDHO_ACCESS_POLICY_ENABLED") == "true"
+                and env.get("SHUDDHO_CHAT_TIER_ROUTING_ENABLED") == "true"):
+            raise LauncherError("Dedicated staging requires an isolated staging access policy.")
     if not free_only:
         for name in ("DEEPSEEK_API_KEY", "DEEPSEEK_MODEL"):
             if not env.get(name, "").strip():
@@ -82,6 +97,14 @@ def validate(env: dict[str, str]) -> int:
         staging_prerequisite_preflight.validate(env, credential_scope="hosted")
     except staging_prerequisite_preflight.PreflightFailure as error:
         raise LauncherError(str(error)) from None
+
+
+def validate_worker(env: dict[str, str]) -> None:
+    _validate_host(env, worker=True)
+
+
+def validate(env: dict[str, str]) -> int:
+    _validate_host(env, worker=False)
     port = env.get("PORT", "")
     if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
         raise LauncherError("PORT must identify the Render HTTP listener.")
@@ -155,19 +178,60 @@ def supervise(
     return result
 
 
+def check_groq_auth(*, transport=None) -> None:
+    """Keep rejected credentials out of rotation until the next process start."""
+    if not all(os.getenv(key) == expected for key, expected in (
+        ("RENDER_SERVICE_NAME", "shuddho-api-staging"),
+        ("SHUDDHO_COWORKER_ENV", "staging"),
+        ("SHUDDHO_ENTITLEMENT_SOURCE", "staging-free"),
+        ("SHUDDHO_FREE_CHAT_ADMISSION_ENABLED", "true"),
+        ("SHUDDHO_GROQ_FREE_ACCOUNT_VERIFIED", "true"),
+    )) or os.getenv("SHUDDHO_GROQ_MODEL", "openai/gpt-oss-20b") != "openai/gpt-oss-20b":
+        return
+    import httpx
+    from services.coworker.config import _chat_key
+
+    key = _chat_key("GROQ_API_KEY")
+    if not key:
+        return
+    # No redirect, response body, user data, inference request, or persistent
+    # setting change. A transient failure is not evidence of invalid credentials.
+    try:
+        with httpx.Client(timeout=3, follow_redirects=False, trust_env=False, transport=transport) as client:
+            with client.stream("GET", "https://api.groq.com/openai/v1/models",
+                               headers={"Authorization": f"Bearer {key}"}) as response:
+                status = response.status_code
+    except httpx.HTTPError:
+        print("Staging Groq auth check inconclusive.", file=sys.stderr)
+        return
+    if status in {401, 403}:
+        os.environ["SHUDDHO_GROQ_FREE_ACCOUNT_VERIFIED"] = "false"
+        print(f"Staging Groq auth rejected (http_{status}). Route excluded for this boot.", file=sys.stderr)
+    elif status == 200:
+        print("Staging Groq auth check accepted.", file=sys.stderr)
+    else:
+        print("Staging Groq auth check inconclusive.", file=sys.stderr)
+
+
 def main() -> int:
     try:
         port = validate(dict(os.environ))
     except LauncherError as error:
         print(f"Competition staging blocked: {error}", file=sys.stderr)
         return 1
+    check_groq_auth()
+    api = [sys.executable, "-m", "uvicorn", "services.api.shuddho_api.app:app",
+           "--host", "0.0.0.0", "--port", str(port), "--workers", "1"]
+    if os.getenv("SHUDDHO_STAGING_DEDICATED_WORKER") == "true":
+        # The API's own startup checks the database revision before mounting
+        # routes. Replace the supervisor so Render signals reach uvicorn.
+        os.execv(sys.executable, api)
     stop = threading.Event()
     for name in (signal.SIGTERM, signal.SIGINT):
         signal.signal(name, lambda *_: stop.set())
     return supervise(
         [sys.executable, "-m", "services.coworker.migrate", "--check"],
-        [sys.executable, "-m", "uvicorn", "services.api.shuddho_api.app:app",
-         "--host", "0.0.0.0", "--port", str(port), "--workers", "1"],
+        api,
         [sys.executable, "-m", "services.coworker.worker"],
         stop,
     )

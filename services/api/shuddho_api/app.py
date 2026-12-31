@@ -511,7 +511,10 @@ def health() -> HealthResponse:
 @app.get("/health/worker", include_in_schema=False)
 def worker_health(request: Request) -> JSONResponse:
     """Report only queue liveness. Never trigger inference, scheduling or a task."""
-    if not _colocated_worker():
+    dedicated = (os.getenv("SHUDDHO_STAGING_DEDICATED_WORKER") == "true"
+                 and os.getenv("RENDER_SERVICE_NAME") == "shuddho-api-staging"
+                 and os.getenv("SHUDDHO_COWORKER_ENV") == "staging")
+    if not _colocated_worker() and not dedicated:
         raise HTTPException(404)
     container = getattr(request.app.state, "coworker", None)
     ready = False

@@ -108,6 +108,8 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   const [runtimeGroundedAvailable, setGroundedAvailable] = useState(false);
   const [choice, setChoice] = useState<SubmissionIntent | null>(null);
   const [capabilitiesReady, setCapabilitiesReady] = useState(typeof client.runtimeManifest !== "function");
+  const [capabilityRetry, setCapabilityRetry] = useState(0);
+  const [capabilityReadFailed, setCapabilityReadFailed] = useState(false);
   const [runtimeWorkAvailable, setWorkAvailable] = useState(typeof client.runtimeManifest !== "function");
   const [runtimeWeeklyBriefingCreateAvailable, setWeeklyBriefingCreateAvailable] = useState(typeof client.runtimeManifest !== "function");
   // /me describes the actual account's configured routes. The canonical
@@ -358,6 +360,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     const controller = new AbortController();
     if (typeof client.runtimeManifest !== "function") return;
     setCapabilitiesReady(false);
+    setCapabilityReadFailed(false);
     setWorkAvailable(false);
     setWeeklyBriefingCreateAvailable(false);
     setChatAvailable(false);
@@ -372,9 +375,13 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
         setCapabilitiesReady(true);
         setGroundedAvailable(enabled && result.capabilities.grounded_conversation_replies === true);
       }
-    }).catch(() => { if (!controller.signal.aborted) { setChatAvailable(false); setWorkAvailable(false); setWeeklyBriefingCreateAvailable(false); setGroundedAvailable(false); setCapabilitiesReady(true); } });
+    }).catch(() => {
+      if (controller.signal.aborted) return;
+      setCapabilityReadFailed(true);
+      setCapabilitiesReady(true);
+    });
     return () => controller.abort();
-  }, [client]);
+  }, [client, capabilityRetry]);
 
   useEffect(() => () => { replyController.current?.abort(); }, [client, projectId]);
   useEffect(() => { setEditingTitle(false); setRenameDraft(""); }, [selected]);
@@ -622,6 +629,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   async function send(event: FormEvent) {
     event.preventDefault();
     if (composerDisabled || submitting.current || dictating || !draft.trim() || unavailable) return;
+    if (intent === "work" && (!workAvailable || !accessRef.current.canStartWork)) return;
     const operation = scope.current!;
     // Freeze user intent before any asynchronous conversation or message write.
     const submittedIntent = intent;
@@ -880,6 +888,9 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     || projectContextLoading || Boolean(projectContextError);
   const unavailable = access.loading ? "Connecting to your workspace… This can take a minute."
     : !access.ready ? "Account access is unavailable. Refresh access before sending."
+    : intent === "work" && !access.canStartWork ? (access.tier === "free"
+      ? "Work requires a paid account. You can draft here or switch back to Chat."
+      : "Work is temporarily unavailable. Your draft stays here.")
     : intent === "chat" && freeModeUnavailable ? (access.enabled
       ? "Free Chat is unavailable. Choose an available Chat mode explicitly to continue."
       : "Free Chat is unavailable. Choose standard Chat explicitly to continue.")
@@ -889,6 +900,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       ? "Free Chat uses plain text only. Remove files and use an ordinary chat, or choose Premium Chat."
     : !access.canStartWork && selectedSources.length ? "File context requires a paid account. Remove the selected files to continue."
     : intent === "save" ? "" : !capabilitiesReady && !(intent === "chat" && access.enabled) ? "Checking available modes…"
+    : intent === "work" && capabilityReadFailed ? "Couldn’t connect to Work. Your draft stays here."
     : intent === "work" ? (workAvailable ? "" : "Work is off for this workspace. Choose Chat or Save only.")
     : !chatAvailable ? "Chat is unavailable. Choose Save only or try again later."
     : selectedSources.length && (!groundedAvailable || selectedSources.some(resource_id => !chatSupportsSource({ resource_id }, manifest)))
@@ -1293,13 +1305,13 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
             placeholder={intent === "chat" ? "Ask Rukh anything…" : intent === "work" ? "Describe what you want Rukh to make…" : "Save a private note…"} />
           <div className="rukh-composer-controls">
             <button type="button" className="rukh-design-attach" aria-label="Attach files" disabled={composerDisabled || !canUseSources} onClick={toggleContext}><NavigationIcon name="plus" /><span>Attach files</span></button>
-            <div className="rw-modes" role="group" aria-label="Message mode">
+            <div className="rw-modes" role="group" aria-label="Message mode" aria-describedby="rukh-mode-status">
               <button type="button" aria-label="Chat with Rukh" aria-pressed={intent === "chat"}
-                disabled={composerDisabled} onClick={() => setChoice("chat")}>Chat</button>
+                disabled={composerDisabled} onClick={() => { setChoice("chat"); composerRef.current?.focus(); }}>Chat</button>
               <button type="button" aria-label="Work" aria-pressed={intent === "work"}
-                disabled={composerDisabled || !access.canStartWork}
-                title={!access.canStartWork ? (access.tier === "paid" ? "Work is temporarily unavailable." : "Work requires a paid account.") : undefined}
-                onClick={() => { if (access.canStartWork) setChoice("work"); }}>Work</button>
+                disabled={composerDisabled}
+                title={access.tier === "free" ? "Draft only. Running Work requires a paid account." : undefined}
+                onClick={() => { setChoice("work"); composerRef.current?.focus(); }}>Work</button>
             </div>
             {(access.enabled || explicitFree) && intent === "chat" && <label className="rukh-reply-mode">Chat mode
               <select aria-label="Chat reply mode" value={replyMode ?? ""} disabled={composerDisabled || !access.canStartChat || !access.enabled}
@@ -1327,11 +1339,13 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
               disabled={composerDisabled || dictating || Boolean(unavailable) || !draft.trim()}><NavigationIcon name="arrow" /></button>
           </div>
         </form>
-        <p className="rukh-composer-hint" role="status">{unavailable || (intent === "work" ? (access.enabled ? "Work uses DeepSeek · Review before starting · No automatic actions" : "Review before starting · No automatic actions") :
+        <p id="rukh-mode-status" className="rukh-composer-hint" role="status">{unavailable || (intent === "work" ? (access.enabled ? "Work uses DeepSeek · Review before starting · No automatic actions" : "Review before starting · No automatic actions") :
           intent === "chat" && replyMode === "free" ? "Only this message goes to Groq, Gemini or OpenRouter. Avoid sensitive text." :
           intent === "chat" && replyMode === "premium" ? "DeepSeek or Grok can use chat history and selected files." :
           intent === "chat" ? "Enter to send · Shift + Enter for a new line" : "Save only · No AI reply or task")}
-          {!access.ready && !access.loading && <> <button type="button" className="cw-text-button" onClick={access.refreshAccess}>Refresh access</button></>}
+          {intent === "work" && access.canStartWork && capabilityReadFailed && <> <button type="button" className="cw-text-button"
+            aria-label="Retry Work connection" onClick={() => setCapabilityRetry(previous => previous + 1)}>Retry connection</button></>}
+          {(!access.ready || (intent === "work" && !access.canStartWork)) && !access.loading && <> <button type="button" className="cw-text-button" onClick={access.refreshAccess}>Refresh access</button></>}
           {projectId && !access.canStartWork && <> <a href="/coworker">Open Free Chat</a></>}
         </p>
     </section>

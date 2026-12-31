@@ -5,6 +5,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import pytest
 from pathlib import Path
 
 
@@ -140,3 +141,110 @@ class CompetitionLauncherTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def dedicated_env():
+    return env() | {
+        "SHUDDHO_STAGING_DEDICATED_WORKER": "true",
+        "SHUDDHO_COMPETITION_COLOCATED_WORKER": "false",
+        "SHUDDHO_ACCESS_POLICY_ENABLED": "true",
+        "SHUDDHO_CHAT_TIER_ROUTING_ENABLED": "true",
+        "SHUDDHO_ENTITLEMENT_SOURCE": "staging-free",
+        "SHUDDHO_ENTITLEMENT_SOURCE_VERSION": "v1",
+        "SHUDDHO_FREE_CHAT_ADMISSION_ENABLED": "true",
+        "SHUDDHO_GEMINI_FREE_ACCOUNT_VERIFIED": "true",
+        "GEMINI_FREE_API_KEY": "fixture-only",
+    }
+
+
+def test_dedicated_api_execs_only_uvicorn_after_hosted_preflight(monkeypatch):
+    from unittest.mock import Mock
+    for key, value in dedicated_env().items():
+        monkeypatch.setenv(key, value)
+    module = launcher()
+    execute = Mock(side_effect=SystemExit(0))
+    monkeypatch.setattr(module.os, "execv", execute)
+    monkeypatch.setattr(module, "supervise", Mock(side_effect=AssertionError("embedded consumer")))
+    with pytest.raises(SystemExit):
+        module.main()
+    execute.assert_called_once_with(sys.executable, [
+        sys.executable, "-m", "uvicorn", "services.api.shuddho_api.app:app",
+        "--host", "0.0.0.0", "--port", "10000", "--workers", "1",
+    ])
+
+
+def test_dedicated_worker_has_no_listener_or_free_provider_key_requirement():
+    module = launcher()
+    settings = dedicated_env() | {"RENDER_SERVICE_NAME": "shuddho-worker-staging"}
+    for key in ("PORT", "GEMINI_FREE_API_KEY", "SHUDDHO_GEMINI_FREE_ACCOUNT_VERIFIED", "SHUDDHO_FREE_CHAT_ADMISSION_ENABLED"):
+        del settings[key]
+    module.validate_worker(settings)
+    for key, value in (
+        ("SHUDDHO_COMPETITION_COLOCATED_WORKER", "true"),
+        ("SHUDDHO_STAGING_DEDICATED_WORKER", "false"),
+        ("RENDER_SERVICE_NAME", "shuddho-api-staging"),
+        ("SHUDDHO_ACCESS_POLICY_ENABLED", "false"),
+        ("SHUDDHO_COWORKER_ENV", "production"),
+        ("SHUDDHO_COWORKER_S3_ENDPOINT", ""),
+        ("SHUDDHO_TEMPORAL_API_KEY", ""),
+        ("SHUDDHO_COWORKER_COHORT_ACCOUNT_IDS", ""),
+        ("SHUDDHO_ACTIONS_ENABLED", "true"),
+        ("SHUDDHO_ENTITLEMENT_SOURCE", "other"),
+    ):
+        with pytest.raises(module.LauncherError):
+            module.validate_worker(settings | {key: value})
+
+
+def test_dedicated_api_rejects_mixed_topology_and_unverified_free_routes():
+    module = launcher()
+    for key, value in (
+        ("SHUDDHO_COMPETITION_COLOCATED_WORKER", "true"),
+        ("SHUDDHO_STAGING_DEDICATED_WORKER", "yes"),
+        ("SHUDDHO_CHAT_TIER_ROUTING_ENABLED", "false"),
+        ("GEMINI_FREE_API_KEY", ""),
+        ("SHUDDHO_COWORKER_ENV", "production"),
+    ):
+        with pytest.raises(module.LauncherError):
+            module.validate(dedicated_env() | {key: value})
+
+
+@pytest.mark.parametrize("status", [200, 401, 403, 429, 503, 302, None])
+def test_groq_staging_auth_check_is_private_and_only_excludes_rejected_route(monkeypatch, capsys, status):
+    import httpx
+
+    module = launcher()
+    for name, value in (dedicated_env() | {
+        "SHUDDHO_GROQ_FREE_ACCOUNT_VERIFIED": "true",
+        "GROQ_API_KEY": '"Bearer fixture-test-only"',
+    }).items():
+        monkeypatch.setenv(name, value)
+    seen = []
+
+    def respond(request):
+        seen.append(request)
+        if status is None:
+            raise httpx.ReadTimeout("private timeout details")
+        return httpx.Response(status, headers={"Location": "https://wrong.invalid"}, text="private details")
+
+    module.check_groq_auth(transport=httpx.MockTransport(respond))
+    assert len(seen) == 1 and seen[0].method == "GET" and not seen[0].content
+    assert str(seen[0].url) == "https://api.groq.com/openai/v1/models"
+    assert seen[0].headers["authorization"] == "Bearer fixture-test-only"
+    assert module.os.environ["SHUDDHO_GROQ_FREE_ACCOUNT_VERIFIED"] == ("false" if status in {401, 403} else "true")
+    assert module.os.environ["SHUDDHO_GEMINI_FREE_ACCOUNT_VERIFIED"] == "true"
+    captured = capsys.readouterr()
+    assert "private" not in str(captured) and "fixture" not in str(captured)
+
+
+@pytest.mark.parametrize("name,value", [
+    ("SHUDDHO_ENTITLEMENT_SOURCE", "other"), ("SHUDDHO_GROQ_FREE_ACCOUNT_VERIFIED", "false"),
+    ("SHUDDHO_COWORKER_ENV", "production"), ("SHUDDHO_FREE_CHAT_ADMISSION_ENABLED", "false"),
+    ("RENDER_SERVICE_NAME", "shuddho-worker-staging"), ("GROQ_API_KEY", "invalid\nkey"),
+])
+def test_no_groq_probe_when_disabled_or_outside_staging_api(monkeypatch, name, value):
+    import httpx
+
+    for key, val in (dedicated_env() | {"SHUDDHO_GROQ_FREE_ACCOUNT_VERIFIED": "true",
+                                       "GROQ_API_KEY": "fixture", name: value}).items():
+        monkeypatch.setenv(key, val)
+    launcher().check_groq_auth(transport=httpx.MockTransport(lambda _: pytest.fail("unexpected request")))

@@ -129,7 +129,7 @@ test("staging builds require the isolated identity project and same-origin API r
       { VERCEL_ENV: "production" }, { VITE_COWORKER_ENABLED: "false" }, { VITE_SUPABASE_URL: publicUrl },
       { VITE_API_BASE_URL: "https://shuddho-api.onrender.com" }, { VITE_COWORKER_API_BASE_URL: "" },
       { VITE_SUPABASE_PUBLISHABLE_KEY: "" }, { VITE_USE_GATEWAY: "false" }, { VERCEL_GIT_COMMIT_SHA: "" },
-      { VITE_EDITOR_APP_URL: "https://outside.example" },
+      { VITE_EDITOR_APP_URL: "https://outside.example" }, { VITE_ACCOUNT_ONLY: "true" },
     ]) assert.equal(run(invalid).status, 1);
     const config = JSON.parse(readFileSync(join(repositoryRoot, "vercel.staging.json"), "utf8"));
     assert.deepEqual(config.rewrites, [

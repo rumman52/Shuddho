@@ -553,6 +553,9 @@ async def _check_staging_deepseek(settings: Settings, transport=None) -> None:
 async def main():
     from dotenv import load_dotenv
     load_dotenv()
+    if os.getenv("SHUDDHO_STAGING_DEDICATED_WORKER", "false") != "false":
+        from scripts.competition_staging_supervisor import validate_worker
+        validate_worker(dict(os.environ))
     settings = Settings.from_env()
     if settings.environment != "development" and not settings.source_revision:
         raise RuntimeError("A deployment-attested source revision is required outside development.")

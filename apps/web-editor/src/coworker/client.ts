@@ -642,7 +642,9 @@ export class CoworkerClient {
   // The free staging instance can take over a minute to wake. Give only
   // workspace startup reads extra time, without replaying any request.
   private get startupTimeoutMs() {
-    return this.base === "https://shuddho-api-staging.onrender.com" ? 90_000 : undefined;
+    const stagingProxy = this.base === "/backend"
+      && import.meta.env?.VITE_SUPABASE_URL === "https://bsmbvjenpvcyfjzwtuax.supabase.co";
+    return stagingProxy || this.base === "https://shuddho-api-staging.onrender.com" ? 90_000 : undefined;
   }
 
   runtimeManifest(signal?: AbortSignal) {
