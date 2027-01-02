@@ -145,6 +145,14 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   const firstMessage = useRef<{ fingerprint: string; key: string; conversation: ConversationRecord | null } | null>(null);
   const [title, setTitle] = useState("");
   const [draft, setDraft] = useState(initialDraft);
+  // A draft started on the welcome screen belongs to a new chat. A late
+  // history response must not silently move it into an unrelated thread.
+  const startedDraft = useRef(Boolean(initialDraft.trim()));
+  function editDraft(value: string) {
+    if (!listReady && value.trim()) startedDraft.current = true;
+    setDraft(value);
+    onInitialDraftChange?.(value);
+  }
   const [working, setWorking] = useState(false);
   const choosingOutput = useRef(false);
   const focusOutputComposer = useRef(false);
@@ -276,9 +284,10 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       setDisabled(false);
       setListReady(true);
       setConversations(items);
+      const openNew = startEmpty || projectId || projectNewChat.current || startedDraft.current;
       setSelected(current => items.some(item => item.id === current)
         ? current
-        : (startEmpty || projectId || projectNewChat.current ? "" : items[0]?.id ?? ""));
+        : (openNew ? "" : items[0]?.id ?? ""));
     }).catch(cause => {
       if (controller.signal.aborted) return;
       setDisabled(cause instanceof WorkspaceError && [403, 404, 409].includes(cause.status));
@@ -361,8 +370,10 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     return () => controller.abort();
   }, [client, access.canStartWork]);
 
+  // Free Chat is authorized by the profile alone. Fetch worker capabilities
+  // only for accounts that can use them or need legacy chat discovery.
+  const needsManifest = access.ready && (!access.enabled || access.canStartWork);
   useEffect(() => {
-    const controller = new AbortController();
     if (typeof client.runtimeManifest !== "function") return;
     setCapabilitiesReady(false);
     setCapabilityReadFailed(false);
@@ -370,6 +381,8 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     setWeeklyBriefingCreateAvailable(false);
     setChatAvailable(false);
     setGroundedAvailable(false);
+    if (!needsManifest) return;
+    const controller = new AbortController();
     client.runtimeManifest(controller.signal).then(result => {
       if (!controller.signal.aborted) {
         const enabled = result.capabilities.conversation_replies === true;
@@ -386,7 +399,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       setCapabilitiesReady(true);
     });
     return () => controller.abort();
-  }, [client, capabilityRetry]);
+  }, [client, capabilityRetry, needsManifest]);
 
   useEffect(() => () => { replyController.current?.abort(); }, [client, projectId]);
   useEffect(() => { setEditingTitle(false); setRenameDraft(""); }, [selected]);
@@ -521,7 +534,8 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     followLatest.current = true;
     setMessages([]);
     setActivity([]);
-    if (!selected) return;
+    // A deep link must not start short-timeout polling during the startup read.
+    if (!selected || !listReady) return;
     const controller = new AbortController();
     const page = window.document;
     let timer: number | undefined;
@@ -583,7 +597,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       controller.abort();
       refreshOrder.current.invalidate();
     };
-  }, [client, selected]);
+  }, [client, selected, listReady]);
 
   async function linkProjectConversation(conversationId: string) {
     if (!projectId) return;
@@ -899,15 +913,17 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   const hasGeneratingReply = messages.some(item => item.assistant_reply?.state === "generating");
   // Changing a local draft's mode doesn't need a working network or an execution grant.
   const modeLocked = working || uploadingSource || Boolean(replyingId);
-  const composerDisabled = modeLocked || hasGeneratingReply || disabled || !listReady
-    || projectContextLoading || Boolean(projectContextError);
+  const draftLocked = modeLocked || hasGeneratingReply || disabled || projectContextLoading
+    || Boolean(projectContextError) || (!listReady && Boolean(error));
+  const composerDisabled = draftLocked || !listReady;
   function chooseIntent(next: "chat" | "work") {
     setChoice(next);
     if (!window.matchMedia?.("(pointer: coarse)").matches) composerRef.current?.focus({ preventScroll: true });
   }
-  const unavailable = access.loading ? "Connecting to your workspace… This can take a minute."
+  const unavailable = access.loading
+    ? (draftLocked ? "Connecting to your workspace…" : "Connecting to your workspace… You can type while it starts. This can take a minute.")
     : !access.ready ? "Account access is unavailable. Refresh access before sending."
-    : !listReady ? (error ? "Couldn’t load conversations. Retry the connection before sending." : "Loading conversations…")
+    : !listReady ? (error ? "Couldn’t load conversations. Retry the connection before sending." : "Loading conversations… You can keep typing.")
     : intent === "work" && !access.canStartWork ? (access.tier === "free"
       ? "Work requires a paid account. You can draft here or switch back to Chat."
       : "Work is temporarily unavailable. Your draft stays here.")
@@ -1110,8 +1126,9 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
             </button>
           </li>)}
         </ul>
-        {search.trim() && filteredConversations.length === 0 && <p className="rukh-muted" role="status">No conversations match your search.</p>}
-        {!search.trim() && visibleConversations.length === 0 && <p className="rukh-muted">{projectId ? "No chats in this project yet." : "Your private conversations will appear here."}</p>}
+        {!listReady && !error && <p className="rukh-muted" role="status">Loading conversations…</p>}
+        {listReady && search.trim() && filteredConversations.length === 0 && <p className="rukh-muted" role="status">No conversations match your search.</p>}
+        {listReady && !search.trim() && visibleConversations.length === 0 && <p className="rukh-muted">{projectId ? "No chats in this project yet." : "Your private conversations will appear here."}</p>}
       </>}
       <p className="rukh-panel-footnote">Messages are private. Agent work starts only when you choose Start task.</p>
       {email && <div className="rukh-design-account"><div><span className="rukh-design-account-avatar">{email[0].toUpperCase()}</span><span><strong title={email}>{email}</strong><small>Personal workspace</small></span></div><ThemeToggle />{signOut && <button type="button" className="cw-text-button" onClick={signOut}>Sign out</button>}</div>}
@@ -1158,7 +1175,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       </div>}
       {notice && <p className="cw-notice" role="status">{notice}</p>}
       {disabled && <p className="rukh-muted" role="status">Conversations are not enabled for this workspace. Contact your workspace administrator.</p>}
-      {messages.length === 0 ? <CoworkerWelcome disabled={composerDisabled} onChoose={prompt => { setDraft(prompt); onInitialDraftChange?.(prompt); composerRef.current?.focus(); }} /> :
+      {messages.length === 0 ? <CoworkerWelcome disabled={draftLocked} onChoose={prompt => { editDraft(prompt); composerRef.current?.focus(); }} /> :
           <ol ref={messageListRef} className="rukh-message-list" aria-label="Conversation messages"
             onScroll={event => { const list = event.currentTarget; followLatest.current = list.scrollHeight - list.scrollTop - list.clientHeight < 96; }}>
             {messages.map(item => {
@@ -1318,11 +1335,12 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
           </ul>}
           <label className="rukh-sr-only" htmlFor="cw-conversation-message">New message</label>
           <textarea ref={composerRef} id="cw-conversation-message" dir="auto" value={draft} minLength={1} maxLength={12000}
-            rows={2} disabled={composerDisabled || dictating} required onChange={event => { setDraft(event.target.value); onInitialDraftChange?.(event.target.value); }}
+            rows={2} disabled={draftLocked || dictating} required aria-describedby="rukh-mode-status"
+            onChange={event => editDraft(event.target.value)}
             onKeyDown={event => {
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                 event.preventDefault();
-                if (!composerDisabled && !dictating && draft.trim()) event.currentTarget.form?.requestSubmit();
+                if (!composerDisabled && !unavailable && !dictating && draft.trim()) event.currentTarget.form?.requestSubmit();
               }
             }}
             placeholder={intent === "chat" ? "Ask Rukh anything…" : intent === "work" ? "Describe what you want Rukh to make…" : "Save a private note…"} />

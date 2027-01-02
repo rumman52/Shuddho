@@ -53,7 +53,7 @@ test("Free-only Chat bootstrap uses /me readiness without Work catalogs, files o
   const client = {
     me: async () => ({ account_id: "account-one", workspace_name: "Workspace", access: free, preferences: {}, usage: { tasks_today: 0 }, limits: { daily_tasks: 10, upload_bytes: 1000 } }),
     conversations: async () => ({ items: [] }),
-    runtimeManifest: async () => ({ capabilities: { conversation_replies: false, agent_runtime: true, runtime_v3: true }, editor_route_support: { conversation_task_briefs: true } }),
+    runtimeManifest: workRead("work capabilities"),
     createConversation: workRead("create"), appendConversationMessage: workRead("append"), proposeConversationTaskBrief: workRead("brief"),
     list: workRead("tasks"), documents: workRead("documents"), skills: workRead("skills"), workspaceManifest: workRead("sources"), memory: workRead("memory"),
   } as unknown as CoworkerClient;
@@ -375,10 +375,12 @@ test("a failed skills catalog keeps retained tasks visible and blocks new drafts
 test("chat distinguishes a pending profile from a failed refresh and never reuses stale access", async () => {
   const restore = browser();
   let tree: ReactTestRenderer | undefined;
+  let reads = 0;
   let succeed!: () => void;
   let fail!: () => void;
   const client = {
     me: () => new Promise((resolve, reject) => {
+      reads++;
       succeed = () => resolve({ account_id: "test", workspace_name: "Test", access: free,
         preferences: {}, usage: { tasks_today: 0 }, limits: { daily_tasks: 1, upload_bytes: 1 } });
       fail = () => reject(new Error("Workspace timed out"));
@@ -388,11 +390,15 @@ test("chat distinguishes a pending profile from a failed refresh and never reuse
   } as unknown as CoworkerClient;
   const view = () => JSON.stringify(tree!.toJSON());
   const send = () => tree!.root.findByProps({ "aria-label": "Message composer" }).findByProps({ type: "submit" });
-  let focus!: () => void;
-  window.addEventListener = (name, listener) => { if (name === "focus") focus = listener as () => void; };
+  const events = new EventTarget();
+  window.addEventListener = events.addEventListener.bind(events);
+  window.removeEventListener = events.removeEventListener.bind(events);
+  const focus = () => { events.dispatchEvent(new Event("focus")); };
   try {
     await act(async () => { tree = create(<CoworkerWorkspace client={client} email="test@example.test" signOut={async () => undefined} />); });
     assert.match(view(), /Connecting to your workspace/);
+    await act(async () => focus());
+    assert.equal(reads, 1, "focus must not restart a pending connection");
     assert.doesNotMatch(view(), /Access unavailable|Refresh access/);
     await act(async () => tree!.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: "Hello" } }));
     assert.equal(send().props.disabled, true);

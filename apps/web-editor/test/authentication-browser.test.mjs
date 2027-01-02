@@ -724,3 +724,88 @@ test("touch switch still responds when the conversation API fails, and sends not
     assert.deepEqual(f.errors, []);
   } finally { await f.close(); }
 });
+
+test("slow fonts and a waking workspace do not block drafting or send a message on reconnect", async () => {
+  for (const width of [360, 1280]) {
+    const f = await fixture({ width, height: 780 }, undefined, width < 500);
+    const profile = Promise.withResolvers();
+    const history = Promise.withResolvers();
+    const fonts = Promise.withResolvers();
+    try {
+      const { page } = f;
+      const requests = [];
+      await page.route("https://fonts.googleapis.com/**", async route => {
+        await fonts.promise;
+        await route.abort();
+      });
+      await page.route("**/backend/api/v1/**", async route => {
+        const path = new URL(route.request().url()).pathname;
+        requests.push(route.request().method() + " " + path);
+        if (path.endsWith("/me")) {
+          await profile.promise;
+          return route.fulfill({ json: {
+            account_id: "owner", workspace_name: "Test", preferences: {},
+            usage: { tasks_today: 0 }, limits: { daily_tasks: 10, upload_bytes: 1024 },
+            access: { enabled: true, status: "known", tier: "free", allowed_reply_modes: ["free"],
+              default_reply_mode: "free", can_start_work: false },
+          } });
+        }
+        if (path.endsWith("/conversations")) {
+          await history.promise;
+          return route.fulfill({ json: { items: [{ id: conversationId, title: "Older thread",
+            message_sequence: 4, updated_at: account.created_at, created_at: account.created_at }] } });
+        }
+        return route.fulfill({ status: 503, json: {} });
+      });
+      await page.goto(authUrl("/login", "/coworker"), { waitUntil: "commit" });
+      await fillAccount(page);
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      const draft = page.getByRole("textbox", { name: "New message" });
+      const send = page.getByRole("button", { name: "Send message", exact: true });
+      await draft.fill("বাংলায় একটি নতুন খসড়া");
+      await draft.press("Enter");
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      assert.ok(await send.isDisabled());
+      if (width < 500) {
+        profile.resolve();
+        await page.getByText(/You can keep typing/).waitFor();
+      } else {
+        history.resolve();
+        await page.getByText("Older thread", { exact: true }).waitFor();
+      }
+      assert.ok(await send.isDisabled());
+      profile.resolve();
+      history.resolve();
+      await page.locator('button[aria-label="Send message"]:enabled').waitFor();
+      assert.equal(await draft.inputValue(), "বাংলায় একটি নতুন খসড়া");
+      assert.equal(new URL(page.url()).searchParams.has("conversation"), false);
+      assert.deepEqual(requests.sort(), ["GET /backend/api/v1/conversations", "GET /backend/api/v1/me"]);
+      assert.deepEqual(f.errors, []);
+    } finally {
+      profile.resolve();
+      history.resolve();
+      fonts.resolve();
+      await f.close();
+    }
+  }
+});
+
+test("a missing entry module leaves a manual recovery path on the same route", async () => {
+  const f = await fixture();
+  try {
+    const { page } = f;
+    const url = configured.base + "/coworker?view=projects";
+    await page.route("**/src/main.tsx*", route => route.abort());
+    await page.goto(url);
+    await page.getByText("Opening your workspace…", { exact: true }).waitFor();
+    const reload = page.getByRole("link", { name: "Taking too long? Reload the page", includeHidden: true });
+    assert.equal(await reload.isVisible(), false);
+    await page.evaluate(() => document.getAnimations().forEach(animation => animation.finish()));
+    await reload.waitFor({ state: "visible" });
+    await page.unroute("**/src/main.tsx*");
+    await reload.click();
+    await page.getByRole("heading", { name: "Welcome back" }).waitFor();
+    assert.equal(new URL(page.url()).searchParams.get("view"), "projects");
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); }
+});

@@ -14,6 +14,13 @@ import "./coworker/approved-design.css";
 const CoworkerStandalone = lazy(() => import("../../coworker/src/App"));
 const WritingStandalone = lazy(() => import("../../editor/src/App"));
 
+function OpeningApp({ name }: { name: string }) {
+  return <p className="cw-loading" role="status">
+    Opening Rukh AI {name}…{" "}
+    <a className="rukh-startup-reload" href="">Taking too long? Reload the page</a>
+  </p>;
+}
+
 export default function WorkspaceShell() {
   const coworkerEnabled = import.meta.env.VITE_COWORKER_ENABLED !== "false";
   const route = getWorkspaceAppRoute(
@@ -26,7 +33,7 @@ export default function WorkspaceShell() {
 
   if (route === "coworker") {
     return (
-      <Suspense fallback={<p className="cw-loading" role="status">Opening Rukh AI Coworker…</p>}>
+      <Suspense fallback={<OpeningApp name="Coworker" />}>
         <CoworkerStandalone />
       </Suspense>
     );
@@ -34,7 +41,7 @@ export default function WorkspaceShell() {
 
   if (route === "writing") {
     return (
-      <Suspense fallback={<p className="cw-loading" role="status">Opening Rukh AI Writing Assistant…</p>}>
+      <Suspense fallback={<OpeningApp name="Writing Assistant" />}>
         <WritingStandalone />
       </Suspense>
     );

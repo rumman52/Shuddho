@@ -1419,3 +1419,45 @@ test("a history poll cannot erase an in-flight delta and resumes after the reply
     assert.match(JSON.stringify(tree.toJSON()), /Delta_44বাংলা উত্তর/);
   }, data, {}, "", page);
 });
+
+test("a cold start accepts a local draft and never attaches it to the latest saved thread", async () => {
+  const data = fixture();
+  let ready!: () => void;
+  const pending = new Promise<void>(resolve => { ready = resolve; });
+  data.client.conversations = async () => {
+    await pending;
+    return { items: [{ ...record, id: "older-thread" }] };
+  };
+  await mount(async (tree, { calls }) => {
+    const input = () => tree.root.findByProps({ id: "cw-conversation-message" });
+    const form = () => tree.root.findByProps({ "aria-label": "Message composer" });
+    const submit = () => form().findByProps({ type: "submit" });
+    assert.equal(input().props.disabled, false);
+    assert.equal(tree.root.findByProps({ "aria-label": "Start with a research brief" }).props.disabled, false);
+    assert.doesNotMatch(JSON.stringify(tree.toJSON()), /Your private conversations will appear here/);
+    const text = "একটি নতুন খসড়া";
+    await act(async () => input().props.onChange({ target: { value: text } }));
+    assert.equal(submit().props.disabled, true);
+    await act(async () => form().props.onSubmit({ preventDefault() {} }));
+    assert.equal(calls.creates.length, 0);
+    assert.equal(calls.messages.length, 0);
+    await act(async () => { ready(); await pending; });
+    assert.equal(input().props.value, text);
+    assert.equal(submit().props.disabled, false);
+    assert.equal(calls.messages.length, 0);
+    await act(async () => form().props.onSubmit({ preventDefault() {} }));
+    assert.equal(calls.creates.length, 1);
+    assert.deepEqual(calls.messages.map(message => [message.id, message.text]), [[record.id, text]]);
+  }, data);
+});
+
+test("a restored entry draft starts fresh while an explicit saved chat still opens", async () => {
+  const saved = { ...record, id: "00000000-0000-4000-8000-000000000003" };
+  for (const search of ["", "?conversation=" + saved.id]) {
+    await mount(async tree => {
+      const row = tree.root.findByProps({ className: "rukh-conversation-item-title" }).parent!;
+      assert.equal(row.props["aria-pressed"], Boolean(search));
+      assert.equal(tree.root.findByProps({ id: "cw-conversation-message" }).props.value, "unsent");
+    }, fixture([saved]), { initialDraft: "unsent" }, search);
+  }
+});

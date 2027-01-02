@@ -1,24 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { CoworkerClient, WorkspaceError, isTextArtifact, terminal, type ConversationRecord, type CoworkerTask, type CoworkerView, type EmailDraft, type ResearchOptions, type SkillId, type SourceDocument, type WorkSkill, type Workspace } from "./client";
 import DraftPreview, { draftTitle } from "./DraftPreview";
-import ActionWorkspace from "./ActionWorkspace";
 import AccountOverview from "./AccountOverview";
-import AgentWorkspace from "./AgentWorkspace";
 import ConversationWorkspace from "./ConversationWorkspace";
 import WorkspaceNavigation from "./WorkspaceNavigation";
-import PluginsWorkspace from "./PluginsWorkspace";
-import ProjectWorkspace from "./ProjectWorkspace";
-import FilesWorkspace from "./FilesWorkspace";
-import SettingsWorkspace from "./SettingsWorkspace";
 import { RukhCompanionMark } from "./CoworkerWelcome";
 import NavigationIcon from "./WorkspaceNavigationIcon";
-import GoalWorkspace from "./GoalWorkspace";
-import AutomationWorkspace from "./AutomationWorkspace";
 import OutputLanguagePicker, { outputLanguages } from "./OutputLanguagePicker";
-import BrowserWorkspace from "./BrowserWorkspace";
-import FlyWorkspace from "./FlyWorkspace";
-import NegotiationWorkspace from "./NegotiationWorkspace";
-import TransactionWorkspace from "./TransactionWorkspace";
 import { hasPendingGoogleCallback } from "./googleCallback";
 import { hasPendingMicrosoftCallback } from "./microsoftCallback";
 import { hasPendingLinkedInCallback } from "./linkedinCallback";
@@ -26,6 +14,19 @@ import { requestedNotificationView } from "./pushNavigation";
 import { getInitialCoworkerViewFromLocation } from "../../../coworker/src/navigation.mjs";
 import { freeChatStatus, resolveWorkspaceAccess, useWorkspaceAccess, WorkspaceAccessContext, WorkspaceAccessNotice } from "./workspaceAccess";
 
+// Chat and sign-in do not need the code for every workspace tool.
+const ActionWorkspace = lazy(() => import("./ActionWorkspace"));
+const AgentWorkspace = lazy(() => import("./AgentWorkspace"));
+const PluginsWorkspace = lazy(() => import("./PluginsWorkspace"));
+const ProjectWorkspace = lazy(() => import("./ProjectWorkspace"));
+const FilesWorkspace = lazy(() => import("./FilesWorkspace"));
+const SettingsWorkspace = lazy(() => import("./SettingsWorkspace"));
+const GoalWorkspace = lazy(() => import("./GoalWorkspace"));
+const AutomationWorkspace = lazy(() => import("./AutomationWorkspace"));
+const BrowserWorkspace = lazy(() => import("./BrowserWorkspace"));
+const FlyWorkspace = lazy(() => import("./FlyWorkspace"));
+const NegotiationWorkspace = lazy(() => import("./NegotiationWorkspace"));
+const TransactionWorkspace = lazy(() => import("./TransactionWorkspace"));
 
 const originalService: WorkSkill = {
   id: "report_email", name: "Report & email", description: "Turn your sources into a report and an email draft.",
@@ -291,11 +292,12 @@ function FullWorkspace({ client, email, signOut, initialDraft = "", onInitialDra
   }, [client, refreshAccess]);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    // Returning to the tab must not abort a still-waking API and start over.
+    if (typeof window === "undefined" || accessStatus === "loading") return;
     const onFocus = () => refreshAccess();
     window.addEventListener?.("focus", onFocus);
     return () => window.removeEventListener?.("focus", onFocus);
-  }, [refreshAccess]);
+  }, [refreshAccess, accessStatus]);
 
   useEffect(() => {
     setDataError("");
@@ -475,18 +477,20 @@ function FullWorkspace({ client, email, signOut, initialDraft = "", onInitialDra
       </>}
       <section className="rukh-cw-content" aria-label={view === "projects" ? "Projects workspace" : view === "sandbox" ? "Fly workspace" : "Coworker workspace"}>
     {view !== "conversations" && <WorkspaceAccessNotice />}
-    {view === "library" && <FilesWorkspace client={client} />}
-    {view === "settings" && <SettingsWorkspace client={client} email={email} />}
-    {view === "projects" && <ProjectWorkspace key={projectEntryRevision} client={client} onCreateModeChange={setProjectCreateMode} />}
-    {view === "goals" && workspace && <GoalWorkspace client={client} openAgent={() => { setFocusAgentRunId(null); navigateView("agent"); }} openAutomations={() => navigateView("automations")} />}
-    {view === "automations" && workspace && <AutomationWorkspace client={client} openAgent={runId => { setFocusAgentRunId(runId); navigateView("agent"); }} />}
-    {view === "browser" && workspace && <BrowserWorkspace client={client} />}
-    {view === "sandbox" && workspace && <FlyWorkspace client={client} accountId={workspace.account_id} />}
-    {view === "transactions" && workspace && <TransactionWorkspace client={client} reviewAction={action => { setFocusActionId(action.id); setView("actions"); }} />}
-    {view === "negotiations" && workspace && <NegotiationWorkspace client={client} reviewAction={action => { setFocusActionId(action.id); setView("actions"); }} />}
-    {view === "actions" && workspace && <PluginsWorkspace client={client} openForReview={Boolean(focusActionId || actionDraft || socialActionDraft)}>{(onConnectionsChanged, connectionFocus) => <ActionWorkspace onConnectionsChanged={onConnectionsChanged} connectionFocus={connectionFocus} client={client} account={workspace.account_id} emailDraft={actionDraft} socialDraft={socialActionDraft} focusActionId={focusActionId} onFocused={() => setFocusActionId(null)} />}</PluginsWorkspace>}
-    {view === "conversations" && <ConversationWorkspace key={`${email}:${chatEntry.revision}`} startEmpty={chatEntry.startEmpty} client={client} email={email} signOut={async () => { try { await signOut(); } catch (error) { setError(message(error)); } }} initialDraft={initialDraft} onInitialDraftChange={onInitialDraftChange} onNavigate={navigateView} openAgent={runId => { setFocusAgentRunId(runId); navigateView("agent"); }} />}
-    {view === "agent" && workspace && <AgentWorkspace key={focusAgentRunId ?? "recent"} client={client} focusRunId={focusAgentRunId} documents={documents} openActions={() => setView("actions")} reviewAction={action => { setFocusActionId(action.id); setView("actions"); }} />}
+    <Suspense fallback={<p className="cw-loading" role="status">Opening workspace…</p>}>
+      {view === "library" && <FilesWorkspace client={client} />}
+      {view === "settings" && <SettingsWorkspace client={client} email={email} />}
+      {view === "projects" && <ProjectWorkspace key={projectEntryRevision} client={client} onCreateModeChange={setProjectCreateMode} />}
+      {view === "goals" && workspace && <GoalWorkspace client={client} openAgent={() => { setFocusAgentRunId(null); navigateView("agent"); }} openAutomations={() => navigateView("automations")} />}
+      {view === "automations" && workspace && <AutomationWorkspace client={client} openAgent={runId => { setFocusAgentRunId(runId); navigateView("agent"); }} />}
+      {view === "browser" && workspace && <BrowserWorkspace client={client} />}
+      {view === "sandbox" && workspace && <FlyWorkspace client={client} accountId={workspace.account_id} />}
+      {view === "transactions" && workspace && <TransactionWorkspace client={client} reviewAction={action => { setFocusActionId(action.id); setView("actions"); }} />}
+      {view === "negotiations" && workspace && <NegotiationWorkspace client={client} reviewAction={action => { setFocusActionId(action.id); setView("actions"); }} />}
+      {view === "actions" && workspace && <PluginsWorkspace client={client} openForReview={Boolean(focusActionId || actionDraft || socialActionDraft)}>{(onConnectionsChanged, connectionFocus) => <ActionWorkspace onConnectionsChanged={onConnectionsChanged} connectionFocus={connectionFocus} client={client} account={workspace.account_id} emailDraft={actionDraft} socialDraft={socialActionDraft} focusActionId={focusActionId} onFocused={() => setFocusActionId(null)} />}</PluginsWorkspace>}
+      {view === "conversations" && <ConversationWorkspace key={`${email}:${chatEntry.revision}`} startEmpty={chatEntry.startEmpty} client={client} email={email} signOut={async () => { try { await signOut(); } catch (error) { setError(message(error)); } }} initialDraft={initialDraft} onInitialDraftChange={onInitialDraftChange} onNavigate={navigateView} openAgent={runId => { setFocusAgentRunId(runId); navigateView("agent"); }} />}
+      {view === "agent" && workspace && <AgentWorkspace key={focusAgentRunId ?? "recent"} client={client} focusRunId={focusAgentRunId} documents={documents} openActions={() => setView("actions")} reviewAction={action => { setFocusActionId(action.id); setView("actions"); }} />}
+    </Suspense>
     <div className="cw-layout" hidden={view !== "drafts"}><section className="cw-compose" aria-label="Create a coworker task">
       <div className="cw-card-title"><span className="cw-step-number">01</span><div><h2>Give your coworker a brief</h2><p>Bring the facts. Describe the outcome.</p></div></div>
       <form onSubmit={submit}>
