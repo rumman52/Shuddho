@@ -14,14 +14,6 @@
     <meta name="theme-color" content="#F7F7F5" />
     <meta name="color-scheme" content="light dark" />
 
-    <!-- DM Sans (UI) + Noto Serif Bengali (writing surface) -->
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=Manrope:wght@400;500;600;700;800&family=Noto+Serif+Bengali:wght@400;500;600&display=swap"
-      rel="stylesheet"
-    />
-
     <!-- Self-contained SVG favicon: white lowercase r on the Rukh AI deep-green accent. -->
     <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2064%2064'%3E%3Crect%20width='64'%20height='64'%20rx='14'%20fill='%23176B5B'/%3E%3Ctext%20x='32'%20y='46'%20font-size='44'%20font-weight='700'%20text-anchor='middle'%20fill='white'%20font-family='system-ui'%3Er%3C/text%3E%3C/svg%3E" />
 
@@ -43,9 +35,26 @@
       name="twitter:description"
       content="A focused workspace for multilingual writing and persistent AI work across documents, conversations and connected tools."
     />
+    <style>
+      /* This recovery link works even if the entry script never runs. */
+      @keyframes rukh-show-reload { to { visibility: visible; } }
+      .rukh-startup-reload {
+        visibility: hidden;
+        animation: rukh-show-reload 0s 12s forwards;
+        color: inherit;
+        text-decoration: underline;
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div role="status" style="display:grid;min-height:90vh;place-content:center;text-align:center;font:16px system-ui,sans-serif">
+        <strong>Rukh AI</strong>
+        <p>Opening your workspace…</p>
+        <a class="rukh-startup-reload" href="">Taking too long? Reload the page</a>
+        <noscript>Enable JavaScript to use Rukh AI.</noscript>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -111,19 +111,19 @@ export default function CoworkerEntry({ authConfigured, loading, draft, error, o
           <button type="button" className="rukh-project-entry-primary" onClick={onOpenSignIn} disabled={loading}>Sign in to open Projects</button>
           <p className="rukh-entry-hint" role="status">{loading ? "Checking your account…" : authConfigured ? "Sign in to access your saved projects." : "Account access is not configured for this deployment."}</p>
         </section> : <>
-          <CoworkerWelcome disabled={loading} onChoose={starter} />
+          <CoworkerWelcome onChoose={starter} />
           <div className="rukh-entry-bottom">
             {error && <p className="rukh-entry-error" role="alert">{error}</p>}
             <form ref={formRef} className="rukh-entry-composer" aria-label="Start a conversation" onSubmit={submit}>
               <label className="rukh-entry-sr-only" htmlFor="rukh-first-message">Message Rukh AI</label>
-              <textarea ref={composerRef} id="rukh-first-message" aria-label="Message Rukh AI" dir="auto" rows={2} maxLength={12000} value={draft} disabled={loading} placeholder="Ask Rukh to do something…" onChange={event => onDraftChange(event.target.value)} onKeyDown={handleKeyDown} />
+              <textarea ref={composerRef} id="rukh-first-message" aria-label="Message Rukh AI" dir="auto" rows={2} maxLength={12000} value={draft} placeholder="Ask Rukh to do something…" onChange={event => onDraftChange(event.target.value)} onKeyDown={handleKeyDown} />
               <div className="rukh-entry-composer-footer">
                 <button type="button" className="rukh-entry-attach" aria-label="Attach files" onClick={onOpenSignIn} disabled={loading}><NavigationIcon name="plus" /><span>Attach files</span></button>
                 <button type="button" className="rukh-entry-tools" onClick={onOpenSignIn} disabled={loading}>Tools <span aria-hidden="true">›</span></button>
                 <button className="rukh-entry-send" type="submit" aria-label="Continue to sign in" disabled={loading || !draft.trim()}><NavigationIcon name="arrow" /></button>
               </div>
             </form>
-            <p className="rukh-entry-hint" role="status" aria-live="polite">{loading ? "Checking your account…" : authConfigured ? "Sign in to send. Rukh asks before taking important actions." : "Account access is not configured for this deployment."}</p>
+            <p className="rukh-entry-hint" role="status" aria-live="polite">{loading ? "Checking your account… You can start typing." : authConfigured ? "Sign in to send. Rukh asks before taking important actions." : "Account access is not configured for this deployment."}</p>
           </div>
         </>}
       </div>

@@ -596,3 +596,17 @@ test("signing in with malformed resource context keeps the workspace available w
     assert.ok(context.findByProps({ className: "cw-text-button rukh-project-chat-back" }));
   }, "/login", "?" + new URLSearchParams({ returnTo }));
 });
+
+test("session restoration permits drafting without starting sign-in or submitting", async () => {
+  await withGate(authFixture, async (tree, auth) => {
+    const entry = () => tree.root.findByProps({ id: "rukh-first-message" });
+    assert.ok(!entry().props.disabled);
+    await act(async () => entry().props.onChange({ target: { value: "নতুন বার্তা" } }));
+    assert.equal(tree.root.findByProps({ "aria-label": "Continue to sign in" }).props.disabled, true);
+    await act(async () => tree.root.findByProps({ "aria-label": "Start a conversation" }).props.onSubmit({ preventDefault() {} }));
+    assert.equal(auth!.calls.signIns, 0);
+    await act(async () => auth!.emit(null, "INITIAL_SESSION"));
+    assert.equal(entry().props.value, "নতুন বার্তা");
+    assert.equal(tree.root.findByProps({ "aria-label": "Continue to sign in" }).props.disabled, false);
+  }, "/", "", { configure: auth => { auth.client.auth.getSession = () => new Promise(() => {}); } });
+});
